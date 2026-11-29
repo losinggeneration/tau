@@ -8,7 +8,9 @@ with packages, plugins, and MCP servers.
 
 tau is something I built for myself. I'm sharing it because it might be useful
 to someone else, not because I want to run a project. Anyone is free to fork
-and modify it as they want, and the license doesn't need my permission for
+(or rewrite it in Rust, after all, that's what all the cool kids are doing
+now-a-days. Who would possibly rewrite something in Go when Rust exists?)
+and modify it as they want and the license doesn't need my permission for
 anything. This has no desire to be a community project, so issues and pull
 requests are disabled on GitHub and I'm not looking for contributors. Don't
 expect this repo to merge your work or take your direction. Features exist
