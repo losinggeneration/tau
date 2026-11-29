@@ -811,3 +811,34 @@ func (r *Reader) BranchJSONL() ([]byte, error) {
 	}
 	return out, nil
 }
+
+// transcriptEntries returns the active branch in order, with each entry followed
+// by the errors recorded against it. Errors never become the branch position.
+func (r *Reader) transcriptEntries() []Entry {
+	branch := r.ActiveBranch()
+	onBranch := make(map[string]bool, len(branch))
+	for _, id := range branch {
+		onBranch[id] = true
+	}
+	byID := make(map[string]Entry, len(r.entries))
+	failures := make(map[string][]Entry)
+	var unparented []Entry
+	for _, e := range r.entries {
+		byID[e.ID] = e
+		switch {
+		case e.Type != EntryTypeError || onBranch[e.ID]:
+		case e.ParentID == nil:
+			unparented = append(unparented, e)
+		default:
+			failures[*e.ParentID] = append(failures[*e.ParentID], e)
+		}
+	}
+	entries := unparented
+	for _, id := range branch {
+		if e, ok := byID[id]; ok {
+			entries = append(entries, e)
+			entries = append(entries, failures[id]...)
+		}
+	}
+	return entries
+}

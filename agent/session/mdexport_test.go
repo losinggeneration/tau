@@ -237,3 +237,16 @@ func TestRenderMarkdown_ActiveBranchOnly(t *testing.T) {
 		t.Errorf("abandoned branch text should not appear in markdown export")
 	}
 }
+
+func TestRenderMarkdown_ShowsToolCallsAndErrors(t *testing.T) {
+	out, err := RenderMarkdown(buildTestReader(t, failedToolTurn()...), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(out)
+	for _, want := range []string{"**Tool:** `read`", `"path":"/no/<such>"`, "### Tool: read (error)", "```\nstat failed\n```", "probe/model-x", "upstream 500: boom"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("export missing %q:\n%s", want, md)
+		}
+	}
+}

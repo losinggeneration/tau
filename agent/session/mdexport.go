@@ -34,22 +34,7 @@ func RenderMarkdown(r *Reader, opts Options) ([]byte, error) {
 	fmt.Fprintf(&buf, "**Created:** %s\n", h.Timestamp)
 	fmt.Fprintf(&buf, "**CWD:** %s\n\n---\n", h.CWD)
 
-	// Get active branch entry IDs
-	branchIDs := r.ActiveBranch()
-
-	// Build lookup map from all entries
-	entriesByID := make(map[string]Entry)
-	for _, e := range r.Entries() {
-		entriesByID[e.ID] = e
-	}
-
-	// Render entries in active branch order
-	for _, id := range branchIDs {
-		e, ok := entriesByID[id]
-		if !ok {
-			continue
-		}
-
+	for _, e := range r.transcriptEntries() {
 		switch e.Type {
 		case EntryTypeMessage:
 			mdRenderMessage(&buf, e)
@@ -65,6 +50,8 @@ func RenderMarkdown(r *Reader, opts Options) ([]byte, error) {
 			mdRenderModelChange(&buf, e)
 		case EntryTypeThinkingChange:
 			mdRenderThinkingChange(&buf, e)
+		case EntryTypeError:
+			fmt.Fprintf(&buf, "### Error\n\n%s\n\n", mdFence("", errorText(e)))
 			// EntryTypePositionChange and EntryTypeCustom are intentionally skipped
 		}
 	}
@@ -84,7 +71,12 @@ func mdRenderMessage(w *strings.Builder, e Entry) {
 	role, _ := msg["role"].(string)
 	content := mdMessageContent(msg["content"])
 
-	fmt.Fprintf(w, "### %s\n\n%s\n\n", strings.Title(role), content) //nolint:staticcheck
+	if isToolResult(msg) {
+		label := messageLabel(msg)
+		fmt.Fprintf(w, "### %s\n\n%s\n\n", "T"+label[1:], mdFence("", stripANSI(content)))
+	} else {
+		fmt.Fprintf(w, "### %s\n\n%s\n\n", strings.Title(role), content) //nolint:staticcheck
+	}
 
 	// Tool calls
 	if toolCalls, ok := msg["tool_calls"].([]any); ok {
@@ -200,6 +192,9 @@ func mdMessageContent(content any) string {
 					if text, ok := bMap["text"].(string); ok {
 						parts = append(parts, text)
 					}
+				case "toolCall":
+					name, _ := bMap["name"].(string)
+					parts = append(parts, fmt.Sprintf("**Tool:** `%s`\n%s", name, mdFence("json", toolArguments(bMap["arguments"]))))
 				case "tool_use":
 					name, _ := bMap["name"].(string)
 					parts = append(parts, fmt.Sprintf("[Tool call: %s]", name))
@@ -216,4 +211,13 @@ func mdMessageContent(content any) string {
 	default:
 		return ""
 	}
+}
+
+// mdFence wraps text in a code fence longer than any fence inside it.
+func mdFence(language, text string) string {
+	fence := "```"
+	for strings.Contains(text, fence) {
+		fence += "`"
+	}
+	return fence + language + "\n" + text + "\n" + fence
 }

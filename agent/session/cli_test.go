@@ -582,3 +582,33 @@ func TestCLIModelSummariesRejectInvalidProviderRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIShowPrintsToolCallsErrorsAndCustomData(t *testing.T) {
+	storage, err := NewStorageAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := NewHeader("/test", nil, nil)
+	writer, err := storage.Create(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := append(failedToolTurn(), NewCustomEntry("outcome", json.RawMessage(`{"state":"failed"}`)))
+	for _, entry := range entries {
+		if err := writer.Append(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := (&CLI{Storage: storage}).Show(t.Context(), header.ID, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`[tool call: read] {"path":"/no/<such>"}`, "tool: read (error)", "stat failed", "error probe/model-x: upstream 500: boom", `custom [outcome] {"state":"failed"}`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("show missing %q:\n%s", want, out.String())
+		}
+	}
+}

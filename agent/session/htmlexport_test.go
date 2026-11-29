@@ -432,3 +432,30 @@ func buildTestReaderAtBranch(t *testing.T, dir string, activeBranch []Entry, oth
 
 // Ensure buildTestReaderAt is used (suppress unused import warning).
 var _ = filepath.Join
+
+// failedToolTurn is a persisted turn whose tool and provider request both fail.
+func failedToolTurn() []Entry {
+	message := func(raw string) Entry { return NewMessageEntry(nil, json.RawMessage(raw), nil) }
+	return []Entry{
+		message(`{"role":"user","content":[{"type":"text","text":"inspect it"}]}`),
+		message(`{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"/no/<such>"}}]}`),
+		message(`{"role":"tool","toolCallId":"call-1","toolName":"read","isError":true,"content":[{"type":"text","text":"stat failed"}]}`),
+		NewErrorEntry("probe", "model-x", "upstream 500: boom", nil),
+	}
+}
+
+func TestRenderHTML_ShowsToolCallsAndErrors(t *testing.T) {
+	out, err := RenderHTML(buildTestReader(t, failedToolTurn()...), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(out)
+	for _, want := range []string{"Tool: read", "/no/&lt;such&gt;", "tool: read (error)", `class="tool-result"`, "stat failed", "probe/model-x", "upstream 500: boom"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("export missing %q:\n%s", want, html)
+		}
+	}
+	if n := strings.Count(html, "upstream 500: boom"); n != 1 {
+		t.Errorf("error rendered %d times", n)
+	}
+}

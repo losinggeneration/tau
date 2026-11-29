@@ -45,14 +45,6 @@ func RenderHTML(r *Reader, opts Options) ([]byte, error) {
 		onActiveBranch[id] = true
 	}
 
-	// Collect active branch entries in chronological order
-	var activeEntries []Entry
-	for _, id := range activeBranch {
-		if e, ok := byID[id]; ok {
-			activeEntries = append(activeEntries, e)
-		}
-	}
-
 	// Collect abandoned branch summaries (branch_summary entries NOT on the active branch)
 	var abandonedSummaries []Entry
 	for _, e := range r.entries {
@@ -64,7 +56,7 @@ func RenderHTML(r *Reader, opts Options) ([]byte, error) {
 	var body strings.Builder
 
 	// Render active branch entries
-	for _, e := range activeEntries {
+	for _, e := range r.transcriptEntries() {
 		switch e.Type {
 		case EntryTypeMessage:
 			renderMessage(&body, e)
@@ -81,6 +73,8 @@ func RenderHTML(r *Reader, opts Options) ([]byte, error) {
 			renderModelChange(&body, e)
 		case EntryTypeThinkingChange:
 			renderThinkingChange(&body, e)
+		case EntryTypeError:
+			fmt.Fprintf(&body, "<div class=\"message error\">\n<div class=\"role\">error</div>\n<pre>%s</pre>\n</div>\n", escapeHTML(errorText(e)))
 			// position_change and custom are intentionally skipped
 		}
 	}
@@ -134,8 +128,14 @@ func renderMessage(w *strings.Builder, e Entry) {
 	content := htmlMessageContent(msg["content"])
 
 	fmt.Fprintf(w, "<div class=\"message %s\">\n", escapeHTML(role))
-	fmt.Fprintf(w, "<div class=\"role\">%s</div>\n", escapeHTML(role))
-	fmt.Fprintf(w, "<div class=\"content\">%s</div>\n", content)
+	fmt.Fprintf(w, "<div class=\"role\">%s</div>\n", escapeHTML(messageLabel(msg)))
+	if isToolResult(msg) {
+		id, _ := msg["toolCallId"].(string)
+		name, _ := msg["toolName"].(string)
+		renderToolResult(w, map[string]any{"tool_call_id": id, "content": formatContent(msg["content"])}, map[string]string{id: name})
+	} else {
+		fmt.Fprintf(w, "<div class=\"content\">%s</div>\n", content)
+	}
 
 	// Build a map of tool_call_id -> tool name for ANSI detection
 	toolNames := extractToolNames(msg)
@@ -346,6 +346,10 @@ func htmlMessageContent(content any) string {
 					if text, ok := bMap["text"].(string); ok {
 						parts = append(parts, escapeHTML(text))
 					}
+				case "toolCall":
+					name, _ := bMap["name"].(string)
+					parts = append(parts, fmt.Sprintf("<details class=\"tool-call\"><summary>Tool: %s</summary><pre>%s</pre></details>",
+						escapeHTML(name), escapeHTML(toolArguments(bMap["arguments"]))))
 				case "tool_use":
 					name, _ := bMap["name"].(string)
 					parts = append(parts, fmt.Sprintf("[Tool call: %s]", escapeHTML(name)))

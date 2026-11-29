@@ -151,9 +151,8 @@ func (c *CLI) Show(ctx context.Context, id string, w io.Writer) error {
 			if err := json.Unmarshal(e.Message, &msg); err != nil {
 				continue
 			}
-			role, _ := msg["role"].(string)
 			content := formatContent(msg["content"])
-			out.Printf("[%s] %s (%s)\n", ts, role, e.ID[:8])
+			out.Printf("[%s] %s (%s)\n", ts, messageLabel(msg), e.ID[:8])
 			out.Printf("%s\n", content)
 			if e.Tokens != nil {
 				out.Printf("  tokens: in=%d out=%d\n", e.Tokens.Input, e.Tokens.Output)
@@ -203,7 +202,7 @@ func (c *CLI) Show(ctx context.Context, id string, w io.Writer) error {
 			if e.CustomType != nil {
 				ct = *e.CustomType
 			}
-			out.Printf("[%s] custom [%s]\n", ts, ct)
+			out.Printf("[%s] custom [%s] %s\n", ts, ct, e.Data)
 		case EntryTypeCustomMessage:
 			ct := "unknown"
 			if e.CustomType != nil {
@@ -215,6 +214,8 @@ func (c *CLI) Show(ctx context.Context, id string, w io.Writer) error {
 				content := formatContent(msg["content"])
 				out.Printf("[%s] custom_message [%s]: %s\n", ts, ct, content)
 			}
+		case EntryTypeError:
+			out.Printf("[%s] error %s\n", ts, errorText(e))
 		default:
 			out.Printf("[%s] %s\n", ts, e.Type)
 		}
@@ -700,7 +701,10 @@ func formatContent(content any) string {
 		var parts []string
 		for _, item := range c {
 			if m, ok := item.(map[string]any); ok {
-				if text, ok := m["text"].(string); ok {
+				if m["type"] == "toolCall" {
+					name, _ := m["name"].(string)
+					parts = append(parts, fmt.Sprintf("[tool call: %s] %s", name, toolArguments(m["arguments"])))
+				} else if text, ok := m["text"].(string); ok {
 					parts = append(parts, text)
 				}
 			}
@@ -723,4 +727,41 @@ func derefInt(i *int) int {
 		return 0
 	}
 	return *i
+}
+
+// isToolResult reports whether a persisted message carries a tool's result.
+func isToolResult(msg map[string]any) bool {
+	return msg["role"] == "tool" || msg["role"] == "toolResult"
+}
+
+// messageLabel names a message's author, including the tool and its failure.
+func messageLabel(msg map[string]any) string {
+	role, _ := msg["role"].(string)
+	if !isToolResult(msg) {
+		return role
+	}
+	label := "tool"
+	if name, ok := msg["toolName"].(string); ok && name != "" {
+		label += ": " + name
+	}
+	if msg["isError"] == true || msg["is_error"] == true {
+		label += " (error)"
+	}
+	return label
+}
+
+// toolArguments renders decoded tool call arguments as compact JSON.
+func toolArguments(arguments any) string {
+	var b strings.Builder
+	encoder := json.NewEncoder(&b)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(arguments); err != nil {
+		return fmt.Sprint(arguments)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// errorText describes a recorded provider failure.
+func errorText(e Entry) string {
+	return derefStr(e.Provider) + "/" + derefStr(e.Model) + ": " + e.ErrorMessage
 }
