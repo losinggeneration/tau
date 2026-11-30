@@ -36,7 +36,10 @@ require (
 	google.golang.org/genai v1.54.0
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.11
+	mvdan.cc/gofumpt v0.12.0
 )
+
+require golang.org/x/tools v0.51.0 // indirect
 
 require (
 	cloud.google.com/go v0.116.0 // indirect

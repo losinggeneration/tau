@@ -12,7 +12,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"go/format"
 	"io"
 	"maps"
 	"net/http"
@@ -23,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mvdan.cc/gofumpt/format"
 
 	tauai "github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/ai/store"
@@ -927,7 +928,7 @@ func renderGo(models []*tauai.Model) ([]byte, error) {
 	buf.Write(body.Bytes())
 	buf.WriteString("}\n")
 
-	formatted, err := format.Source(buf.Bytes())
+	formatted, err := format.Source(buf.Bytes(), format.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("gofmt generated source: %w", err)
 	}
