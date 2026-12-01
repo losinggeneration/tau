@@ -5916,7 +5916,7 @@ func (r *runtime) restoreSessionModelAndThinking(opts SessionOptions) (modelSpec
 }
 
 func (r *runtime) restoredModelCredentialAvailable(ctx context.Context, providerKey string, credStore store.CredentialStore) bool {
-	if providerKey == "" || r.apiKey != "" {
+	if providerKey == "" || r.apiKey != "" || ai.ProviderAllowsNoCredential(providerKey) {
 		return true
 	}
 	if credStore != nil {

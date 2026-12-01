@@ -12299,6 +12299,17 @@ func TestRestoredModelAcceptsScopedFederation(t *testing.T) {
 	require.False(t, r.restoredModelCredentialAvailable(t.Context(), ai.ProviderAnthropic, credentials))
 }
 
+func TestRestoredModelAcceptsProvidersWithoutCredentials(t *testing.T) {
+	credentials := &mockCredStore{getCred: ai.Credential{Type: ai.CredentialTypeNone}}
+	rt, err := NewRuntime(RuntimeOptions{Settings: &ai.Settings{}, CredentialStore: credentials, IgnoreEnv: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(t.Context())) })
+	r := rt.(*runtime)
+	require.True(t, r.restoredModelCredentialAvailable(t.Context(), ai.ProviderClaudeAgent, credentials))
+	require.True(t, r.restoredModelCredentialAvailable(t.Context(), ai.ProviderOllama, nil))
+	require.False(t, r.restoredModelCredentialAvailable(t.Context(), ai.ProviderAnthropic, credentials))
+}
+
 type rotatingRequestCredentialStore struct {
 	*mockCredStore
 	reads int
