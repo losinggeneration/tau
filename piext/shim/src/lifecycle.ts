@@ -18,13 +18,19 @@ export function scheduleExit(delayMs: number = 150): void {
  * Exit when the host (tau) process dies. A child's ppid only changes when
  * its parent dies and it is reparented (to init or a subreaper), so a
  * changed ppid is a reliable host-death signal.
+ *
+ * hostPid is the ppid observed at startup, and must be captured before any
+ * async work: if the host dies while the shim is still starting up (cert
+ * generation, gRPC bind), the ppid has already changed by the time the
+ * check runs, and reading it here would record the reaper's pid as the
+ * baseline — the shim would then never notice the host is gone.
  */
 export function exitWhenOrphaned(
+	hostPid: number,
 	pollMs: number = 2000,
 	getPPid: () => number = () => process.ppid,
 	exit: (code: number) => void = (code) => process.exit(code),
 ): void {
-	const hostPid = getPPid();
 	const timer = setInterval(() => {
 		if (getPPid() !== hostPid) {
 			exit(0);

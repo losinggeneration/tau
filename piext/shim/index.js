@@ -6,5 +6,11 @@
 
 import { createJiti } from "jiti";
 
+// Capture the host's pid before jiti loads anything. Loading the TS module
+// graph takes long enough that the host can die meanwhile; reading
+// process.ppid after that would capture the reaper's pid instead of the
+// host's, and the shim would never notice it was orphaned.
+globalThis.__tauShimHostPid = process.ppid;
+
 const jiti = createJiti(import.meta.url, { interopDefault: true });
 await jiti.import("./src/index.ts", { default: true });

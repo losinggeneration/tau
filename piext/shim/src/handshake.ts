@@ -16,6 +16,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildMTLSMaterial, derToRawBase64, generateSelfSignedCert, type MTLSMaterial } from "./cert.ts";
+import { ownFile, ownTempDir } from "./cleanup.ts";
 
 export const MAGIC_COOKIE_KEY = "TAU_PLUGIN_API_VERSION";
 export const MAGIC_COOKIE_VALUE = "1";
@@ -47,11 +48,17 @@ function verifyMagicCookie(): void {
  * when the host uses go-plugin's RunnerFunc path; for our path (tau launches
  * a subprocess directly) it's typically unset, so fall back to a fresh
  * per-process dir under os.tmpdir().
+ *
+ * The returned dir is recorded for cleanup: a dir we create here is ours to
+ * remove, whereas a host-provided dir is not (we only own the socket file
+ * inside it).
  */
 function pickSocketDir(): string {
 	const env = process.env["PLUGIN_UNIX_SOCKET_DIR"];
 	if (env && env !== "") return env;
-	return fs.mkdtempSync(path.join(os.tmpdir(), "tau-pi-shim-"));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tau-pi-shim-"));
+	ownTempDir(dir);
+	return dir;
 }
 
 /**
@@ -65,6 +72,9 @@ export async function prepareHandshake(_pluginName: string): Promise<HandshakePr
 
 	const sockDir = pickSocketDir();
 	const sockPath = path.join(sockDir, `plugin-${process.pid}.sock`);
+	// The socket file is ours in either case — the host-provided dir is
+	// removed by the host, but only we know which file we put in it.
+	ownFile(sockPath);
 	// Clear a stale socket file from a crashed previous run (same pid reuse).
 	try {
 		fs.unlinkSync(sockPath);
