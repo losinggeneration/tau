@@ -876,13 +876,19 @@ func (s *Server) handleResumeSession(ctx context.Context, cmd *Command) error {
 		}
 	}
 
-	if err := s.replaceSession(ctx, sdk.SessionOptions{
-		SessionID:     args.ID,
-		Model:         s.modelOverride,
-		ThinkingLevel: s.thinkingLevel,
-	}, "resume"); err != nil {
+	// The resumed session restores the model and thinking level it recorded;
+	// they then become the worker's current ones for later new sessions and forks.
+	if err := s.replaceSession(ctx, sdk.SessionOptions{SessionID: args.ID}, "resume"); err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
+	s.sessionMu.Lock()
+	if s.session != nil {
+		s.modelOverride = s.session.State().Model()
+		if statser, ok := s.session.(sdk.Statser); ok {
+			s.thinkingLevel = cmp.Or(statser.Stats().ThinkingLevel, s.thinkingLevel)
+		}
+	}
+	s.sessionMu.Unlock()
 
 	return s.sendResult(cmd.ID, map[string]any{
 		"ok":         true,

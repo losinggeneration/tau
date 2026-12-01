@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -195,6 +196,18 @@ type mockRuntime struct {
 	storage       *session.Storage // optional, set by tests that exercise persistence
 	newCount      int
 	resumeCount   int
+	// savedModel is the model recorded in the session file that resume
+	// restores unless the caller overrides it.
+	savedModel    string
+	savedThinking string
+}
+
+// resumedMockSession reports the thinking level the resumed session restored,
+// as the SDK session does through Stats.
+type resumedMockSession struct{ *mockSession }
+
+func (s resumedMockSession) Stats() sdk.SessionStats {
+	return sdk.SessionStats{SessionID: s.id, Model: s.state.Model(), ThinkingLevel: s.thinking}
 }
 
 func (m *mockRuntime) NewSession(ctx context.Context, opts sdk.SessionOptions) (sdk.Session, error) {
@@ -219,7 +232,14 @@ func (m *mockRuntime) UnpinSession(ctx context.Context, id string) error { retur
 func (m *mockRuntime) ResumeSession(ctx context.Context, id string, opts sdk.SessionOptions) (sdk.Session, error) {
 	m.resumeCount++
 	m.session = newMockSession(id, opts.CWD)
+	if model := cmp.Or(opts.Model, m.savedModel); model != "" {
+		m.session.state = sdk.NewSessionState(id, model, opts.CWD)
+	}
 	m.session.runtime = m
+	if m.savedThinking != "" {
+		m.session.thinking = cmp.Or(opts.ThinkingLevel, m.savedThinking)
+		return resumedMockSession{m.session}, nil
+	}
 	return m.session, nil
 }
 

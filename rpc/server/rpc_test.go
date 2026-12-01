@@ -18,6 +18,7 @@ import (
 	"github.com/losinggeneration/tau/sdk"
 	"github.com/losinggeneration/tau/ui"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ─── protocol-level envelope tests ─────────────────────────────────────────
@@ -851,6 +852,43 @@ func TestRPCSessionResumeSeqReset(t *testing.T) {
 	if rt.SessionID() != "test-session" {
 		t.Errorf("expected resumed session ID=test-session, got %q", rt.SessionID())
 	}
+}
+
+func TestRPCResumeKeepsSessionModel(t *testing.T) {
+	rt := &mockRuntime{savedModel: "zai/glm-5.3-flash", savedThinking: "low"}
+	h := newTestHarness(t, rt, nil)
+	defer h.close()
+
+	request := func(id, command string) map[string]any {
+		t.Helper()
+		h.send(t, command)
+		lines := h.readUntil(t, timeout, func(line string) bool {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(line), &obj); err != nil {
+				return false
+			}
+			return obj["type"] == "response" && obj["id"] == id
+		})
+		require.NotEmpty(t, lines, "no %s response", id)
+		resp := parseResp(t, lines[len(lines)-1])
+		require.Equal(t, true, resp["ok"], "%s failed: %v", id, resp)
+		return resp
+	}
+
+	request("keep-new", `{"id":"keep-new","type":"new_session","args":{"cwd":"/tmp"}}`)
+	request("keep-model", `{"id":"keep-model","type":"set_model","args":{"model_spec":"anthropic/claude-opus-4-6"}}`)
+	request("keep-thinking", `{"id":"keep-thinking","type":"set_thinking_level","args":{"level":"high"}}`)
+	request("keep-resume", `{"id":"keep-resume","type":"resume_session","args":{"id":"saved-session"}}`)
+
+	require.Equal(t, "zai/glm-5.3-flash", rt.session.State().Model(), "resume must restore the saved session's model")
+	state := request("keep-state", `{"id":"keep-state","type":"get_state"}`)
+	require.Equal(t, "zai/glm-5.3-flash", state["result"].(map[string]any)["model"])
+	require.Equal(t, "low", rt.session.thinking, "resume must restore the saved session's thinking level")
+
+	request("keep-next", `{"id":"keep-next","type":"new_session","args":{"cwd":"/tmp"}}`)
+	require.Equal(t, "zai/glm-5.3-flash", rt.session.State().Model(), "a new session continues with the resumed model")
+	state = request("keep-next-state", `{"id":"keep-next-state","type":"get_state"}`)
+	require.Equal(t, "low", state["result"].(map[string]any)["thinking_level"], "a new session continues with the resumed thinking level")
 }
 
 // ─── event envelope shape (with mock events) ──────────────────────────────
