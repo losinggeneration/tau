@@ -95,6 +95,8 @@ type coordinator struct {
 	launchTimeout  time.Duration
 	generation     string
 	receipts       *receiptStore
+	running        *runningSet
+	noRestore      bool
 	resolveDir     func(string) (string, error)
 	sessionDir     SessionDirectoryFunc
 	locateSession  SessionLocatorFunc
@@ -152,6 +154,7 @@ type restartWatch struct {
 }
 
 type worker struct {
+	stopped      bool // a plain stop was routed; never record it as running again
 	restarting   bool
 	restartRoute string // pending shutdown; a refusal cancels restarting
 	instance     Instance
@@ -215,6 +218,12 @@ func WithSessionLocator(fn SessionLocatorFunc) RecoverableOption {
 	return func(co *coordinator) { co.locateSession = fn }
 }
 
+// WithoutInstanceRestore keeps the coordinator from relaunching instances
+// that were running when the host went down. It still tracks them.
+func WithoutInstanceRestore() RecoverableOption {
+	return func(co *coordinator) { co.noRestore = true }
+}
+
 // WithWorkerBuild supplies the build identity of the executable used for new workers.
 // The callback runs outside the registry lock and returns empty when unknown.
 func WithWorkerBuild(build func() string) RecoverableOption {
@@ -235,7 +244,10 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		}
 	}()
 
-	var receipts *receiptStore
+	var (
+		receipts *receiptStore
+		running  *runningSet
+	)
 	if receiptDir != "" {
 		receipts, err = openReceiptStore(receiptDir)
 		if err != nil {
@@ -243,6 +255,10 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		}
 		if _, err := receipts.prune(time.Now()); err != nil {
 			return fmt.Errorf("initialize launch receipts: %w", err)
+		}
+		running, err = openRunningSet(receiptDir)
+		if err != nil {
+			return err
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -252,6 +268,7 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		launchTimeout:    timeout,
 		generation:       uuid.NewString(),
 		receipts:         receipts,
+		running:          running,
 		resolveDir:       resolveProjectDir,
 		conns:            make(chan struct{}, maxConnections),
 		clients:          make(map[string]*client),
@@ -268,6 +285,10 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 	defer co.wg.Wait()
 	defer cancel()
 	co.wg.Go(co.monitorWorkers)
+	if running != nil {
+		co.wg.Go(func() { running.run(ctx) })
+		co.wg.Go(co.restoreInstances)
+	}
 	stop := context.AfterFunc(ctx, ep.closeListener)
 	defer stop()
 
@@ -493,11 +514,15 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 		sessionName = cmp.Or(sessionName, existing.sessionName)
 	}
 	w := &worker{instance: record, name: inst.Name, firstPrompt: firstPrompt, sessionName: sessionName, buildID: buildID, link: link, routes: make(map[string]route), tokenHash: hash, epoch: epoch}
+	if existing != nil {
+		w.stopped = existing.stopped
+	}
 	if co.receipts != nil {
 		w.receiptID = key
 		w.lastPong = time.Now()
 	}
 	co.workers[record.ID] = w
+	co.recordRunning(w)
 	send(link, Frame{Type: TypeWelcome, Version: Version, Role: RoleWorker, Generation: co.generation, InstanceID: record.ID, Instance: &record, Operations: []string{TypeCommand, TypeRegister, TypeEvent, TypeResponse}, Limits: protocolLimits()})
 	co.broadcast(Frame{Type: TypeInstanceUpdate, InstanceID: record.ID, SessionID: record.SessionID, Instance: &record})
 	co.announceReplacement(w)
@@ -947,6 +972,11 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 			w.restarting, w.restartRoute = false, ""
 			if restart {
 				w.trackRestart(c, f.ID)
+			} else if co.running != nil {
+				// A plain shutdown ends the worker even when its cleanup fails.
+				// A restart keeps the entry until the replacement registers.
+				w.stopped = true
+				co.running.remove(f.InstanceID)
 			}
 		}
 	default:
@@ -1101,19 +1131,11 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		co.mu.Unlock()
 		return
 	}
-	pl := &pendingLaunch{token: rand.Text(), cwd: cwd, sessionID: f.SessionID, name: f.Name, requestID: f.RequestID, ready: make(chan Instance, 1), registered: make(chan struct{})}
+	pl := newPendingLaunch(cwd, f.SessionID, f.Name, f.RequestID)
 	co.launches[id] = pl
 	co.mu.Unlock()
 
-	var inst Instance
-	if co.receipts != nil {
-		pl.lifetime, receiptErr = co.receipts.create(f.RequestID, launchReceipt{
-			InstanceID: id, CWD: cwd, Generation: co.generation, TokenHash: sha256.Sum256([]byte(pl.token)),
-		})
-	}
-	if receiptErr == nil {
-		inst, err = co.superviseLaunch(id, pl)
-	}
+	inst, receiptErr, err := co.spawn(id, pl)
 
 	co.mu.Lock()
 	defer co.mu.Unlock()
@@ -1134,6 +1156,25 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		return
 	}
 	send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, SessionID: inst.SessionID, Instance: &inst})
+}
+
+func newPendingLaunch(cwd, sessionID, name, requestID string) *pendingLaunch {
+	return &pendingLaunch{token: rand.Text(), cwd: cwd, sessionID: sessionID, name: name, requestID: requestID, ready: make(chan Instance, 1), registered: make(chan struct{})}
+}
+
+// spawn records the launch receipt, then runs and supervises the launcher.
+// The caller has added pl to co.launches and removes it afterwards.
+func (co *coordinator) spawn(id string, pl *pendingLaunch) (inst Instance, receiptErr, err error) {
+	if co.receipts != nil {
+		pl.lifetime, receiptErr = co.receipts.create(pl.requestID, launchReceipt{
+			InstanceID: id, CWD: pl.cwd, Generation: co.generation, TokenHash: sha256.Sum256([]byte(pl.token)),
+		})
+		if receiptErr != nil {
+			return inst, receiptErr, nil
+		}
+	}
+	inst, err = co.superviseLaunch(id, pl)
+	return inst, nil, err
 }
 
 func (co *coordinator) replyReceiptError(c *client, f Frame, err error) {
@@ -1315,6 +1356,7 @@ func (co *coordinator) handleWorker(w *worker, f Frame) {
 		if f.Instance.LastActivity.After(w.instance.LastActivity) {
 			w.instance.LastActivity = f.Instance.LastActivity
 		}
+		co.recordRunning(w)
 		inst := w.instance
 		if f.ID != "" {
 			send(w.link, Frame{Type: TypeResponse, ID: f.ID, InstanceID: id, Instance: &inst})

@@ -165,12 +165,8 @@ func (s *receiptStore) create(id string, r launchReceipt) (_ *os.File, err error
 }
 
 func syncReceiptDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open launch receipt directory: %w", err)
-	}
-	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
-		return fmt.Errorf("sync launch receipt directory: %w", err)
+	if err := syncDir(path); err != nil {
+		return fmt.Errorf("launch receipts: %w", err)
 	}
 	return nil
 }
@@ -178,23 +174,11 @@ func syncReceiptDir(path string) error {
 // Persist the watermark before deleting anything. Time moving backwards (even
 // across a restart) must not make any deleted request ID eligible again.
 func (s *receiptStore) saveCutoff(cutoff time.Time) error {
-	path := filepath.Join(s.dir, "cutoff")
-	temp := path + ".tmp"
-	f, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("open launch cutoff snapshot: %w", err)
+	data := strconv.FormatInt(cutoff.UnixMilli(), 10)
+	if err := writeFileSynced(filepath.Join(s.dir, "cutoff"), []byte(data)); err != nil {
+		return fmt.Errorf("save launch cutoff: %w", err)
 	}
-	_, err = f.WriteString(strconv.FormatInt(cutoff.UnixMilli(), 10))
-	if err != nil {
-		return fmt.Errorf("write launch cutoff snapshot: %w", errors.Join(err, f.Close()))
-	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return fmt.Errorf("sync launch cutoff snapshot: %w", err)
-	}
-	if err := os.Rename(temp, path); err != nil {
-		return fmt.Errorf("publish launch cutoff snapshot: %w", err)
-	}
-	return syncReceiptDir(s.dir)
+	return nil
 }
 
 // prune returns the keys for which it both proved exit and removed a receipt.

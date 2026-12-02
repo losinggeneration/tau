@@ -69,10 +69,18 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))
-	run := func(ctx context.Context, path string, launch coord.LaunchFunc) error {
-		return coord.RunRecoverable(ctx, path, receiptDir, launch, coord.WithSessionDirectory(sessionDirectory), coord.WithSessionLocator(func(ctx context.Context, ref, hint string) (string, string, error) {
+	opts := []coord.RecoverableOption{
+		coord.WithSessionDirectory(sessionDirectory),
+		coord.WithSessionLocator(func(ctx context.Context, ref, hint string) (string, string, error) {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
-		}), coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }))
+		}),
+		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
+	}
+	if !cmd.Bool("restore-instances") {
+		opts = append(opts, coord.WithoutInstanceRestore())
+	}
+	run := func(ctx context.Context, path string, launch coord.LaunchFunc) error {
+		return coord.RunRecoverable(ctx, path, receiptDir, launch, opts...)
 	}
 	addr := cmd.String("websocket")
 	if addr == "" {

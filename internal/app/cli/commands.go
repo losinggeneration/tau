@@ -324,6 +324,7 @@ var daemonCmd = &cli.Command{
 		&cli.StringFlag{Name: "websocket", Usage: "Opt-in WebSocket bridge address (loopback host:port)"},
 		&cli.StringFlag{Name: "websocket-token", Usage: "Static bearer token for the WebSocket bridge", Sources: cli.EnvVars("TAU_WEBSOCKET_TOKEN")},
 		&cli.BoolFlag{Name: "systemd-user-unit", Usage: "Print a systemd user unit"},
+		&cli.BoolFlag{Name: "restore-instances", Value: true, Usage: "Relaunch instances that went down with the host, awaiting input"},
 	},
 	Commands: []*cli.Command{
 		{
