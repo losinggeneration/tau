@@ -756,6 +756,7 @@ func TestParseClaudeAgentUsageLimitError(t *testing.T) {
 		{"weekly invalid date", "You've hit your weekly limit · resets Nov 31, 6am (America/Los_Angeles)", "2026-11-07T22:00:00Z", ""},
 		{"weekly invalid clock", "You've hit your weekly limit · resets Nov 12, 6:99am (America/Los_Angeles)", "2026-11-07T22:00:00Z", ""},
 		{"weekly invalid zone", "You've hit your weekly limit · resets Nov 12, 6am (Unknown/Zone)", "2026-11-07T22:00:00Z", ""},
+		{"model limit", "You've hit your Fable limit · resets 6am (America/Los_Angeles). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.", "2026-10-11T12:00:00Z", "2026-10-11T13:00:00Z"},
 		{"recorded", "You've hit your session limit · resets 6:10am (America/Los_Angeles)", "2026-10-11T12:39:52Z", "2026-10-11T13:10:00Z"},
 		{"tomorrow", "You've hit your session limit · resets 6:10am (America/Los_Angeles)", "2026-10-11T14:00:00Z", "2026-10-12T13:10:00Z"},
 		{"no minutes", "You've hit your session limit · resets 12am (Asia/Tokyo)", "2026-10-11T12:00:00Z", "2026-10-11T15:00:00Z"},

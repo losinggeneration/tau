@@ -660,7 +660,7 @@ func (e *ClaudeAgentUsageLimitError) Error() string {
 	return fmt.Sprintf("%s: %s. Available again at %s", ProviderClaudeAgent, e.Message, e.ResetsAt.Format(time.DateTime))
 }
 
-var claudeAgentResetPattern = regexp.MustCompile(`(?i)You've hit your (?:session|5-hour|weekly) limit\s*·\s*resets (?:([a-z]{3} \d{1,2}), )?(\d{1,2}(?::\d{2})?[ap]m) \(([^()]+)\)`)
+var claudeAgentResetPattern = regexp.MustCompile(`(?i)You've hit your [\w .-]+? limit\s*·\s*resets (?:([a-z]{3} \d{1,2}), )?(\d{1,2}(?::\d{2})?[ap]m) \(([^()]+)\)`)
 
 func parseClaudeAgentUsageLimitError(message string, now time.Time) *ClaudeAgentUsageLimitError {
 	match := claudeAgentResetPattern.FindStringSubmatch(message)
