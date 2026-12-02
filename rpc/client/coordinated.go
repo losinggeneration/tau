@@ -637,6 +637,9 @@ type SnapshotState struct {
 	IsCompacting bool              `json:"is_compacting,omitempty"`
 	Queue        json.RawMessage   `json:"queue,omitempty"`
 	Stats        *sdk.SessionStats `json:"stats,omitempty"`
+	// Statuses are the plugin status lines by key, as set through
+	// ui_set_status. Later ui_set_status events replace them.
+	Statuses map[string]string `json:"statuses,omitempty"`
 }
 
 // History is one page of persisted conversation, newest last. Pass Before

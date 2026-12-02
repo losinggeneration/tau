@@ -3069,6 +3069,22 @@ func (a *App) setStatus(key, text string) {
 // dead code — nothing in production ever wrote footerData.extensionStatuses —
 // and put persistent extension text in the region the spec reserves for
 // transient loaders.
+// replaceExtensionStatuses swaps every plugin status for statuses, as a
+// coordinated reset reports them.
+func (a *App) replaceExtensionStatuses(statuses map[string]string) {
+	if a == nil || a.footer == nil || a.footer.data == nil {
+		return
+	}
+	for key := range a.footer.data.extensionStatuses {
+		if _, ok := statuses[key]; !ok {
+			a.setExtensionStatus(key, "")
+		}
+	}
+	for key, text := range statuses {
+		a.setExtensionStatus(key, text)
+	}
+}
+
 func (a *App) setExtensionStatus(key, text string) {
 	if a == nil || key == "" || a.footer == nil || a.footer.data == nil {
 		return

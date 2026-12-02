@@ -195,6 +195,9 @@ func (a *App) applyCoordinatedEvent(ev sdk.Event) {
 			a.clearPendingAttachments(a.loopContext())
 		}
 		a.coordinatedBash = ""
+		if reset.Snapshot != nil {
+			a.replaceExtensionStatuses(reset.Snapshot.State.Statuses)
+		}
 		a.replaceConversation(NewConversationModel())
 		appendHistoryToConversation(a.conv, reset.History)
 		a.historyNext = reset.HistoryBefore
@@ -261,6 +264,31 @@ func (a *App) applyCoordinatedEvent(ev sdk.Event) {
 		}
 	case "queue_update":
 		a.syncPendingFromSession(a.loopContext())
+	case "ui_set_status":
+		key, _ := plString(ev.Payload, "key")
+		message, _ := plString(ev.Payload, "message")
+		a.setExtensionStatus(key, message)
+	case "ui_set_widget":
+		key, _ := plString(ev.Payload, "key")
+		var lines []string
+		if raw, ok := payloadValue(ev.Payload, "lines").([]any); ok {
+			for _, line := range raw {
+				text, _ := line.(string)
+				lines = append(lines, text)
+			}
+		}
+		a.setWidget(key, lines, "above")
+	case "ui_notify":
+		message, _ := plString(ev.Payload, "message")
+		level, _ := payloadValue(ev.Payload, "level").(float64)
+		if message != "" && a.conv != nil {
+			if baseui.NotifyLevel(level) == baseui.NotifyError {
+				a.conv.AddError(message)
+			} else {
+				a.conv.AddSystem(message)
+			}
+			a.refreshChat()
+		}
 	case "ui_confirm", "ui_select", "ui_input", "ui_resolved":
 		a.refreshCoordinatedDialogs()
 	case "session_start", "model_change", "thinking_level_change":

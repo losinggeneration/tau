@@ -519,6 +519,9 @@ func (w *workerWriter) getSnapshot(cmd *Command) error {
 		"is_streaming": state.IsStreaming(), "tokens": state.TotalTokens(),
 		"is_compacting": compacting, "queue": queue,
 	}, live, dialogs}
+	if s.pluginManager != nil {
+		result.State["statuses"] = s.pluginManager.UIStatuses()
+	}
 	data, err := json.Marshal(result)
 	if err != nil {
 		return s.sendErrorResult(cmd.ID, err)

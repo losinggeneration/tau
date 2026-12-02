@@ -13,6 +13,7 @@ import (
 	rpcclient "github.com/losinggeneration/tau/rpc/client"
 	"github.com/losinggeneration/tau/sdk"
 	tauui "github.com/losinggeneration/tau/tui"
+	baseui "github.com/losinggeneration/tau/ui"
 )
 
 func TestCoordinatedBashCompletionPreservesOutput(t *testing.T) {
@@ -150,4 +151,32 @@ func TestCoordinatedResetRestoresUsageLimitNotice(t *testing.T) {
 	if got := a.workingMessage(); got != defaultWorkingMessage {
 		t.Fatalf("workingMessage after wait ended = %q, want %q", got, defaultWorkingMessage)
 	}
+}
+
+func TestCoordinatedPluginStatusAndNotify(t *testing.T) {
+	s, _ := openCoordTestSession(t, newCoordFake(t))
+	a := newTestApp(t)
+	a.sess, a.coordinated = s, s
+	a.footer = newFooterForTest()
+	a.status = tauui.NewStatusEntriesView(5)
+	a.dialogPicker = tauui.NewDialogPicker()
+	a.applyCoordinatedEvent(nextCoordEvent(t, s))
+
+	reset := CoordinatedReset{SessionID: "s1", Snapshot: &rpcclient.Snapshot{State: rpcclient.SnapshotState{
+		Statuses: map[string]string{"ponytail": "ULTRA"},
+	}}}
+	a.applyCoordinatedEvent(sdk.Event{Type: CoordinatedResetEvent, SessionID: "s1", Payload: reset})
+	require.Equal(t, map[string]string{"ponytail": "ULTRA"}, a.footer.data.extensionStatuses)
+
+	a.applyCoordinatedEvent(sdk.Event{Type: "ui_set_status", Payload: map[string]any{"key": "lint", "message": "3 warnings"}})
+	a.applyCoordinatedEvent(sdk.Event{Type: "ui_set_status", Payload: map[string]any{"key": "ponytail", "message": ""}})
+	require.Equal(t, map[string]string{"lint": "3 warnings"}, a.footer.data.extensionStatuses)
+
+	a.applyCoordinatedEvent(sdk.Event{Type: "ui_notify", Payload: map[string]any{"level": float64(baseui.NotifyError), "message": "Unknown mode."}})
+	require.True(t, slices.ContainsFunc(a.conv.Messages(), func(m Message) bool { return m.IsError && m.Text == "Unknown mode." }), "%#v", a.conv.Messages())
+
+	// A reset drops statuses the worker no longer reports.
+	reset.Snapshot.State.Statuses = nil
+	a.applyCoordinatedEvent(sdk.Event{Type: CoordinatedResetEvent, SessionID: "s1", Payload: reset})
+	require.Empty(t, a.footer.data.extensionStatuses)
 }

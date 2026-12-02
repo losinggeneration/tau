@@ -892,6 +892,18 @@ func (m *Manager) SetUI(impl ui.UI) {
 	}
 }
 
+// UIStatuses returns the retained plugin statuses by key, for clients that
+// attach after a plugin set them.
+func (m *Manager) UIStatuses() map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string, len(m.uiStatus))
+	for _, s := range m.uiStatus {
+		out[s.key] = s.message
+	}
+	return out
+}
+
 // uiSetStatus retains the status for key and forwards it to the attached UI.
 // An empty message is how a plugin clears its indicator, so the key is dropped
 // rather than retained as an empty replay.
