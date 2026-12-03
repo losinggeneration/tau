@@ -500,25 +500,36 @@ func (s *CoordinatedSession) History(before string, limit int) ([]sdk.HistoryEnt
 }
 
 // GetForgetEntries lists the entries /forget can drop from, oldest first.
+// The worker pages them so each reply fits one coordinator frame.
 func (s *CoordinatedSession) GetForgetEntries() ([]sdk.ForkEntry, error) {
+	var entries []sdk.ForkEntry
 	args := struct {
 		ExpectedSessionID string `json:"expected_session_id"`
-	}{s.ID()}
-	var out struct {
-		Entries []struct {
-			EntryID string `json:"entry_id"`
-			Role    string `json:"role"`
-			Text    string `json:"text"`
-		} `json:"entries"`
+		Before            string `json:"before,omitempty"`
+		Limit             int    `json:"limit"`
+	}{ExpectedSessionID: s.ID(), Limit: 500}
+	for {
+		var out struct {
+			Entries []struct {
+				EntryID string `json:"entry_id"`
+				Role    string `json:"role"`
+				Text    string `json:"text"`
+			} `json:"entries"`
+			More bool `json:"more"`
+		}
+		if err := s.call(s.ctx, coordinatedReadTimeout, "get_forget_entries", args, &out); err != nil {
+			return nil, err
+		}
+		page := make([]sdk.ForkEntry, 0, len(out.Entries)+len(entries))
+		for _, e := range out.Entries {
+			page = append(page, sdk.ForkEntry{EntryID: e.EntryID, Role: e.Role, Text: e.Text})
+		}
+		entries = append(page, entries...)
+		if !out.More || len(out.Entries) == 0 {
+			return entries, nil
+		}
+		args.Before = out.Entries[0].EntryID
 	}
-	if err := s.call(s.ctx, coordinatedReadTimeout, "get_forget_entries", args, &out); err != nil {
-		return nil, err
-	}
-	entries := make([]sdk.ForkEntry, 0, len(out.Entries))
-	for _, e := range out.Entries {
-		entries = append(entries, sdk.ForkEntry{EntryID: e.EntryID, Role: e.Role, Text: e.Text})
-	}
-	return entries, nil
 }
 
 // Forget drops entryID and everything after it. The worker announces the

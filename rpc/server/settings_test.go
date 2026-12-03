@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/losinggeneration/tau/agent/mcp"
 	"github.com/losinggeneration/tau/ai"
@@ -170,9 +173,70 @@ func TestSettingsCommandsReportNotSupported(t *testing.T) {
 func TestGetForkEntries(t *testing.T) {
 	var out bytes.Buffer
 	s := &Server{writer: &out, session: newSettingsMockSession("s")}
-	wantResult(t, runCommand(t, s, &out, "get_fork_entries", `{"expected_session_id":"s"}`), `{"entries":[{"entry_id":"e1","role":"user","text":"hi"}]}`)
-	wantResult(t, runCommand(t, s, &out, "get_fork_entries", ``), `{"entries":[{"entry_id":"e1","role":"user","text":"hi"}]}`)
+	wantResult(t, runCommand(t, s, &out, "get_fork_entries", `{"expected_session_id":"s"}`), `{"entries":[{"entry_id":"e1","role":"user","text":"hi"}],"more":false}`)
+	wantResult(t, runCommand(t, s, &out, "get_fork_entries", ``), `{"entries":[{"entry_id":"e1","role":"user","text":"hi"}],"more":false}`)
 	wantErrorCode(t, runCommand(t, s, &out, "get_fork_entries", `{"expected_session_id":"previous"}`), "session_changed")
+}
+
+// pickerMockSession lists entries for both the fork and forget pickers.
+type pickerMockSession struct {
+	*mockSession
+	entries []sdk.ForkEntry
+}
+
+func (s *pickerMockSession) GetForkEntries() ([]sdk.ForkEntry, error)   { return s.entries, nil }
+func (s *pickerMockSession) GetForgetEntries() ([]sdk.ForkEntry, error) { return s.entries, nil }
+func (s *pickerMockSession) Forget(string) error                        { return nil }
+
+func TestPickerEntriesFitOneFrame(t *testing.T) {
+	entries := make([]sdk.ForkEntry, 3000)
+	for i := range entries {
+		entries[i] = sdk.ForkEntry{EntryID: fmt.Sprintf("e%d", i), Role: "user", Text: "line one\n\n  <tool> " + strings.Repeat("<", 5000)}
+	}
+	var out bytes.Buffer
+	s := &Server{writer: &out, session: &pickerMockSession{mockSession: newMockSession("s", "/"), entries: entries}}
+	type page struct {
+		Entries []struct {
+			EntryID string `json:"entry_id"`
+			Text    string `json:"text"`
+		} `json:"entries"`
+		More bool `json:"more"`
+	}
+	fetch := func(typ, args string) page {
+		t.Helper()
+		reply := runCommand(t, s, &out, typ, args)
+		if !reply.OK {
+			t.Fatalf("%s %s: %+v", typ, args, reply.Error)
+		}
+		// JSON escapes every "<" to six bytes, the worst case for a preview.
+		if n := out.Len(); n >= coord.MaxFrameBytes {
+			t.Fatalf("%s %s reply is %d bytes, want under the %d byte frame", typ, args, n, coord.MaxFrameBytes)
+		}
+		var p page
+		if err := json.Unmarshal(reply.Result, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, typ := range []string{"get_fork_entries", "get_forget_entries"} {
+		p := fetch(typ, `{"expected_session_id":"s"}`)
+		if len(p.Entries) != 200 || p.Entries[0].EntryID != "e2800" || p.Entries[199].EntryID != "e2999" || !p.More {
+			t.Fatalf("%s first page = %d entries %s..%s more=%v", typ, len(p.Entries), p.Entries[0].EntryID, p.Entries[len(p.Entries)-1].EntryID, p.More)
+		}
+		if text := p.Entries[0].Text; !strings.HasPrefix(text, "line one <tool> <<") || !strings.HasSuffix(text, "…") || utf8.RuneCountInString(text) != 201 {
+			t.Fatalf("%s preview = %q (%d runes)", typ, text, utf8.RuneCountInString(text))
+		}
+
+		p = fetch(typ, `{"before":"e2800","limit":5000}`)
+		if len(p.Entries) != 500 || p.Entries[0].EntryID != "e2300" || p.Entries[499].EntryID != "e2799" || !p.More {
+			t.Fatalf("%s clamped page = %d entries more=%v", typ, len(p.Entries), p.More)
+		}
+		p = fetch(typ, `{"before":"e3","limit":10}`)
+		if len(p.Entries) != 3 || p.Entries[0].EntryID != "e0" || p.More {
+			t.Fatalf("%s last page = %+v more=%v", typ, p.Entries, p.More)
+		}
+		wantErrorCode(t, runCommand(t, s, &out, typ, `{"before":"gone"}`), "invalid_args")
+	}
 }
 
 func TestGetScopedModels(t *testing.T) {

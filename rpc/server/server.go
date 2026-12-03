@@ -1914,12 +1914,10 @@ func (s *Server) handleGetForkMessages(ctx context.Context, cmd *Command) error 
 	return s.sendError(cmd.ID, "not_supported", "get_fork_messages not supported in this session")
 }
 
-// handleGetForgetEntries lists the entries forget can drop from, oldest first.
+// handleGetForgetEntries pages the entries forget can drop from.
 func (s *Server) handleGetForgetEntries(ctx context.Context, cmd *Command) error {
-	var args struct {
-		Session string `json:"expected_session_id"`
-	}
-	if err := json.Unmarshal(cmd.Args, &args); err != nil {
+	var args pickerArgs
+	if err := unmarshalArgs(cmd.Args, &args); err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
 	_, f, err := sessionAs[sdk.Forgetter](ctx, s, args.Session, "forgetting messages")
@@ -1930,16 +1928,7 @@ func (s *Server) handleGetForgetEntries(ctx context.Context, cmd *Command) error
 	if err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
-	type entry struct {
-		EntryID string `json:"entry_id"`
-		Role    string `json:"role"`
-		Text    string `json:"text"`
-	}
-	out := make([]entry, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, entry{e.EntryID, e.Role, e.Text})
-	}
-	return s.sendResult(cmd.ID, map[string]any{"entries": out})
+	return s.sendPickerPage(cmd, args, entries)
 }
 
 // handleForget drops entry_id and everything after it. Coordinated clients

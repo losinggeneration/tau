@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/losinggeneration/tau/agent/mcp"
 	"github.com/losinggeneration/tau/ai"
@@ -41,11 +43,63 @@ func unmarshalArgs(raw json.RawMessage, v any) error {
 	return json.Unmarshal(raw, v)
 }
 
-// handleGetForkEntries lists the current branch's fork points, oldest first.
-func (s *Server) handleGetForkEntries(ctx context.Context, cmd *Command) error {
-	var args struct {
-		Session string `json:"expected_session_id"`
+const (
+	// pickerPageSize and pickerPageMax bound a picker page so it fits one
+	// coordinator frame even when every preview needs escaping.
+	pickerPageSize = 200
+	pickerPageMax  = 500
+	// pickerPreviewRunes caps an entry's text; the full message can carry a
+	// whole file in a tool call.
+	pickerPreviewRunes = 200
+)
+
+// pickerArgs pages a fork or forget picker from the newest entry back.
+type pickerArgs struct {
+	Session string `json:"expected_session_id"`
+	// Before is an entry ID from an earlier page; omitted means the newest.
+	Before string `json:"before"`
+	Limit  int    `json:"limit"`
+}
+
+// sendPickerPage replies with the page of entries just before args.Before,
+// oldest first, and whether older entries remain.
+func (s *Server) sendPickerPage(cmd *Command, args pickerArgs, entries []sdk.ForkEntry) error {
+	end := len(entries)
+	if args.Before != "" {
+		end = slices.IndexFunc(entries, func(e sdk.ForkEntry) bool { return e.EntryID == args.Before })
+		if end < 0 {
+			return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("entry %q is not in this session", args.Before))
+		}
 	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = pickerPageSize
+	}
+	start := max(0, end-min(limit, pickerPageMax))
+	type entry struct {
+		EntryID string `json:"entry_id"`
+		Role    string `json:"role"`
+		Text    string `json:"text"`
+	}
+	out := make([]entry, 0, end-start)
+	for _, e := range entries[start:end] {
+		out = append(out, entry{e.EntryID, e.Role, previewText(e.Text)})
+	}
+	return s.sendResult(cmd.ID, map[string]any{"entries": out, "more": start > 0})
+}
+
+// previewText collapses whitespace and cuts text to pickerPreviewRunes.
+func previewText(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if utf8.RuneCountInString(text) <= pickerPreviewRunes {
+		return text
+	}
+	return string([]rune(text)[:pickerPreviewRunes]) + "…"
+}
+
+// handleGetForkEntries pages the current branch's fork points.
+func (s *Server) handleGetForkEntries(ctx context.Context, cmd *Command) error {
+	var args pickerArgs
 	if err := unmarshalArgs(cmd.Args, &args); err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
@@ -57,16 +111,7 @@ func (s *Server) handleGetForkEntries(ctx context.Context, cmd *Command) error {
 	if err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
-	type entry struct {
-		EntryID string `json:"entry_id"`
-		Role    string `json:"role"`
-		Text    string `json:"text"`
-	}
-	out := make([]entry, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, entry{e.EntryID, e.Role, e.Text})
-	}
-	return s.sendResult(cmd.ID, map[string]any{"entries": out})
+	return s.sendPickerPage(cmd, args, entries)
 }
 
 // handleGetScopedModels reports the enabledModels patterns and the models

@@ -752,8 +752,13 @@ func TestCoordinatedSessionForgets(t *testing.T) {
 	if !strings.Contains(string(raw), `"expected_session_id":"s1"`) {
 		t.Fatalf("list args = %s", raw)
 	}
-	conn.reply(t, f, map[string]any{"entries": []map[string]string{{"entry_id": "e1", "role": "user", "text": "first"}}})
-	if r := <-listed; r.err != nil || !slices.Equal(r.v, []sdk.ForkEntry{{EntryID: "e1", Role: "user", Text: "first"}}) {
+	conn.reply(t, f, map[string]any{"entries": []map[string]string{{"entry_id": "e2", "role": "assistant", "text": "second"}}, "more": true})
+	f, raw = conn.expectCommand(t, "get_forget_entries")
+	if !strings.Contains(string(raw), `"before":"e2"`) {
+		t.Fatalf("older page args = %s", raw)
+	}
+	conn.reply(t, f, map[string]any{"entries": []map[string]string{{"entry_id": "e1", "role": "user", "text": "first"}}, "more": false})
+	if r := <-listed; r.err != nil || !slices.Equal(r.v, []sdk.ForkEntry{{EntryID: "e1", Role: "user", Text: "first"}, {EntryID: "e2", Role: "assistant", Text: "second"}}) {
 		t.Fatalf("entries = %+v, %v", r.v, r.err)
 	}
 
