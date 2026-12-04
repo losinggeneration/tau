@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -543,6 +544,69 @@ func TestSessionCompact(t *testing.T) {
 	if got != "focus" {
 		t.Errorf("instructions = %q, want %q", got, "focus")
 	}
+}
+
+func TestSessionCompactJoinsCanceledToolCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewManager(t.TempDir(), nil, nil)
+		host := NewHostService(manager)
+		entered := make(chan struct{})
+		canceled := make(chan struct{})
+		release := make(chan struct{})
+		callbackDone := make(chan error, 1)
+		manager.plugins["test"] = &PluginInfo{
+			Registrations: Registrations{Tools: []ToolRegistration{{Name: "compact"}}},
+			grpcClient: &mockPluginClient{onExecuteTool: func(ctx context.Context, _ *proto.ToolCall) (*proto.ToolResult, error) {
+				go func() {
+					// Host RPCs have a different context from ExecuteTool.
+					rpcCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("tau-plugin-name", "test"))
+					_, err := host.SessionCompact(rpcCtx, &proto.SessionCompactRequest{})
+					callbackDone <- err
+				}()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = WithToolCompactor(ctx, func(ctx context.Context, _ string) error {
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return ctx.Err()
+		})
+		toolDone := make(chan error, 1)
+		go func() {
+			_, err := manager.ExecutePluginToolResultForSession(ctx, "session", "compact", "tool-call", "{}")
+			toolDone <- err
+		}()
+		synctest.Wait()
+		select {
+		case <-entered:
+		default:
+			close(release)
+			t.Fatal("the compaction callback did not start")
+		}
+		cancel()
+		synctest.Wait()
+		var earlyErr error
+		var returnedEarly bool
+		select {
+		case earlyErr = <-toolDone:
+			returnedEarly = true
+		default:
+		}
+		close(release)
+		select {
+		case <-canceled:
+		default:
+			t.Fatal("canceling the tool did not cancel compaction")
+		}
+		require.False(t, returnedEarly, "tool returned before compaction finished: %v", earlyErr)
+		require.ErrorContains(t, <-callbackDone, "context canceled")
+		require.ErrorIs(t, <-toolDone, context.Canceled)
+	})
 }
 
 // TestSessionSendUserMessage_RoutesCorrectly checks the sender is called

@@ -872,6 +872,7 @@ type agentSession struct {
 	idleCustomDelivery   bool
 	// manualHistoryOperation marks admission held by Compact or Forget.
 	manualHistoryOperation bool
+	toolCompacting         bool
 	deferredRuns           []deferredRun
 	// runtime back-references the owning Runtime so the session can clear
 	// the runtime's current-session pointer on Close.
@@ -1515,8 +1516,6 @@ func (s *agentSession) runPreparedMessage(ctx context.Context, msg Message) erro
 	return s.agent.PromptMessages(ctx, messages)
 }
 
-// runLocked starts an agent run on a goroutine and streams its events. The
-// caller holds s.mu; runLocked releases it.
 func (s *agentSession) settingsSnapshot() *ai.Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1711,11 +1710,16 @@ func (s *agentSession) flushStartupCustom(ctx context.Context) {
 	}
 }
 
+type sessionRunKey struct{}
+
+// runLocked starts an agent run on a goroutine and streams its events. The
+// caller holds s.mu; runLocked releases it.
 func (s *agentSession) runLocked(ctx context.Context, run func(context.Context) error) <-chan Event {
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancelFn = cancel
 	done := make(chan struct{})
 	s.runDone = done
+	ctx = context.WithValue(ctx, sessionRunKey{}, done)
 	s.mu.Unlock()
 
 	events := make(chan Event, 64)
@@ -1854,6 +1858,24 @@ func (s *agentSession) Compact(ctx context.Context, customInstructions ...string
 	return s.compact(ctx, compactionTrigger{reason: compactionReasonManual}, instructions)
 }
 
+// compactFromTool runs while the agent is waiting on the calling tool. It
+// borrows the turn's admission rather than trying to start another operation.
+func (s *agentSession) compactFromTool(ctx context.Context, done chan struct{}, instructions string) error {
+	s.mu.Lock()
+	if s.closed || s.runDone != done || s.toolCompacting {
+		s.mu.Unlock()
+		return ErrSessionBusy
+	}
+	s.toolCompacting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.toolCompacting = false
+		s.mu.Unlock()
+	}()
+	return s.compact(ctx, compactionTrigger{reason: compactionReasonManual, fromTool: true}, strings.TrimSpace(instructions))
+}
+
 // interruptedRunGrace bounds the wait for a run a slash command interrupted.
 // A command issued from inside that run could otherwise wait on itself.
 const interruptedRunGrace = 2 * time.Second
@@ -1911,6 +1933,7 @@ const (
 type compactionTrigger struct {
 	reason    string
 	willRetry bool
+	fromTool  bool
 }
 
 // compact runs one compaction. Once compaction_start is raised, a failure
@@ -2023,6 +2046,17 @@ func (s *agentSession) compact(ctx context.Context, trigger compactionTrigger, i
 				keptMessages = sessionMessagesToAgentMessages(toKeep)
 				compactMessages = sessionMessagesToAgentMessages(toSummarize)
 			}
+		} else if trigger.fromTool {
+			// No file to find a cut point in. Keep the current tool call and
+			// any sibling results, so this tool's result has a matching call.
+			for i := len(compactMessages) - 1; i >= 0; i-- {
+				message := compactMessages[i]
+				if message != nil && message.Role == agent.RoleAssistant && slices.ContainsFunc(message.Content, func(block ai.ContentBlock) bool { return block.Type == ai.ContentBlockToolCall }) {
+					keptMessages = slices.Clone(compactMessages[i:])
+					compactMessages = compactMessages[:i]
+					break
+				}
+			}
 		}
 	}
 	compactMessages = slices.DeleteFunc(slices.Clone(compactMessages), func(message *agent.Message) bool {
@@ -2130,9 +2164,11 @@ func (s *agentSession) compact(ctx context.Context, trigger compactionTrigger, i
 		}
 	}
 	replacement = append(replacement, summaryMsg)
-	for _, message := range keptMessages {
-		if message.Role == agent.RoleAssistant {
-			message.StaleContextUsage = true
+	for i, message := range keptMessages {
+		if message != nil && message.Role == agent.RoleAssistant {
+			copy := *message
+			copy.StaleContextUsage = true
+			keptMessages[i] = &copy
 		}
 	}
 	s.agent.ReplaceMessages(collapseSystemBaselines(append(replacement, keptMessages...)))
@@ -2876,10 +2912,10 @@ func (s *agentSession) IsPersisted() bool {
 }
 
 func pluginAgentTool(mgr *plugins.Manager, pt plugins.ToolHandlerDesc) agent.Tool {
-	return sessionPluginAgentTool(mgr, pt, func() string { return "" })
+	return sessionPluginAgentTool(mgr, pt, nil)
 }
 
-func sessionPluginAgentTool(mgr *plugins.Manager, pt plugins.ToolHandlerDesc, sessionID func() string) agent.Tool {
+func sessionPluginAgentTool(mgr *plugins.Manager, pt plugins.ToolHandlerDesc, session func() *agentSession) agent.Tool {
 	var outputSchema map[string]any
 	var namespace *agent.ToolNamespace
 	var namespaceErr error
@@ -2961,7 +2997,18 @@ func sessionPluginAgentTool(mgr *plugins.Manager, pt plugins.ToolHandlerDesc, se
 			if err != nil {
 				return nil, fmt.Errorf("marshal plugin args: %w", err)
 			}
-			result, err := mgr.ExecutePluginToolResultForSession(ctx.Context, sessionID(), pt.Name, ctx.ToolCallID, string(argsJSON))
+			var sessionID string
+			callCtx := ctx.Context
+			if session != nil {
+				s := session()
+				sessionID = s.id
+				if done, ok := callCtx.Value(sessionRunKey{}).(chan struct{}); ok {
+					callCtx = plugins.WithToolCompactor(callCtx, func(rpcCtx context.Context, instructions string) error {
+						return s.compactFromTool(rpcCtx, done, instructions)
+					})
+				}
+			}
+			result, err := mgr.ExecutePluginToolResultForSession(callCtx, sessionID, pt.Name, ctx.ToolCallID, string(argsJSON))
 			if err != nil {
 				return nil, fmt.Errorf("plugin tool error: %w", err)
 			}
@@ -3037,7 +3084,7 @@ func (s *agentSession) reloadToolRegistryLocked() error {
 	var nextNames []string
 	for _, registered := range s.pluginManager.Tools() {
 		nextNames = append(nextNames, registered.Name)
-		candidate := toggledPluginTool(sessionPluginAgentTool(s.pluginManager, registered, func() string { return s.id }), registered, s.settings, s.pluginToggles)
+		candidate := toggledPluginTool(sessionPluginAgentTool(s.pluginManager, registered, func() *agentSession { return s }), registered, s.settings, s.pluginToggles)
 		selected := selectSessionTools([]agent.Tool{candidate}, s.toolAllowlist, s.toolDenylist)
 		for _, tool := range selected {
 			if index := slices.IndexFunc(tools, func(existing agent.Tool) bool { return existing.Name == tool.Name }); index >= 0 {
@@ -6359,7 +6406,7 @@ func (r *runtime) NewSession(ctx context.Context, opts SessionOptions) (ret Sess
 		if !r.noTools {
 			pluginTools := mgr.Tools()
 			for _, pt := range pluginTools {
-				tool := toggledPluginTool(sessionPluginAgentTool(mgr, pt, func() string { return hookSession.id }), pt, settings, ai.Toggles{})
+				tool := toggledPluginTool(sessionPluginAgentTool(mgr, pt, func() *agentSession { return hookSession }), pt, settings, ai.Toggles{})
 				agentCfg.Tools = append(agentCfg.Tools, tool)
 			}
 		}

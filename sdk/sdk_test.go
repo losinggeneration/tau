@@ -37,6 +37,8 @@ import (
 	"github.com/losinggeneration/tau/paths"
 	"github.com/losinggeneration/tau/ui"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -9089,6 +9091,114 @@ func (c *loadoutPluginClient) OnEvent(context.Context, *proto.Event, ...grpc.Cal
 
 func (c *loadoutPluginClient) Shutdown(context.Context, *proto.ShutdownRequest, ...grpc.CallOption) (*proto.ShutdownResponse, error) {
 	return &proto.ShutdownResponse{Graceful: true}, nil
+}
+
+type compactToolPlugin struct {
+	loadoutPluginClient
+	socket string
+}
+
+func (c *compactToolPlugin) ExecuteTool(ctx context.Context, _ *proto.ToolCall, _ ...grpc.CallOption) (result *proto.ToolResult, err error) {
+	conn, err := grpc.NewClient("unix:"+c.socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	ctx = metadata.AppendToOutgoingContext(ctx, "tau-plugin-name", "compactor")
+	if _, err := proto.NewHostClient(conn).SessionCompact(ctx, &proto.SessionCompactRequest{Instructions: "keep the plan"}); err != nil {
+		return &proto.ToolResult{IsError: true, Output: err.Error()}, nil
+	}
+	return &proto.ToolResult{Output: "compacted"}, nil
+}
+
+func TestSessionCompactFromPluginTool(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options SessionOptions
+	}{{name: "persisted"}, {name: "ephemeral", options: SessionOptions{NoSession: true}}} {
+		t.Run(tc.name, func(t *testing.T) { testSessionCompactFromPluginTool(t, tc.options) })
+	}
+}
+
+func testSessionCompactFromPluginTool(t *testing.T, options SessionOptions) {
+	t.Helper()
+	provider, model := registerRecordingProvider(t, "summary from plugin tool")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "compactor")
+	require.NoError(t, os.WriteFile(path, []byte("not executed"), 0o700))
+	plugin := &compactToolPlugin{loadoutPluginClient: loadoutPluginClient{registrations: &proto.Registrations{
+		Tools: []*proto.ToolRegistration{{Name: "compact", Parameters: map[string]string{"type": "object"}}},
+	}}}
+	mgr := agentplugins.NewManager(dir, nil, nil, agentplugins.WithPluginConnector(func(_ context.Context, _ string, _ *agentplugins.Manifest, _, socket string) (proto.PluginClient, func(), error) {
+		plugin.socket = socket
+		return plugin, func() {}, nil
+	}))
+	_, err := mgr.Load(t.Context(), path)
+	require.NoError(t, err)
+	rt, err := NewRuntime(RuntimeOptions{PluginManager: mgr, Settings: compactAllSettings(), Compaction: &CompactionSettings{Disabled: true}, SessionsDir: t.TempDir(), ExplicitModel: model, CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+	sess, err := rt.NewSession(t.Context(), options)
+	require.NoError(t, err)
+	other, err := rt.NewSession(t.Context(), SessionOptions{NoSession: true})
+	require.NoError(t, err)
+	s := sess.(*agentSession)
+	var observed []Event
+	s.SetEventObserver(func(e Event) { observed = append(observed, e) })
+	var nextPrompt *ai.Context
+	var calls int
+	s.agent, err = agent.New(agent.NewConfig(agent.WithModel(s.model), agent.WithTools(s.RegisteredTools()...), agent.WithStreamFn(func(ctx context.Context, _ *ai.Model, prompt *ai.Context, handler ai.EventHandler, _ ...ai.Option) error {
+		calls++
+		message := ai.AssistantMessage{Role: "assistant", Timestamp: 1234567890, StopReason: ai.StopReasonStop}
+		if calls == 1 {
+			message.Content = []ai.ContentBlock{{Type: ai.ContentBlockToolCall, Name: "compact", ID: "compact-1", Arguments: json.RawMessage(`{}`)}}
+			message.StopReason = ai.StopReasonToolUse
+		} else {
+			nextPrompt = prompt
+			message.Content = []ai.ContentBlock{{Type: ai.ContentBlockText, Text: "done"}}
+		}
+		handler(ctx, ai.Start{Partial: message})
+		handler(ctx, ai.Done{Reason: message.StopReason, Message: message})
+		return nil
+	})))
+	require.NoError(t, err)
+	events, err := sess.Send(testContext(t), Message{Text: "remember the original plan"})
+	require.NoError(t, err)
+	var results []map[string]any
+	for _, event := range collectSessionEvents(t, events) {
+		if event.Type == "tool_result" {
+			results = append(results, event.Payload.(map[string]any))
+		}
+	}
+	require.Len(t, results, 1)
+	require.Equal(t, "compacted", results[0]["output"])
+	require.Equal(t, false, results[0]["is_error"])
+	require.Equal(t, 2, calls)
+	require.Contains(t, ai.CurrentSystemPrompt(nextPrompt.Messages), "Session Summary: summary from plugin tool")
+	var hasCall, hasResult bool
+	for _, msg := range nextPrompt.Messages {
+		for _, block := range msg.ContentBlocks() {
+			hasCall = hasCall || (block.Type == ai.ContentBlockToolCall && block.ID == "compact-1")
+			hasResult = hasResult || (msg.Role == "toolResult" && block.Text == "compacted")
+		}
+		if text, ok := msg.ContentString(); ok {
+			hasResult = hasResult || (msg.Role == "toolResult" && text == "compacted")
+		}
+	}
+	require.True(t, hasCall && hasResult, "the next model call needs the tool call and its result")
+	require.NotContains(t, ai.CurrentSystemPrompt(agent.ConvertMessagesToAI(other.(*agentSession).agent.Messages())), "Session Summary:")
+	require.Len(t, observed, 2)
+	require.Equal(t, "compaction_start", observed[0].Type)
+	require.Equal(t, "compaction_end", observed[1].Type)
+	require.Equal(t, "keep the plan", observed[1].Payload.(map[string]any)["custom_instructions"])
+	require.NotNil(t, provider.LastPrompt())
+	if !options.NoSession {
+		reader, err := sessionpkg.ReadFile(sess.State().sessionPath)
+		require.NoError(t, err)
+		require.True(t, slices.ContainsFunc(reader.ContextEntries(), func(e sessionpkg.Entry) bool {
+			return e.Type == sessionpkg.EntryTypeCompaction && e.Summary != nil && *e.Summary == "summary from plugin tool"
+		}))
+	}
 }
 
 func TestPluginManagerSessionStartupAndReload(t *testing.T) {

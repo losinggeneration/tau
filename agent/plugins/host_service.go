@@ -536,13 +536,49 @@ func (m *Manager) SetCompactor(compact func(ctx context.Context, instructions st
 	m.compactor = compact
 }
 
-// SessionCompact implements Host.SessionCompact. Runs the active session's
-// compaction — the same path auto-compaction and /compact use.
+type toolCompactorKey struct{}
+
+// WithToolCompactor binds a Host.SessionCompact callback to a tool invocation.
+func WithToolCompactor(ctx context.Context, compact func(context.Context, string) error) context.Context {
+	return context.WithValue(ctx, toolCompactorKey{}, compact)
+}
+
+type toolCompaction struct {
+	ctx     context.Context
+	compact func(context.Context, string) error
+	busy    chan struct{}
+}
+
+func (c *toolCompaction) run(ctx context.Context, instructions string) error {
+	select {
+	case c.busy <- struct{}{}:
+		defer func() { <-c.busy }()
+	default:
+		return status.Error(codes.FailedPrecondition, "tool cannot compact this session right now")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	compactCtx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	return c.compact(compactCtx, instructions)
+}
+
+// SessionCompact implements Host.SessionCompact. A running plugin tool uses
+// the session that invoked it; calls outside a tool use the active session.
 func (h *HostService) SessionCompact(ctx context.Context, req *proto.SessionCompactRequest) (*proto.SessionCompactResponse, error) {
 	h.manager.mu.RLock()
 	compact := h.manager.compactor
+	calls := h.manager.toolCompactions[getPluginName(ctx)]
+	if len(calls) == 1 && calls[0].compact != nil {
+		compact = calls[0].run
+	}
 	h.manager.mu.RUnlock()
-
+	// The legacy RPC has no tool-call ID to distinguish concurrent calls.
+	if len(calls) > 1 {
+		return nil, status.Error(codes.FailedPrecondition, "cannot identify which tool requested compaction")
+	}
 	if compact == nil {
 		return &proto.SessionCompactResponse{Error: "compactor not configured"}, status.Errorf(codes.Unavailable, "compactor not configured")
 	}

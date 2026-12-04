@@ -236,9 +236,10 @@ type Manager struct {
 	customMessageSender        func(context.Context, json.RawMessage, *bool, string) error
 	sessionCustomMessageSender func(context.Context, string, json.RawMessage, *bool, string) error
 
-	// compactor routes plugin SessionCompact calls to the active session's
-	// Compact. May be nil.
-	compactor func(ctx context.Context, instructions string) error
+	// A tool's Host callback belongs to its own session, even if the active
+	// session changes while ExecuteTool is in flight.
+	compactor       func(ctx context.Context, instructions string) error
+	toolCompactions map[string][]*toolCompaction
 
 	// loadFn is the function used by AttemptLoadWithRetry to load a plugin.
 	// Defaults to m.Load. Tests can override to avoid launching subprocesses.
@@ -1532,7 +1533,29 @@ func (m *Manager) executeSessionToolResult(ctx context.Context, sessionID, plugi
 		return nil, fmt.Errorf("plugin %s: no gRPC client", pluginName)
 	}
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.ExecuteTool)
-	defer cancel()
+	compact, _ := ctx.Value(toolCompactorKey{}).(func(context.Context, string) error)
+	scope := &toolCompaction{ctx: execCtx, compact: compact, busy: make(chan struct{}, 1)}
+	m.mu.Lock()
+	if m.toolCompactions == nil {
+		m.toolCompactions = make(map[string][]*toolCompaction)
+	}
+	m.toolCompactions[pluginName] = append(m.toolCompactions[pluginName], scope)
+	m.mu.Unlock()
+	defer func() {
+		// A canceled ExecuteTool RPC can return before its Host RPC does.
+		// The agent must not publish tool results until the compactor exits.
+		cancel()
+		scope.busy <- struct{}{}
+		defer func() { <-scope.busy }()
+		m.mu.Lock()
+		remaining := slices.DeleteFunc(m.toolCompactions[pluginName], func(other *toolCompaction) bool { return other == scope })
+		if len(remaining) == 0 {
+			delete(m.toolCompactions, pluginName)
+		} else {
+			m.toolCompactions[pluginName] = remaining
+		}
+		m.mu.Unlock()
+	}()
 	result, err := client.ExecuteTool(execCtx, &proto.ToolCall{ToolName: toolName, ToolCallId: toolCallID, Arguments: arguments, SessionId: sessionID})
 	if err != nil {
 		return nil, fmt.Errorf("execute tool: %w", err)
