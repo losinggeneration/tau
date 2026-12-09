@@ -24,6 +24,9 @@ type endpoint struct {
 	path     string
 	lock     *flock.Flock
 	listener *net.UnixListener
+	// workers serves workers on WorkerSocketPath(path). Its directory holds
+	// no lock file, so exposing it read-only can't let anyone hold the lock.
+	workers *net.UnixListener
 
 	closeOnce sync.Once
 	closeErr  error
@@ -57,6 +60,23 @@ func listen(path string) (ep *endpoint, err error) {
 		}
 	}()
 
+	ep = &endpoint{path: path, lock: lock}
+	if ep.listener, err = listenSocket(path); err != nil {
+		return nil, err
+	}
+	workerPath := WorkerSocketPath(path)
+	if err := ensurePrivateDir(filepath.Dir(workerPath)); err != nil {
+		return nil, errors.Join(err, ep.cleanup())
+	}
+	if ep.workers, err = listenSocket(workerPath); err != nil {
+		return nil, errors.Join(err, ep.cleanup())
+	}
+	return ep, nil
+}
+
+// listenSocket replaces a stale socket at path and listens on it privately.
+// The caller holds the endpoint lock.
+func listenSocket(path string) (*net.UnixListener, error) {
 	if err := removeStaleSocket(path); err != nil {
 		return nil, err
 	}
@@ -65,32 +85,38 @@ func listen(path string) (ep *endpoint, err error) {
 		return nil, fmt.Errorf("listen coordinator socket: %w", err)
 	}
 	listener.SetUnlinkOnClose(false)
-	ep = &endpoint{path: path, lock: lock, listener: listener}
 	if err := os.Chmod(path, 0o600); err != nil {
 		err = fmt.Errorf("chmod coordinator socket: %w", err)
-		if cleanupErr := ep.cleanup(); cleanupErr != nil {
-			err = errors.Join(err, cleanupErr)
+		if closeErr := listener.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
-		return nil, err
+		return nil, errors.Join(err, os.Remove(path))
 	}
-	return ep, nil
+	return listener, nil
 }
 
 func (ep *endpoint) closeListener() {
 	ep.closeOnce.Do(func() {
-		if err := ep.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			ep.closeErr = fmt.Errorf("close coordinator listener: %w", err)
+		for _, listener := range []*net.UnixListener{ep.listener, ep.workers} {
+			if listener == nil {
+				continue
+			}
+			if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				ep.closeErr = errors.Join(ep.closeErr, fmt.Errorf("close coordinator listener: %w", err))
+			}
 		}
 	})
 }
 
-// cleanup removes the socket while still holding the lock. Unlocking is left
-// to the caller.
+// cleanup removes the sockets while still holding the lock. Unlocking is
+// left to the caller.
 func (ep *endpoint) cleanup() error {
 	ep.closeListener()
 	err := ep.closeErr
-	if removeErr := os.Remove(ep.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		err = errors.Join(err, fmt.Errorf("remove coordinator socket: %w", removeErr))
+	for _, path := range []string{ep.path, WorkerSocketPath(ep.path)} {
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove coordinator socket: %w", removeErr))
+		}
 	}
 	return err
 }
@@ -169,4 +195,11 @@ func removeStaleSocket(path string) error {
 		return fmt.Errorf("remove stale coordinator socket: %w", err)
 	}
 	return nil
+}
+
+// WorkerSocketPath returns the socket workers dial for the coordinator at
+// path. It sits in its own directory so a sandbox can expose it without the
+// client socket.
+func WorkerSocketPath(path string) string {
+	return filepath.Join(filepath.Dir(path), "worker", filepath.Base(path))
 }

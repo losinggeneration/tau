@@ -481,7 +481,7 @@ func runCoordinator(t *testing.T) (string, chan json.RawMessage) {
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- coord.Run(ctx, path, func(_ context.Context, req coord.LaunchRequest) error {
-			go fakeWorker(ctx, path, req, commands)
+			go fakeWorker(ctx, coord.WorkerSocketPath(path), req, commands)
 			return nil
 		})
 	}()

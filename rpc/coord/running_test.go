@@ -106,7 +106,7 @@ func (h *recoverableHarness) launch(ctx context.Context, r LaunchRequest) error 
 	// before the worker has read its welcome.
 	dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), testTimeout)
 	defer cancel()
-	link, welcome, err := Dial(dialCtx, h.path, Frame{Role: RoleWorker, Token: r.Token, Instance: inst, Position: &Position{InstanceID: inst.ID, Epoch: "epoch"}})
+	link, welcome, err := Dial(dialCtx, WorkerSocketPath(h.path), Frame{Role: RoleWorker, Token: r.Token, Instance: inst, Position: &Position{InstanceID: inst.ID, Epoch: "epoch"}})
 	if err != nil {
 		return err
 	}

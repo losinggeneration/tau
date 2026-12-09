@@ -70,7 +70,7 @@ func (h *harness) spawnWorker() LaunchFunc {
 				ID: req.InstanceID, NodeID: "node", CWD: req.CWD, SessionID: cmp.Or(req.SessionID, "session-"+req.InstanceID), PID: pid,
 				LaunchRequestID: req.LaunchRequestID,
 			}}
-			link, welcome, err := Dial(context.Background(), h.path, hello)
+			link, welcome, err := Dial(context.Background(), WorkerSocketPath(h.path), hello)
 			if err != nil {
 				h.t.Errorf("worker dial: %v", err)
 				return
@@ -202,6 +202,47 @@ func (h *harness) start(c *Link, id string) (Instance, *fakeWorker) {
 	return *resp.Instance, w
 }
 
+func TestWorkerSocketRejectsClients(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	h.client()
+	for name, tc := range map[string]struct {
+		path  string
+		hello Frame
+		code  string
+	}{
+		"client on the worker socket": {WorkerSocketPath(h.path), Frame{Role: RoleClient}, CodeInvalidRole},
+		// Workers launched before the split still dial the client socket.
+		"worker on the client socket": {h.path, Frame{Role: RoleWorker, Token: "guess", Instance: &Instance{ID: "x"}}, CodeUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := Dial(context.Background(), tc.path, tc.hello)
+			var protoErr *Error
+			if !errors.As(err, &protoErr) || protoErr.Code != tc.code {
+				t.Fatalf("Dial error = %v, want %s", err, tc.code)
+			}
+		})
+	}
+}
+
+func TestWorkerSocketFloodDoesNotBlockClients(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	h.client()
+	for range maxConnections {
+		conn, err := net.Dial("unix", WorkerSocketPath(h.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	link, _, err := Dial(ctx, h.path, Frame{Role: RoleClient})
+	if err != nil {
+		t.Fatalf("client dial with the worker socket full: %v", err)
+	}
+	_ = link.Close()
+}
+
 func TestHandshakeRejections(t *testing.T) {
 	h := startCoordinator(t, nil, launchTimeout)
 	_, welcome := h.client()
@@ -222,7 +263,11 @@ func TestHandshakeRejections(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := Dial(context.Background(), h.path, tc.hello)
+			path := h.path
+			if tc.hello.Role == RoleWorker {
+				path = WorkerSocketPath(h.path)
+			}
+			_, _, err := Dial(context.Background(), path, tc.hello)
 			var protoErr *Error
 			if !errors.As(err, &protoErr) || protoErr.Code != tc.code {
 				t.Fatalf("Dial error = %v, want %s", err, tc.code)
@@ -274,7 +319,7 @@ func TestWorkerTokenIsSingleUseAndBoundToInstance(t *testing.T) {
 		t.Fatalf("launch request = %+v", req)
 	}
 
-	_, _, err := Dial(context.Background(), h.path, Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{ID: "other"}})
+	_, _, err := Dial(context.Background(), WorkerSocketPath(h.path), Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{ID: "other"}})
 	var protoErr *Error
 	if !errors.As(err, &protoErr) || protoErr.Code != CodeUnauthorized {
 		t.Fatalf("mismatched instance error = %v", err)
@@ -286,7 +331,7 @@ func TestWorkerTokenIsSingleUseAndBoundToInstance(t *testing.T) {
 		t.Fatalf("launch error leaks token: %q", resp.Error.Message)
 	}
 
-	_, _, err = Dial(context.Background(), h.path, Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{ID: req.InstanceID}})
+	_, _, err = Dial(context.Background(), WorkerSocketPath(h.path), Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{ID: req.InstanceID}})
 	if !errors.As(err, &protoErr) || protoErr.Code != CodeUnauthorized {
 		t.Fatalf("late registration error = %v, want unauthorized", err)
 	}
@@ -826,7 +871,7 @@ func TestLaunchRequestIDIsRetainedByCoordinator(t *testing.T) {
 	launch := func(h *harness) LaunchFunc {
 		spawn := h.spawnWorker()
 		return func(ctx context.Context, req LaunchRequest) error {
-			_, _, err := Dial(ctx, h.path, Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{
+			_, _, err := Dial(ctx, WorkerSocketPath(h.path), Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{
 				ID: req.InstanceID, NodeID: "node", CWD: req.CWD, SessionID: "spoof", LaunchRequestID: uuid.NewString(),
 			}})
 			spoofed <- err
@@ -995,7 +1040,7 @@ func TestStartupTimeoutRevokesTokenBeforeCancelingLaunch(t *testing.T) {
 			hello := Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{
 				ID: req.InstanceID, NodeID: "node", CWD: req.CWD, SessionID: "late", LaunchRequestID: req.LaunchRequestID,
 			}}
-			link, _, err := Dial(context.Background(), h.path, hello)
+			link, _, err := Dial(context.Background(), WorkerSocketPath(h.path), hello)
 			if err == nil {
 				err = errors.Join(errors.New("registered after launch cancellation"), link.Close())
 			}
@@ -1326,6 +1371,9 @@ func TestRecoveredLaunchDoesNotSpawnAgain(t *testing.T) {
 	dial := func(hello Frame) (*Link, Frame, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
+		if hello.Role == RoleWorker {
+			return Dial(ctx, WorkerSocketPath(path), hello)
+		}
 		return Dial(ctx, path, hello)
 	}
 	launch := func(ctx context.Context, r LaunchRequest) error {
@@ -1473,7 +1521,7 @@ func TestEmbeddedRunRemovesAnEpochWorkerOnDisconnect(t *testing.T) {
 			inst := Instance{ID: r.InstanceID, LaunchRequestID: r.LaunchRequestID, CWD: r.CWD, NodeID: "node", SessionID: "session", PID: 42}
 			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), testTimeout)
 			defer cancel()
-			link, welcome, err := Dial(dialCtx, h.path, Frame{
+			link, welcome, err := Dial(dialCtx, WorkerSocketPath(h.path), Frame{
 				Role: RoleWorker, Instance: &inst, Token: r.Token,
 				Position: &Position{InstanceID: inst.ID, Epoch: "epoch"},
 			})
@@ -1512,7 +1560,7 @@ func TestStartSavedSessionBindsWorkerRegistration(t *testing.T) {
 				return errors.New("launcher did not receive saved session ID")
 			}
 			instance := &Instance{ID: req.InstanceID, NodeID: "node", CWD: req.CWD, SessionID: uuid.NewString(), PID: 42}
-			link, _, err := Dial(ctx, h.path, Frame{Role: RoleWorker, Token: req.Token, Instance: instance})
+			link, _, err := Dial(ctx, WorkerSocketPath(h.path), Frame{Role: RoleWorker, Token: req.Token, Instance: instance})
 			if err == nil {
 				wrong <- errors.Join(errors.New("registered with wrong session"), link.Close())
 				return errors.New("wrong session accepted")

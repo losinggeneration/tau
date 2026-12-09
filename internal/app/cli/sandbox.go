@@ -18,6 +18,7 @@ import (
 	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/paths"
+	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/rpc/server"
 )
 
@@ -48,7 +49,11 @@ var contextFileNames = []string{"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", 
 // sandboxTarget describes the agent process a sandbox is built for.
 type sandboxTarget struct {
 	cfgDir, sessionDir, cwd, home string
-	executables                   []string
+	// clientSocket is the coordinator's client socket, which no mount may
+	// expose. workerSocket is the socket a daemon worker dials; its
+	// directory is bound read-only so the agent can't replace it.
+	clientSocket, workerSocket string
+	executables                []string
 }
 
 // sandboxMounts lists what an agent process needs and returns its project
@@ -62,7 +67,10 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 	}
 	mounts.ReadWrite = append(mounts.ReadWrite, project, target.cfgDir)
 	mounts.ReadWrite = append(mounts.ReadWrite, gitDirs...)
-	writable := []string{target.sessionDir, filepath.Dir(server.SocketPath())}
+	writable := []string{target.sessionDir}
+	if target.workerSocket != "" {
+		mounts.ReadOnly = append(mounts.ReadOnly, filepath.Dir(target.workerSocket))
+	}
 	for _, name := range protectedConfigDirs {
 		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
 			return mounts, "", fmt.Errorf("create protected directory: %w", err)
@@ -110,6 +118,11 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 		}
 		if dir == filepath.Dir(dir) {
 			break
+		}
+	}
+	for _, mount := range slices.Concat(mounts.ReadOnly, mounts.ReadWrite) {
+		if within(target.clientSocket, mount) {
+			return mounts, "", fmt.Errorf("the sandbox would expose the coordinator socket %s through %s", target.clientSocket, mount)
 		}
 	}
 	slices.Sort(mounts.ReadOnly)
@@ -194,8 +207,9 @@ func globalSessionDir(global *ai.Settings, cfgDir, cwd, flag string) string {
 }
 
 // sandboxedCommand returns the argv and extra environment that run target
-// inside the sandbox for an agent working in cwd.
-func sandboxedCommand(cfgDir, sessionFlag, cwd string, target []string) (argv, env []string, err error) {
+// inside the sandbox for an agent working in cwd. daemonSocket is the client
+// socket of the daemon launching a worker, and empty outside the daemon.
+func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []string) (argv, env []string, err error) {
 	global, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load sandbox settings: %w", err)
@@ -212,12 +226,18 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd string, target []string) (argv, e
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
 	}
+	var workerSocket string
+	if daemonSocket != "" {
+		workerSocket = coord.WorkerSocketPath(daemonSocket)
+	}
 	mounts, project, err := sandboxMounts(global, sandboxTarget{
-		cfgDir:      cfgDir,
-		sessionDir:  globalSessionDir(global, cfgDir, cwd, sessionFlag),
-		cwd:         cwd,
-		home:        home,
-		executables: target[:1],
+		cfgDir:       cfgDir,
+		sessionDir:   globalSessionDir(global, cfgDir, cwd, sessionFlag),
+		cwd:          cwd,
+		home:         home,
+		clientSocket: cmp.Or(daemonSocket, server.SocketPath()),
+		workerSocket: workerSocket,
+		executables:  target[:1],
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
@@ -247,7 +267,7 @@ func enterSandbox(cmd *cli.Command) error {
 		return fmt.Errorf("resolve working directory: %w", err)
 	}
 	target := append([]string{executable, "--sandboxed"}, os.Args[1:]...)
-	argv, env, err := sandboxedCommand(cfg, cmd.String("session-dir"), cwd, target)
+	argv, env, err := sandboxedCommand(cfg, cmd.String("session-dir"), cwd, "", target)
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("sandbox: %v (run with --unsafe to skip it)", err), ExitSubsystemError)
 	}
@@ -353,4 +373,9 @@ func editFile(ctx context.Context, path string) error {
 		return cli.Exit(fmt.Sprintf("edit %s: %v", path, err), ExitSubsystemError)
 	}
 	return nil
+}
+
+// within reports whether path is dir or inside it.
+func within(path, dir string) bool {
+	return path != "" && (path == dir || strings.HasPrefix(path, dir+string(filepath.Separator)))
 }

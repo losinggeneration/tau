@@ -13,6 +13,7 @@ import (
 
 	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/internal/sandbox"
+	"github.com/losinggeneration/tau/rpc/coord"
 )
 
 func TestProjectRoot(t *testing.T) {
@@ -87,15 +88,19 @@ func TestSandboxMounts(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(executable), 0o700))
 	require.NoError(t, os.WriteFile(executable, nil, 0o700))
 	sessions := filepath.Join(base, "elsewhere", "sessions")
+	clientSocket := filepath.Join(runtime, "tau", "tau.sock")
+	workerSocket := filepath.Join(runtime, "tau", "worker", "tau.sock")
 
 	mounts, gotProject, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
 		cfgDir: cfg, sessionDir: sessions, cwd: filepath.Join(project, "pkg"), home: filepath.Join(base, "home"),
-		executables: []string{executable},
+		clientSocket: clientSocket, workerSocket: workerSocket, executables: []string{executable},
 	})
 	require.NoError(t, err)
 
 	assert.Equal(t, project, gotProject)
-	assert.ElementsMatch(t, []string{project, filepath.Join(project, ".git"), cfg, sessions, filepath.Join(runtime, "tau")}, mounts.ReadWrite)
+	assert.ElementsMatch(t, []string{project, filepath.Join(project, ".git"), cfg, sessions}, mounts.ReadWrite)
+	assert.Contains(t, mounts.ReadOnly, filepath.Dir(workerSocket))
+
 	assert.Subset(t, mounts.ReadOnly, []string{
 		filepath.Join(cfg, "packages"), filepath.Join(cfg, "extensions"), filepath.Join(cfg, "mcp.json"),
 		filepath.Join(project, ".tau", "extensions"), filepath.Join(project, ".git", "hooks"), filepath.Join(project, ".git", "config"),
@@ -108,7 +113,19 @@ func TestSandboxMounts(t *testing.T) {
 		assert.DirExists(t, filepath.Join(cfg, dir), "protected directories exist before mounting")
 	}
 	assert.DirExists(t, sessions)
-	assert.DirExists(t, filepath.Join(runtime, "tau"))
+
+	standalone, _, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
+		cfgDir: cfg, sessionDir: sessions, cwd: project, home: filepath.Join(base, "home"), clientSocket: clientSocket,
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, standalone.ReadOnly, filepath.Dir(workerSocket), "a standalone agent got the worker socket")
+
+	exposed := filepath.Join(project, "run", "tau.sock")
+	_, _, err = sandboxMounts(&ai.Settings{}, sandboxTarget{
+		cfgDir: cfg, sessionDir: sessions, cwd: project, home: filepath.Join(base, "home"),
+		clientSocket: exposed, workerSocket: coord.WorkerSocketPath(exposed),
+	})
+	require.ErrorContains(t, err, "expose the coordinator socket", "a client socket inside the project was mounted")
 }
 
 func TestGlobalSessionDir(t *testing.T) {
@@ -141,7 +158,7 @@ func TestSandboxedCommand(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "settings.json"), []byte(`{"sessionDir":"/"}`), 0o600))
 
-	argv, env, err := sandboxedCommand(cfg, "", cwd, []string{executable, "worker"})
+	argv, env, err := sandboxedCommand(cfg, "", cwd, "", []string{executable, "worker"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + cwd}, env)
 	assert.Equal(t, filepath.Join(base, "xdg", "tau-sandbox", "tau-sandbox.default.sh"), argv[0])

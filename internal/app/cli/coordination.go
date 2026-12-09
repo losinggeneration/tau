@@ -52,11 +52,12 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
 		return daemonSessionDirectory(ctx, cfgDir, cwd)
 	}
+	workerSocket := coord.WorkerSocketPath(path)
 	var sandboxWorker workerSandbox
 	// A daemon that already runs in a sandbox keeps its workers in it.
 	if !cmd.Bool("unsafe") && !alreadySandboxed(cmd) {
 		sandboxWorker = func(cwd string, argv []string) ([]string, []string, error) {
-			return sandboxedCommand(cfgDir, "", cwd, argv)
+			return sandboxedCommand(cfgDir, "", cwd, path, argv)
 		}
 	}
 	launch := func(ctx context.Context, request coord.LaunchRequest) error {
@@ -72,7 +73,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 				return err
 			}
 		}
-		return launchWorkerProcess(ctx, executable, path, node, request, sessionDir, sandboxWorker)
+		return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, sandboxWorker)
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))

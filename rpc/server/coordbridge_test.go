@@ -74,7 +74,7 @@ func startRelayWith(t *testing.T, configure func(*relayHarness)) *relayHarness {
 	launch := func(ctx context.Context, req coord.LaunchRequest) error {
 		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		link, _, err := coord.Dial(dialCtx, h.socket, coord.Frame{
+		link, _, err := coord.Dial(dialCtx, coord.WorkerSocketPath(h.socket), coord.Frame{
 			Role:  coord.RoleWorker,
 			Token: req.Token,
 			Instance: &coord.Instance{

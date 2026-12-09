@@ -397,7 +397,7 @@ func TestRestartTUIInstancePreservesUntouchedSession(t *testing.T) {
 				if !assert.NoError(t, err) {
 					return
 				}
-				assert.NoError(t, server.NewWorker(rt, nil, nil).Run(ctx, path, coord.Instance{
+				assert.NoError(t, server.NewWorker(rt, nil, nil).Run(ctx, coord.WorkerSocketPath(path), coord.Instance{
 					ID: req.InstanceID, Name: req.Name, NodeID: "node", CWD: req.CWD, SessionID: req.SessionID, PID: os.Getpid(), LaunchRequestID: req.LaunchRequestID,
 				}, req.Token))
 			})

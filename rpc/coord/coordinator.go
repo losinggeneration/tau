@@ -102,7 +102,6 @@ type coordinator struct {
 	locateSession  SessionLocatorFunc
 	workerBuild    func() string
 	directoryReads chan struct{}
-	conns          chan struct{}
 	wg             sync.WaitGroup
 
 	buildMu          sync.Mutex
@@ -270,7 +269,6 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		receipts:         receipts,
 		running:          running,
 		resolveDir:       resolveProjectDir,
-		conns:            make(chan struct{}, maxConnections),
 		clients:          make(map[string]*client),
 		workers:          make(map[string]*worker),
 		launches:         make(map[string]*pendingLaunch),
@@ -292,16 +290,29 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 	stop := context.AfterFunc(ctx, ep.closeListener)
 	defer stop()
 
+	accepted := make(chan error, 2)
+	co.wg.Go(func() { accepted <- co.accept(ep.workers, RoleWorker) })
+	co.wg.Go(func() { accepted <- co.accept(ep.listener, RoleClient) })
+	err = <-accepted
+	cancel()
+	return err
+}
+
+// accept serves connections on listener until it closes. Each socket has
+// its own connection limit, so filling the worker socket, which sandboxes
+// can reach, never locks clients out.
+func (co *coordinator) accept(listener net.Listener, role string) error {
+	slots := make(chan struct{}, maxConnections)
 	for {
-		conn, err := ep.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if co.ctx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("accept coordinator connection: %w", err)
 		}
 		select {
-		case co.conns <- struct{}{}:
+		case slots <- struct{}{}:
 		default:
 			if closeErr := conn.Close(); closeErr != nil {
 				logf("close rejected connection: %v", closeErr)
@@ -309,13 +320,17 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 			continue
 		}
 		co.wg.Go(func() {
-			defer func() { <-co.conns }()
-			co.serve(conn)
+			defer func() { <-slots }()
+			co.serve(conn, role)
 		})
 	}
 }
 
-func (co *coordinator) serve(conn net.Conn) {
+// serve handles one connection from the socket for role. The worker socket
+// admits only workers, so a sandbox can expose it without the client API.
+// The client socket also admits workers launched before the sockets split;
+// reaching it already grants full client access.
+func (co *coordinator) serve(conn net.Conn, role string) {
 	link := NewLink(conn)
 	stop := context.AfterFunc(co.ctx, func() { link.fail(co.ctx.Err()) })
 	defer func() {
@@ -342,6 +357,10 @@ func (co *coordinator) serve(conn net.Conn) {
 	}
 	if rejection := checkHello(hello); rejection != nil {
 		reject(link, rejection)
+		return
+	}
+	if role == RoleWorker && hello.Role != RoleWorker {
+		reject(link, &Error{Code: CodeInvalidRole, Message: "this socket only accepts workers"})
 		return
 	}
 	if hello.Role == RoleWorker {
