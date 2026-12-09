@@ -24,7 +24,6 @@ import (
 	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/commands"
 	"github.com/losinggeneration/tau/logging"
-	"github.com/losinggeneration/tau/piext"
 	"github.com/losinggeneration/tau/ui"
 )
 
@@ -262,10 +261,7 @@ type Manager struct {
 	// use never writes to stdout/stderr unless the application opts in.
 	logger *slog.Logger
 
-	shimSetup     *shimSetup
-	shimClosed    bool
-	shimInstallFn piext.InstallFn
-	shimStatusFn  piext.StatusFn
+	closed bool
 }
 
 // ToolProgressEvent represents a tool progress update from a plugin.
@@ -297,20 +293,6 @@ func WithPluginConnector(connect PluginConnector) ManagerOption {
 func WithLogger(logger *slog.Logger) ManagerOption {
 	return func(m *Manager) {
 		m.logger = logging.OrDiscard(logger)
-	}
-}
-
-// WithShimInstall configures the pi-ext-shim dependency installer. Tests use this to avoid npm.
-func WithShimInstall(install piext.InstallFn) ManagerOption {
-	return func(m *Manager) {
-		m.shimInstallFn = install
-	}
-}
-
-// WithShimStatus configures pi-ext-shim setup status reporting.
-func WithShimStatus(status piext.StatusFn) ManagerOption {
-	return func(m *Manager) {
-		m.shimStatusFn = status
 	}
 }
 
@@ -637,7 +619,7 @@ func (m *Manager) Handshake(ctx context.Context, path string) (*HandshakeResult,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.shimClosed {
+	if m.closed {
 		return nil, errors.New("plugin manager is shut down")
 	}
 
@@ -646,9 +628,8 @@ func (m *Manager) Handshake(ctx context.Context, path string) (*HandshakeResult,
 	}
 	timeouts := DefaultRPCTimeouts
 	if manifest != nil {
-		shimErr := m.waitForShimReady(ctx, manifest)
-		if shimErr != nil {
-			return nil, shimErr
+		if err := m.checkShim(manifest); err != nil {
+			return nil, err
 		}
 		timeouts = manifestTimeouts(manifest)
 	}
@@ -830,7 +811,6 @@ func NewManager(configDir string, ui ui.UI, commandRegistry *commands.InMemoryRe
 		hostSockets:         make(map[string]*hostSocket),
 		cleanupGrace:        GracePeriod,
 		logger:              logging.Discard(),
-		shimInstallFn:       piext.NPMInstall,
 	}
 
 	// Default loadFn delegates to Load. Tests override to avoid subprocess overhead.
@@ -969,10 +949,6 @@ func (m *Manager) Discover(ctx context.Context) error {
 		return err
 	}
 
-	m.mu.Lock()
-	m.prepareShimIfNeeded(ctx)
-	m.mu.Unlock()
-
 	// Auto-load all discovered plugins.
 	if err := m.AutoLoad(ctx); err != nil {
 		m.logger.Warn("plugin auto-load failed", "error", err)
@@ -986,7 +962,7 @@ func (m *Manager) Discover(ctx context.Context) error {
 func (m *Manager) AutoLoad(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.shimClosed {
+	if m.closed {
 		return errors.New("plugin manager is shut down")
 	}
 
@@ -1076,7 +1052,7 @@ func (m *Manager) loadLocked(ctx context.Context, path string, manifestPath stri
 }
 
 func (m *Manager) startCandidateLocked(ctx context.Context, path string, manifestPath string) (*PluginInfo, error) {
-	if m.shimClosed {
+	if m.closed {
 		return nil, errors.New("plugin manager is shut down")
 	}
 	var manifest *Manifest
@@ -1089,7 +1065,7 @@ func (m *Manager) startCandidateLocked(ctx context.Context, path string, manifes
 	}
 
 	if manifest != nil {
-		if err := m.waitForShimReady(ctx, manifest); err != nil {
+		if err := m.checkShim(manifest); err != nil {
 			return nil, err
 		}
 	}
@@ -1184,7 +1160,7 @@ func isAPIVersionSupported(version string) bool {
 // Returns an error after all attempts are exhausted or the caller cancels.
 func (m *Manager) AttemptLoadWithRetry(ctx context.Context, path string, manifestPath string) (*PluginInfo, error) {
 	m.mu.RLock()
-	if m.shimClosed {
+	if m.closed {
 		m.mu.RUnlock()
 		return nil, errors.New("plugin manager is shut down")
 	}
@@ -1205,7 +1181,7 @@ func (m *Manager) AttemptLoadWithRetry(ctx context.Context, path string, manifes
 			return nil, fmt.Errorf("plugin load retry canceled: %w", errors.Join(lastErr, err))
 		}
 		m.mu.RLock()
-		closed := m.shimClosed
+		closed := m.closed
 		m.mu.RUnlock()
 		if closed {
 			return nil, errors.Join(lastErr, errors.New("plugin manager is shut down"))
@@ -1285,7 +1261,7 @@ func (m *Manager) ReattemptDeregistered(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.shimClosed {
+	if m.closed {
 		return errors.New("plugin manager is shut down")
 	}
 
@@ -1301,7 +1277,7 @@ func (m *Manager) ReattemptDeregistered(ctx context.Context) error {
 				retryErr = errors.Join(retryErr, err)
 				continue
 			}
-			if err := m.waitForShimReady(ctx, manifest); err != nil {
+			if err := m.checkShim(manifest); err != nil {
 				retryErr = errors.Join(retryErr, err)
 				continue
 			}
@@ -1836,7 +1812,8 @@ type PluginShutdowner interface {
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	err := m.stopShimSetupLocked(ctx)
+	m.closed = true
+	var err error
 	for _, name := range slices.Sorted(maps.Keys(m.plugins)) {
 		info := m.plugins[name]
 		err = errors.Join(err, m.shutdownPluginLocked(ctx, name, info, DefaultDrainTimeout))

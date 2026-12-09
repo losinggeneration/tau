@@ -398,3 +398,73 @@ func (m *InstallManager) findNode() (string, error) {
 	}
 	return strings.TrimSpace(path), nil
 }
+
+// Reconfigure redoes the install steps whose result depends on this machine
+// and tau binary rather than on package contents: a pi package's generated
+// tau-package.toml records the pi-ext-shim directory and the node binary.
+// An empty name reconfigures every package installed in scope.
+func (m *InstallManager) Reconfigure(ctx context.Context, name string, scope Scope) error {
+	base := m.userDir
+	if scope == ScopeProject {
+		base = m.projectDir
+	}
+	var roots []string
+	if name != "" {
+		if err := validatePackageName(name); err != nil {
+			return err
+		}
+		root := filepath.Join(base, name)
+		if _, err := os.Stat(root); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("package %s is not installed", name)
+			}
+			return fmt.Errorf("inspect package %s: %w", name, err)
+		}
+		roots = []string{root}
+	} else {
+		var err error
+		if roots, err = InstalledRoots(base); err != nil {
+			return err
+		}
+	}
+	for _, root := range roots {
+		if err := m.reconfigurePackage(ctx, root); err != nil {
+			return fmt.Errorf("reconfigure %s: %w", filepath.Base(root), err)
+		}
+	}
+	return nil
+}
+
+func (m *InstallManager) reconfigurePackage(ctx context.Context, root string) (err error) {
+	sidecar, err := LoadSidecar(root)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !sidecar.Pi) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unlock, err := lockPackageWriter(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	pkg, err := ParsePiPackage(root)
+	if err != nil {
+		return fmt.Errorf("load pi package metadata: %w", err)
+	}
+	var shimDir, nodeBin string
+	if len(pkg.Extensions) > 0 {
+		shimDir = filepath.Join(filepath.Dir(m.userDir), "pi-ext-shim")
+		if nodeBin, err = m.findNode(); err != nil {
+			return fmt.Errorf("find node: %w", err)
+		}
+	}
+	manifest, err := GenerateManifest(pkg, shimDir, nodeBin)
+	if err != nil {
+		return fmt.Errorf("generate manifest: %w", err)
+	}
+	if err := replaceFile(filepath.Join(root, "tau-package.toml"), manifest); err != nil {
+		return fmt.Errorf("write generated manifest: %w", err)
+	}
+	return nil
+}

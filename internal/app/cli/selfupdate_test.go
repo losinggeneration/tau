@@ -64,12 +64,13 @@ func sha256Hex(b []byte) string {
 
 func newTestUpdater(root, base, running string, verify func(context.Context, string, string) error) *managedUpdater {
 	return &managedUpdater{
-		root:    root,
-		base:    base,
-		client:  http.DefaultClient,
-		running: running,
-		verify:  verify,
-		warn:    func(error) {},
+		root:        root,
+		base:        base,
+		client:      http.DefaultClient,
+		running:     running,
+		verify:      verify,
+		reconfigure: func(context.Context, string) error { return nil },
+		warn:        func(error) {},
 	}
 }
 
@@ -235,6 +236,46 @@ func TestRunManagedUpdateReportsTheOutcome(t *testing.T) {
 	var exit cli.ExitCoder
 	require.ErrorAs(t, err, &exit)
 	assert.Equal(t, ExitSubsystemError, exit.ExitCode())
+}
+
+func TestRunManagedUpdateReconfiguresTheActivatedBinary(t *testing.T) {
+	binary := []byte("tau 1.2.0")
+	srv := managedReleaseServer(t, "1.2.0", binary, sha256Hex(binary))
+	noVerify := func(context.Context, string, string) error { return nil }
+	for _, tc := range []struct {
+		name, running string
+		failure       error
+		wantCalls     int
+		wantWarning   string
+	}{
+		{name: "up to date", running: "1.2.0"},
+		{name: "updated", running: "1.1.0", wantCalls: 1},
+		{name: "setup fails", running: "1.1.0", failure: errors.New("npm unavailable"), wantCalls: 1, wantWarning: "run `tau install --reconfigure`: npm unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newManagedTestRoot(t, tc.running)
+			updater := newTestUpdater(root, srv.URL, tc.running, noVerify)
+			var binaries []string
+			updater.reconfigure = func(_ context.Context, binary string) error {
+				binaries = append(binaries, binary)
+				return tc.failure
+			}
+			var warnings []string
+			updater.warn = func(err error) { warnings = append(warnings, err.Error()) }
+			var out bytes.Buffer
+			require.NoError(t, runManagedUpdate(t.Context(), &out, updater))
+			require.Len(t, binaries, tc.wantCalls)
+			if tc.wantCalls > 0 {
+				assert.Equal(t, filepath.Join(root, "current", managedBinaryName()), binaries[0])
+			}
+			if tc.wantWarning == "" {
+				assert.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], tc.wantWarning)
+		})
+	}
 }
 
 type managedReleaseTransport func(*http.Request) (*http.Response, error)

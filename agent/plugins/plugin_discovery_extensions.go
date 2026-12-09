@@ -324,7 +324,7 @@ func (m *Manager) scanPiExtensionFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve extension path: %w", err)
 	}
-	args := []string{"node", filepath.Join(m.shimDir(), "index.js"), path}
+	args := []string{"node", filepath.Join(m.ShimDir(), "index.js"), path}
 	manifest := &Manifest{Run: &RunSection{Command: strings.Join(args, " "), args: args}}
 	manifest.Package.Name = filepath.Base(path)
 	hash, err := computeManagedShimHash(path, manifest)
@@ -432,7 +432,7 @@ func (p *PreparedReload) ReloadWithAdmission(ctx context.Context, name string, a
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if m.shimClosed {
+	if m.closed {
 		return errors.New("plugin manager is shut down")
 	}
 
@@ -465,7 +465,7 @@ func (p *PreparedReload) ReloadWithAdmission(ctx context.Context, name string, a
 		if err != nil {
 			return fmt.Errorf("prepare plugin manifest: %w", err)
 		}
-		if err := m.waitForShimReady(ctx, manifest); err != nil {
+		if err := m.checkShim(manifest); err != nil {
 			return err
 		}
 	}

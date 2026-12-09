@@ -340,6 +340,10 @@ var InstallFlags = []cli.Flag{
 		Name:  "pi",
 		Usage: "Install a pi extension package through pi-ext-shim",
 	},
+	&cli.BoolFlag{
+		Name:  "reconfigure",
+		Usage: "Redo machine-specific setup (pi-ext-shim, generated pi manifests) for installed packages; all of them without a name",
+	},
 }
 
 // UninstallFlags defines flags for the uninstall command.

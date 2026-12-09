@@ -17,11 +17,8 @@ import (
 const outputTailLimit = 2_000
 
 // NPMInstall installs production shim dependencies with output captured
-// rather than inherited. Inheriting the descriptors was fine for the
-// headless CLI, but the same function runs inside the interactive TUI (plugin
-// reload triggers the shim ensure), where subprocess output writes below the
-// rendered screen and scrolls it — the editor visibly jumps toward the top.
-// The captured tail is appended to the error so failures stay diagnosable.
+// rather than inherited, and appends the captured tail to the error so a
+// failure stays diagnosable without npm's progress noise on success.
 func NPMInstall(ctx context.Context, dir string) error {
 	var buf bytes.Buffer
 	if err := npmCICmd(ctx, dir, &buf).Run(); err != nil {

@@ -28,15 +28,23 @@ func sidecarPath(pkgDir string) string {
 }
 
 // Write writes the install sidecar to the package directory.
-func (s InstallSidecar) Write(pkgDir string) (err error) {
-	path := sidecarPath(pkgDir)
+func (s InstallSidecar) Write(pkgDir string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal sidecar: %w", err)
 	}
-	file, err := os.CreateTemp(pkgDir, ".tau-sidecar-*")
+	if err := replaceFile(sidecarPath(pkgDir), data); err != nil {
+		return fmt.Errorf("write sidecar: %w", err)
+	}
+	return nil
+}
+
+// replaceFile writes data beside path and renames it into place, so readers
+// never see a partial file.
+func replaceFile(path string, data []byte) (err error) {
+	file, err := os.CreateTemp(filepath.Dir(path), ".tau-"+filepath.Base(path)+"-*")
 	if err != nil {
-		return fmt.Errorf("create sidecar: %w", err)
+		return err
 	}
 	temporary := file.Name()
 	closed := false
@@ -49,18 +57,13 @@ func (s InstallSidecar) Write(pkgDir string) (err error) {
 		}
 	}()
 	if _, err := file.Write(data); err != nil {
-		return fmt.Errorf("write sidecar: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		closed = true
-		return fmt.Errorf("close sidecar: %w", err)
+		return err
 	}
 	closed = true
-	if err := os.Rename(temporary, path); err != nil {
-		return fmt.Errorf("replace sidecar: %w", err)
+	if err := file.Close(); err != nil {
+		return err
 	}
-
-	return nil
+	return os.Rename(temporary, path)
 }
 
 // LoadSidecar loads the install sidecar from a package directory.

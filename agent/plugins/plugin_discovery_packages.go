@@ -278,7 +278,7 @@ func (m *Manager) scanPiPackage(pkg packages.ResolvedPackage) error {
 		delete(m.manifestPaths, pkg.Root)
 		return nil
 	}
-	args := append([]string{"node", filepath.Join(m.shimDir(), "index.js")}, entries...)
+	args := append([]string{"node", filepath.Join(m.ShimDir(), "index.js")}, entries...)
 	manifest := &Manifest{Run: &RunSection{Command: strings.Join(args, " "), args: args}}
 	manifest.Package.Name = filepath.Base(pkg.Root)
 	manifestPath := filepath.Join(pkg.Root, "package.json")

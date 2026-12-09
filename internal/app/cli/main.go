@@ -41,6 +41,7 @@ import (
 	"github.com/losinggeneration/tau/commands"
 	"github.com/losinggeneration/tau/internal/app/tui"
 	"github.com/losinggeneration/tau/paths"
+	"github.com/losinggeneration/tau/piext"
 	rpcclient "github.com/losinggeneration/tau/rpc/client"
 	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/rpc/server"
@@ -216,9 +217,6 @@ type pluginTrustPass struct {
 	mgr         *plugins.Manager
 	ran         bool
 	discoverErr error
-	// installed is set when packages were installed after the pass ran
-	// discovery, so finish has to reload.
-	installed bool
 }
 
 func (p *pluginTrustPass) decide(ctx context.Context, cwd string) (*bool, error) {
@@ -250,19 +248,35 @@ func (p *pluginTrustPass) finish(ctx context.Context, settings *ai.Settings) err
 	if !p.ran {
 		return p.mgr.Discover(ctx)
 	}
-	if !settings.ProjectResourcesTrusted() && !p.installed {
+	if !settings.ProjectResourcesTrusted() {
 		return p.discoverErr
 	}
 	return errors.Join(p.discoverErr, p.mgr.UnloadDisabled(ctx), p.mgr.Reload(ctx))
 }
 
-// installConfiguredSources installs configured npm and git sources that
-// aren't installed yet, as upstream does on startup and reload.
-func installConfiguredSources(ctx context.Context, settings *ai.Settings) ([]string, error) {
+// reportMissingSources records a startup diagnostic for each configured
+// package that `tau install` hasn't set up.
+func reportMissingSources(ctx context.Context, settings *ai.Settings) {
 	userDir, projectDir := packageDirsFromSettings(settings)
-	mgr := packages.NewInstallManager(userDir, projectDir)
-	mgr.NPMCommand = settings.NPMCommand
-	return mgr.InstallMissingSources(ctx, settings, nil)
+	missing, err := packages.MissingSources(settings, userDir, projectDir)
+	if err != nil {
+		recordStartupDiagnostic(ctx, "package sources: %v", err)
+		return
+	}
+	for _, source := range missing {
+		recordStartupDiagnostic(ctx, "%s", missingSourceMessage(source))
+	}
+}
+
+func missingSourceMessage(source packages.MissingSource) string {
+	var scope string
+	if source.Project {
+		scope = " --project"
+	}
+	if source.Stale {
+		return fmt.Sprintf("package %s is outside its configured version range; run `tau install --force%s %s`", source.Source, scope, source.Source)
+	}
+	return fmt.Sprintf("package %s is not installed; run `tau install%s %s`", source.Source, scope, source.Source)
 }
 
 // projectTrustDecisions holds each directory's resolved trust for the process,
@@ -367,9 +381,6 @@ func reloadSession(ctx context.Context, plugin string, sess commands.CommandSess
 	settings, err := loadSettingsForTrust(ctx, nil)
 	if err != nil {
 		return commands.Result{}, fmt.Errorf("reload settings: %w", err)
-	}
-	if _, err := installConfiguredSources(ctx, settings); err != nil {
-		return commands.Result{}, fmt.Errorf("reload package sources: %w", err)
 	}
 	var prepared *artifacts.PreparedReload
 	if loader, ok := sdk.GlobalArtifactLoader.(*artifacts.Loader); ok {
@@ -623,13 +634,7 @@ func buildRuntimeOptions(ctx context.Context, uiImpl ui.UI, cmd *cli.Command, bu
 	if err := settings.ApplyHTTPProxySettings(); err != nil {
 		return sdk.RuntimeOptions{}, nil, nil, nil, err
 	}
-	installed, err := installConfiguredSources(ctx, settings)
-	if err != nil {
-		recordStartupDiagnostic(ctx, "package install error: %v", err)
-	}
-	if trustPass != nil {
-		trustPass.installed = len(installed) > 0
-	}
+	reportMissingSources(ctx, settings)
 
 	opts := sdk.RuntimeOptions{UI: uiImpl, CommandRegistry: reg}
 	fb, err := openStore()
@@ -1443,6 +1448,9 @@ func runShowModel(ctx context.Context, cmd *cli.Command) error {
 
 // runInstall handles the `tau install` command.
 func runInstall(ctx context.Context, cmd *cli.Command) error {
+	if cmd.Bool("reconfigure") {
+		return runReconfigure(ctx, cmd)
+	}
 	if !cmd.Args().Present() {
 		return cli.Exit("usage: tau install <source> [--project] [--link] [--yes] [--force]", ExitUserError)
 	}
@@ -1483,6 +1491,61 @@ func runInstall(ctx context.Context, cmd *cli.Command) error {
 		return cli.Exit(fmt.Sprintf("install failed: %v", err), getExitCode(err))
 	}
 
+	return nil
+}
+
+// runReconfigure handles `tau install --reconfigure [<name>]`: it redoes the
+// setup that depends on this machine and tau binary rather than on package
+// contents, which a tau upgrade or a moved node binary invalidates.
+func runReconfigure(ctx context.Context, cmd *cli.Command) error {
+	if cmd.Bool("force") || cmd.Bool("link") || cmd.Bool("pi") {
+		return cli.Exit("--reconfigure can't be combined with --force, --link, or --pi", ExitUserError)
+	}
+	if cmd.Args().Len() > 1 {
+		return cli.Exit("usage: tau install --reconfigure [<name>] [--project]", ExitUserError)
+	}
+	scope := packages.ScopeUser
+	if cmd.Bool("project") {
+		if err := requireTrustedProject(ctx, cmd); err != nil {
+			return err
+		}
+		scope = packages.ScopeProject
+	}
+	settings, err := loadSettings()
+	if err != nil {
+		return cli.Exit(err.Error(), ExitUserError)
+	}
+	userDir, projectDir := packageDirsFromSettings(settings)
+	if err := packages.NewInstallManager(userDir, projectDir).Reconfigure(ctx, cmd.Args().First(), scope); err != nil {
+		return cli.Exit(fmt.Sprintf("reconfigure failed: %v", err), getExitCode(err))
+	}
+	if err := ensureExtensionShim(ctx, settings); err != nil {
+		return cli.Exit(fmt.Sprintf("reconfigure failed: %v", err), getExitCode(err))
+	}
+	return nil
+}
+
+// ensureExtensionShim sets up pi-ext-shim when any discovered extension runs
+// through it, including configured local pi packages and loose extensions
+// that are never installed.
+func ensureExtensionShim(ctx context.Context, settings *ai.Settings) (err error) {
+	mgr := plugins.NewManager(configDir(), ui.NewNoOpUI(), commands.NewInMemoryRegistry())
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), plugins.DefaultDrainTimeout)
+		defer cancel()
+		err = errors.Join(err, mgr.Shutdown(cleanupCtx))
+	}()
+	prepared, err := mgr.PrepareReload(ctx, settings)
+	if err != nil {
+		return fmt.Errorf("discover extensions: %w", err)
+	}
+	needed, err := prepared.NeedsShim()
+	if err != nil || !needed {
+		return err
+	}
+	if _, err := piext.EnsureShim(ctx, mgr.ShimDir(), piext.TimedNPMInstall, piext.StderrStatus); err != nil {
+		return fmt.Errorf("set up pi-ext-shim: %w", err)
+	}
 	return nil
 }
 

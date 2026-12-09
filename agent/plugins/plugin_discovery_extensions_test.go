@@ -151,7 +151,7 @@ func TestLoosePiExtensionsUseManagedShim(t *testing.T) {
 		require.NotNil(t, manifest)
 		require.Equal(t, path, manifestPath)
 		require.Equal(t, hash, got)
-		want := []string{"node", filepath.Join(m.shimDir(), "index.js"), path}
+		want := []string{"node", filepath.Join(m.ShimDir(), "index.js"), path}
 		require.Equal(t, want, manifest.Run.args)
 		node := filepath.Join(cfg, "node fixture")
 		require.NoError(t, os.WriteFile(node, []byte("fixture"), 0o700))
@@ -169,9 +169,7 @@ func TestLoosePiExtensionsUseManagedShim(t *testing.T) {
 		got, err = m.pluginHash(path, automatic, manifestPath)
 		require.NoError(t, err)
 		require.Equal(t, hash, got)
-		m.mu.Lock()
-		require.True(t, m.hasShimManifestLocked())
-		m.mu.Unlock()
+		require.True(t, manifestNeedsManagedShim(manifest))
 		require.NoError(t, os.WriteFile(path, []byte("export default () => { /* changed */ };"), 0o600))
 		got, _, _, err = m.handshakeMetadata(path)
 		require.NoError(t, err)
@@ -272,7 +270,7 @@ func TestDirectoryPiExtensionsUseSharedResourceDiscovery(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, hash, got)
 				require.Equal(t, path, manifestPath)
-				require.Equal(t, []string{"node", filepath.Join(m.shimDir(), "index.js"), path}, manifest.Run.args)
+				require.Equal(t, []string{"node", filepath.Join(m.ShimDir(), "index.js"), path}, manifest.Run.args)
 			}
 			require.NoError(t, m.scanConfiguredPackages())
 			m.filterConfiguredExtensions()
@@ -340,6 +338,7 @@ func TestPreparedReloadDefersAndRetainsDiscoverySnapshot(t *testing.T) {
 	t.Chdir(t.TempDir())
 	cfg := t.TempDir()
 	m := NewManager(cfg, nil, nil)
+	writeCurrentShim(t, m.ShimDir())
 	original := filepath.Join(cfg, "original.ts")
 	require.NoError(t, os.WriteFile(original, []byte("original"), 0o600))
 	require.NoError(t, m.scanPiExtensionFile(original))
@@ -464,7 +463,7 @@ func TestNativeExtensionScanFollowsTargetTypeAndReportsFailures(t *testing.T) {
 	}
 }
 
-func TestPreparedReloadKeepsLivePolicyWhileShimSetupWaits(t *testing.T) {
+func TestPreparedReloadWithStaleShimKeepsLivePolicy(t *testing.T) {
 	t.Chdir(t.TempDir())
 	cfg := t.TempDir()
 	root := filepath.Join(cfg, "packages", "shim-plugin")
@@ -472,26 +471,18 @@ func TestPreparedReloadKeepsLivePolicyWhileShimSetupWaits(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "extension.js"), []byte("extension"), 0o600))
 	manifest := fmt.Sprintf("[plugin]\napi_version='1'\n[run]\ncommand='node %s extension.js'\n", filepath.Join(cfg, "pi-ext-shim", "index.js"))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "tau-package.toml"), []byte(manifest), 0o600))
-	entered, release := make(chan struct{}), make(chan struct{})
-	failure := errors.New("shim installation rejected")
-	manager := NewManager(cfg, nil, nil, WithShimInstall(func(context.Context, string) error { close(entered); <-release; return failure }))
+	manager := NewManager(cfg, nil, nil)
 	old := &ai.Settings{Theme: "original"}
 	manager.SetSettings(old)
 	prepared, err := manager.PrepareReload(t.Context(), &ai.Settings{Theme: "proposed"})
 	require.NoError(t, err)
-	done := make(chan error, 1)
-	go func() { done <- prepared.Reload(t.Context(), "") }()
-	<-entered
-	observed := manager.getSettings()
-	close(release)
-	err = <-done
-	require.ErrorIs(t, err, failure)
-	require.Same(t, old, observed)
+	require.ErrorContains(t, prepared.Reload(t.Context(), ""), "tau install --reconfigure")
 	require.Same(t, old, manager.getSettings())
 	require.Empty(t, manager.plugins)
+	require.NoDirExists(t, manager.ShimDir())
 }
 
-func TestNamedPreparedReloadDoesNotInstallUnselectedShim(t *testing.T) {
+func TestNamedPreparedReloadIgnoresUnselectedStaleShim(t *testing.T) {
 	t.Chdir(t.TempDir())
 	cfg := t.TempDir()
 	root := filepath.Join(cfg, "packages", "unselected")
@@ -499,12 +490,10 @@ func TestNamedPreparedReloadDoesNotInstallUnselectedShim(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "extension.js"), []byte("extension"), 0o600))
 	manifest := fmt.Sprintf("[plugin]\napi_version='1'\n[run]\ncommand='node %s extension.js'\n", filepath.Join(cfg, "pi-ext-shim", "index.js"))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "tau-package.toml"), []byte(manifest), 0o600))
-	calls := 0
-	manager := NewManager(cfg, nil, nil, WithShimInstall(func(context.Context, string) error { calls++; return errors.New("unselected shim") }))
+	manager := NewManager(cfg, nil, nil)
 	prepared, err := manager.PrepareReload(t.Context(), &ai.Settings{})
 	require.NoError(t, err)
 	require.NoError(t, prepared.Reload(t.Context(), "selected"))
-	require.Equal(t, 0, calls)
 }
 
 func TestExplicitNativeExtensionDirectoryUsesOwnManifest(t *testing.T) {
@@ -559,9 +548,9 @@ func TestPreparedReloadRestartsPluginWhenItsConfigurationChanges(t *testing.T) {
 func TestDeniedProjectExtensionsAreNotInspected(t *testing.T) {
 	cwd, global := t.TempDir(), t.TempDir()
 	t.Chdir(cwd)
-	require.NoError(t, os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"defaultProjectTrust":"never"}`), 0600))
-	require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau", "extensions", "broken"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "extensions", "broken", "tau-package.toml"), []byte("malformed TOML"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"defaultProjectTrust":"never"}`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau", "extensions", "broken"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "extensions", "broken", "tau-package.toml"), []byte("malformed TOML"), 0o600))
 	settings, err := ai.LoadTrustedSettings(t.Context(), global, cwd, t.TempDir(), ai.ProjectTrustOptions{})
 	require.NoError(t, err)
 	manager := NewManager(global, nil, nil)

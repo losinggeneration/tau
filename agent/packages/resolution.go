@@ -176,63 +176,25 @@ func recoverInstalledEntries(base string, entries []os.DirEntry) ([]os.DirEntry,
 }
 
 // ResolvePackageSources resolves configured local sources and already installed
-// npm/git sources. It never installs; see InstallManager.InstallMissingSources.
+// npm/git sources. It never installs; see MissingSources.
 func ResolvePackageSources(settings *ai.Settings, userDir, projectDir string) ([]ResolvedPackage, error) {
 	resolved, _, err := resolvePackages(settings, userDir, projectDir)
 	return resolved, err
 }
 
-// MissingSourceAction is a caller's decision for a configured source that
-// isn't installed.
-type MissingSourceAction int
-
-const (
-	MissingSourceInstall MissingSourceAction = iota
-	MissingSourceSkip
-	MissingSourceError
-)
-
-// InstallMissingSources installs configured npm and git sources that aren't
-// installed, each into the scope that configures it, and returns the installed
-// sources. The settings entry is the approval, so installs don't prompt. decide
-// picks an action per source and nil installs them all. Offline mode installs
-// nothing.
-func (m *InstallManager) InstallMissingSources(ctx context.Context, settings *ai.Settings, decide func(context.Context, string) (MissingSourceAction, error)) ([]string, error) {
-	if IsOfflineMode() {
-		return nil, nil
-	}
-	_, missing, err := resolvePackages(settings, m.userDir, m.projectDir)
-	if err != nil {
-		return nil, err
-	}
-	var installed []string
-	for _, source := range missing {
-		action := MissingSourceInstall
-		if decide != nil {
-			if action, err = decide(ctx, source.source); err != nil {
-				return installed, err
-			}
-		}
-		switch action {
-		case MissingSourceSkip:
-			continue
-		case MissingSourceError:
-			return installed, fmt.Errorf("missing source: %s", source.source)
-		}
-		if err := m.Install(ctx, Config{Source: source.source, Project: source.project, Yes: true, Force: source.stale}); err != nil {
-			return installed, fmt.Errorf("install %s: %w", source.source, err)
-		}
-		installed = append(installed, source.source)
-	}
-	return installed, nil
+// MissingSource is a configured npm or git source with no installed root, or
+// an installed npm package outside its configured version range (Stale).
+type MissingSource struct {
+	Source  string
+	Project bool
+	Stale   bool
 }
 
-// missingSource is a configured npm or git source with no installed root, or
-// an installed npm package outside its configured version range (stale).
-type missingSource struct {
-	source  string
-	project bool
-	stale   bool
+// MissingSources reports configured npm and git sources that need `tau install`.
+// It never installs: installing is the CLI's job, not a runtime side effect.
+func MissingSources(settings *ai.Settings, userDir, projectDir string) ([]MissingSource, error) {
+	_, missing, err := resolvePackages(settings, userDir, projectDir)
+	return missing, err
 }
 
 // npmVersionMatches reports whether the package installed at root satisfies
@@ -259,7 +221,7 @@ func npmVersionMatches(source, root string) bool {
 	return err == nil && constraint.Check(installed)
 }
 
-func resolvePackages(settings *ai.Settings, userDir, projectDir string) ([]ResolvedPackage, []missingSource, error) {
+func resolvePackages(settings *ai.Settings, userDir, projectDir string) ([]ResolvedPackage, []MissingSource, error) {
 	if !settings.ProjectResourcesTrusted() {
 		projectDir = ""
 	}
@@ -333,7 +295,7 @@ func resolvePackages(settings *ai.Settings, userDir, projectDir string) ([]Resol
 	claimed := make(map[string]bool)
 	seenRoots := make(map[string]bool)
 	result := make([]ResolvedPackage, 0)
-	var missing []missingSource
+	var missing []MissingSource
 	for _, entry := range entries {
 		if claimed[entry.identity] {
 			continue
@@ -386,7 +348,7 @@ func resolvePackages(settings *ai.Settings, userDir, projectDir string) ([]Resol
 			canonical, err := filepath.EvalSymlinks(root)
 			if err == nil {
 				if strings.HasPrefix(entry.identity, "npm:") && !npmVersionMatches(source.Source, canonical) {
-					missing = append(missing, missingSource{source.Source, scope == 0, true})
+					missing = append(missing, MissingSource{Source: source.Source, Project: scope == 0, Stale: true})
 				}
 				if !seenRoots[canonical] {
 					seenRoots[canonical] = true
@@ -399,7 +361,7 @@ func resolvePackages(settings *ai.Settings, userDir, projectDir string) ([]Resol
 			}
 		}
 		if !strings.HasPrefix(entry.identity, "local:") && (scope == 1 || projectDir != "") {
-			missing = append(missing, missingSource{source: source.Source, project: scope == 0})
+			missing = append(missing, MissingSource{Source: source.Source, Project: scope == 0})
 		}
 	}
 	for _, install := range installs {

@@ -101,7 +101,10 @@ type managedUpdater struct {
 	client  *http.Client
 	running string
 	verify  func(ctx context.Context, binary, version string) error
-	warn    func(error)
+	// reconfigure runs the activated binary's package setup, which depends on
+	// files embedded in that binary.
+	reconfigure func(ctx context.Context, binary string) error
+	warn        func(error)
 }
 
 func (u *managedUpdater) url(parts ...string) string {
@@ -351,6 +354,16 @@ func runUpdateSelf(ctx context.Context, cmd *cli.Command) error {
 		client:  http.DefaultClient,
 		running: tauVersion(),
 		verify:  smokeTestRelease,
+		reconfigure: func(ctx context.Context, binary string) error {
+			cfg, err := filepath.Abs(configDir())
+			if err != nil {
+				return fmt.Errorf("resolve configuration directory: %w", err)
+			}
+			child := exec.CommandContext(ctx, binary, "--config-dir", cfg, "install", "--reconfigure")
+			child.Stdout = cmd.Root().Writer
+			child.Stderr = cmd.Root().ErrWriter
+			return child.Run()
+		},
 		warn: func(err error) {
 			writeLine(cmd.Root().ErrWriter, "warning: %v\n", err)
 		},
@@ -372,5 +385,8 @@ func runManagedUpdate(ctx context.Context, out io.Writer, u *managedUpdater) err
 		return cli.Exit(fmt.Sprintf("Error: %v", err), ExitSubsystemError)
 	}
 	writeLine(out, "Updated tau from %s to %s\n", u.running, version)
+	if err := u.reconfigure(ctx, filepath.Join(u.root, "current", managedBinaryName())); err != nil {
+		u.warn(fmt.Errorf("package setup for tau %s failed; run `tau install --reconfigure`: %w", version, err))
+	}
 	return nil
 }

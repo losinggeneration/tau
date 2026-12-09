@@ -21,9 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
-
 	"github.com/losinggeneration/tau/agent/artifacts"
 	"github.com/losinggeneration/tau/agent/packages"
 	"github.com/losinggeneration/tau/agent/plugins"
@@ -3358,49 +3355,21 @@ func TestProjectScopedWritesRequireTrust(t *testing.T) {
 	})
 }
 
-func TestBuildRuntimeOptionsInstallsMissingConfiguredSources(t *testing.T) {
-	repoDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "tau-package.toml"), []byte("[package]\nname = \"configured\"\nversion = \"1\"\n[[skill]]\npath = \"skills\"\n"), 0o600))
-	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, "skills", "demo"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "skills", "demo", "SKILL.md"), []byte("---\nname: demo\ndescription: Demo skill.\n---\nBody.\n"), 0o600))
-	repo, err := git.PlainInit(repoDir, false)
+func TestBuildRuntimeOptionsReportsMissingConfiguredSources(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "agent")
+	t.Setenv("HOME", home)
+	t.Setenv("TAU_CONFIG_DIR", cfgDir)
+	t.Setenv("TAU_SESSION_DIR", filepath.Join(home, "sessions"))
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"packages":["npm:configured@1.0.0"]}`), 0o600))
+	ctx, diagnostics := withStartupDiagnostics(t.Context())
+	_, _, _, _, err := buildRuntimeOptions(ctx, ui.NewNoOpUI(), nil, withoutPlugins())
 	require.NoError(t, err)
-	tree, err := repo.Worktree()
-	require.NoError(t, err)
-	_, err = tree.Add(".")
-	require.NoError(t, err)
-	_, err = tree.Commit("package", &git.CommitOptions{Author: &object.Signature{Name: "test", Email: "test@example.invalid", When: time.Now()}})
-	require.NoError(t, err)
-
-	for _, offline := range []string{"", "1"} {
-		t.Run("offline="+offline, func(t *testing.T) {
-			t.Setenv("TAU_OFFLINE", offline)
-			t.Setenv("PI_OFFLINE", "")
-			home := t.TempDir()
-			cfgDir := filepath.Join(home, "agent")
-			t.Setenv("HOME", home)
-			t.Setenv("TAU_CONFIG_DIR", cfgDir)
-			t.Setenv("TAU_SESSION_DIR", filepath.Join(home, "sessions"))
-			t.Chdir(t.TempDir())
-			require.NoError(t, os.MkdirAll(cfgDir, 0o700))
-			require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"packages":["file://`+repoDir+`"]}`), 0o600))
-			ctx, diagnostics := withStartupDiagnostics(t.Context())
-			opts, _, _, _, err := buildRuntimeOptions(ctx, ui.NewNoOpUI(), nil, withoutPlugins())
-			require.NoError(t, err)
-			require.Empty(t, diagnostics.Lines())
-			installed := filepath.Join(cfgDir, "packages", "configured", "tau-package.toml")
-			if offline == "" {
-				require.FileExists(t, installed)
-				userDir, projectDir := packageDirsFromSettings(opts.Settings)
-				resolved, err := packages.ResolvePackageSources(opts.Settings, userDir, projectDir)
-				require.NoError(t, err)
-				require.Len(t, resolved, 1)
-				assert.Equal(t, "file://"+repoDir, resolved[0].Source.Source)
-			} else {
-				require.NoFileExists(t, installed)
-			}
-		})
-	}
+	assert.Equal(t, []string{"package npm:configured@1.0.0 is not installed; run `tau install npm:configured@1.0.0`"}, diagnostics.Lines())
+	require.NoDirExists(t, filepath.Join(cfgDir, "packages"))
 }
 
 func TestThemeNamesTracksResourceReload(t *testing.T) {
@@ -3595,4 +3564,47 @@ func TestDoctorInstanceLine(t *testing.T) {
 	assert.Contains(t, doctorInstanceLine(approval, now), "status=needs input (2)")
 
 	assert.Equal(t, "b pid=unknown status=unknown link=unknown last-activity=unknown cwd=", doctorInstanceLine(coord.Instance{ID: "b"}, now))
+}
+
+func TestMissingSourceMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source packages.MissingSource
+		want   string
+	}{
+		{name: "user", source: packages.MissingSource{Source: "npm:pkg"}, want: "package npm:pkg is not installed; run `tau install npm:pkg`"},
+		{name: "project", source: packages.MissingSource{Source: "npm:pkg", Project: true}, want: "package npm:pkg is not installed; run `tau install --project npm:pkg`"},
+		{name: "stale", source: packages.MissingSource{Source: "npm:pkg@^2", Stale: true}, want: "package npm:pkg@^2 is outside its configured version range; run `tau install --force npm:pkg@^2`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, missingSourceMessage(tc.source))
+		})
+	}
+}
+
+func TestInstallReconfigure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "nothing installed", args: []string{"--reconfigure"}},
+		{name: "package not installed", args: []string{"--reconfigure", "missing"}, wantErr: "package missing is not installed"},
+		{name: "combined with force", args: []string{"--reconfigure", "--force"}, wantErr: "can't be combined"},
+		{name: "several names", args: []string{"--reconfigure", "one", "two"}, wantErr: "usage: tau install --reconfigure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+			t.Setenv("TAU_PACKAGE_DIR", "")
+			cmd := newRootCommand()
+			cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+			err := cmd.Run(t.Context(), append([]string{"tau", "install"}, tc.args...))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

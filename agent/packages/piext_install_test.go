@@ -163,3 +163,63 @@ func TestLinkSourceEntriesRejectsFailedPreparation(t *testing.T) {
 		require.Equal(t, "keep", string(data))
 	})
 }
+
+func TestReconfigure(t *testing.T) {
+	t.Setenv("PI_OFFLINE", "")
+	t.Setenv("TAU_OFFLINE", "")
+	install := func(t *testing.T) (*InstallManager, string) {
+		t.Helper()
+		source := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(source, "package.json"), []byte(`{"name":"pi-pkg","version":"1.0.0","pi":{"extensions":["ext.js"]}}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(source, "ext.js"), []byte("extension"), 0o600))
+		base := filepath.Join(t.TempDir(), "packages")
+		manager := NewInstallManager(base, t.TempDir())
+		manager.ensureShim = func(context.Context, string) error { return nil }
+		manager.lookPath = func(string) (string, error) { return "/old/node", nil }
+		require.NoError(t, manager.Install(t.Context(), Config{Source: source, Pi: true, Yes: true}))
+		manager.lookPath = func(string) (string, error) { return "/new/node", nil }
+		return manager, filepath.Join(base, "pi-pkg", "tau-package.toml")
+	}
+	native := func(t *testing.T, manager *InstallManager) string {
+		t.Helper()
+		root := filepath.Join(manager.userDir, "native")
+		require.NoError(t, os.MkdirAll(root, 0o700))
+		require.NoError(t, InstallSidecar{Source: "./native"}.Write(root))
+		path := filepath.Join(root, "tau-package.toml")
+		require.NoError(t, os.WriteFile(path, []byte("[package]\nname='native'\n"), 0o600))
+		return path
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pkg     string
+		wantErr string
+	}{
+		{name: "all packages", pkg: ""},
+		{name: "named package", pkg: "pi-pkg"},
+		{name: "package not installed", pkg: "missing", wantErr: "package missing is not installed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, manifestPath := install(t)
+			nativePath := native(t, manager)
+			before, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			require.Contains(t, string(before), "/old/node")
+
+			err = manager.Reconfigure(t.Context(), tc.pkg, ScopeUser)
+			after, readErr := os.ReadFile(manifestPath)
+			require.NoError(t, readErr)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, string(before), string(after))
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, string(after), "/new/node")
+			require.Contains(t, string(after), filepath.Join(filepath.Dir(manager.userDir), "pi-ext-shim", "index.js"))
+			data, err := os.ReadFile(nativePath)
+			require.NoError(t, err)
+			require.Equal(t, "[package]\nname='native'\n", string(data), "native package manifest was rewritten")
+		})
+	}
+}
