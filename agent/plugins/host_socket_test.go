@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -79,4 +80,34 @@ func TestStartupHostOwnsConfigurationSnapshot(t *testing.T) {
 	response, err := proto.NewHostClient(connection).GetConfig(ctx, &proto.GetConfigRequest{})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"mode":"original","cli":"original"}`, response.Value)
+}
+
+func TestHostSocketDoesNotTakeOverExistingSocket(t *testing.T) {
+	manager := NewManager(t.TempDir(), nil, nil)
+	path, err := manager.prepareHostSocket(t.Context(), "owner")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.closeHostSocketLocked("owner")) })
+
+	previous := newHostSocketToken
+	t.Cleanup(func() { newHostSocketToken = previous })
+	newHostSocketToken = func() string { return "taken" }
+	taken := filepath.Join(filepath.Dir(path), "taken.sock")
+	other, err := net.Listen("unix", taken)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, other.Close()) })
+	_, err = manager.prepareHostSocket(t.Context(), "other")
+	require.Error(t, err)
+	connection, err := net.Dial("unix", taken)
+	require.NoError(t, err, "another instance's socket was replaced")
+	require.NoError(t, connection.Close())
+}
+
+func TestShutdownClosesLeftoverHostSockets(t *testing.T) {
+	manager := NewManager(t.TempDir(), nil, nil)
+	path, err := manager.prepareHostSocket(t.Context(), "probe")
+	require.NoError(t, err)
+	require.NoError(t, manager.Shutdown(t.Context()))
+	require.Empty(t, manager.hostSockets)
+	_, err = net.Dial("unix", path)
+	require.Error(t, err, "a host socket outlived shutdown")
 }

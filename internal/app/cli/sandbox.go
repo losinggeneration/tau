@@ -63,9 +63,6 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 	mounts.ReadWrite = append(mounts.ReadWrite, project, target.cfgDir)
 	mounts.ReadWrite = append(mounts.ReadWrite, gitDirs...)
 	writable := []string{target.sessionDir, filepath.Dir(server.SocketPath())}
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
-		writable = append(writable, filepath.Join(target.home, ".tau", "run"))
-	}
 	for _, name := range protectedConfigDirs {
 		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
 			return mounts, "", fmt.Errorf("create protected directory: %w", err)

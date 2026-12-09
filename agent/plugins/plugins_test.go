@@ -118,27 +118,6 @@ func TestPrepareHostSocket_FileModeAndPath(t *testing.T) {
 	}
 }
 
-// TestPrepareHostSocket_FirstSocketDir ensures the preferred host socket dir
-// is honored (XDG_RUNTIME_DIR/tau > ~/.tau/run > os.TempDir). Setting the env
-// before calling t.TempDir / the function isn't safe inside a test (others
-// may run in parallel), so just verify the function picks XDG_RUNTIME_DIR when
-// set.
-func TestPrepareHostSocket_PrefersXDGRuntimeDir(t *testing.T) {
-	// Use a non-existent XDG_RUNTIME_DIR to bypass conflicts with other tests;
-	// the function must mkdir it.
-	x := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", x)
-	mgr := NewManager(t.TempDir(), nil, nil)
-
-	path, err := mgr.prepareHostSocketLocked("plugin-B")
-	if err != nil {
-		t.Fatalf("prepareHostSocket: %v", err)
-	}
-	if !strings.HasPrefix(path, x) {
-		t.Errorf("socket path %q not under XDG_RUNTIME_DIR %q", path, x)
-	}
-}
-
 // TestBuildPluginCmd_ManifestRunCommand: simple launcher lines exec the
 // interpreter directly through the stdin-isolating wrapper (no shell
 // forking) so signals reach the plugin process, with cwd = manifest dir and
@@ -402,8 +381,6 @@ func TestProjectTrustDecisionFirstAnswerWins(t *testing.T) {
 
 // TestPrepareHostSocket_DistinctPath leaves unrelated prior socket paths untouched.
 func TestPrepareHostSocket_DistinctPath(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", dir)
 	mgr := NewManager(t.TempDir(), nil, nil)
 	path, err := mgr.prepareHostSocketLocked("plugin-D")
 	if err != nil {
@@ -430,20 +407,22 @@ func TestPrepareHostSocket_DistinctPath(t *testing.T) {
 	}
 }
 
-// TestHostSocketDir_FallbackWhenNoXDGRuntime exercises the home-dir fallback
-// path. We can't assert the full home path here without mocking, so just check
-// the function returns a non-empty, non-tmpdir candidate when XDG_RUNTIME_DIR
-// is unset.
-func TestHostSocketDir_FallbackUsesHome(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", "")
-	dir := hostSocketDir()
-	if dir == "" {
-		t.Fatal("hostSocketDir returned empty")
-	}
-	// Either ~/.tau/run or os.TempDir depending on $HOME availability.
-	if !strings.Contains(dir, "tau") {
-		t.Errorf("hostSocketDir %q missing 'tau' segment", dir)
-	}
+func TestHostSocketDirIsPrivatePerManager(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	first, second := NewManager(t.TempDir(), nil, nil), NewManager(t.TempDir(), nil, nil)
+	firstPath, err := first.prepareHostSocket(t.Context(), "plugin")
+	require.NoError(t, err)
+	secondPath, err := second.prepareHostSocket(t.Context(), "plugin")
+	require.NoError(t, err)
+	require.NotEqual(t, filepath.Dir(firstPath), filepath.Dir(secondPath), "managers share a socket directory")
+	info, err := os.Stat(filepath.Dir(firstPath))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+	require.NoError(t, first.Shutdown(t.Context()))
+	require.NoDirExists(t, filepath.Dir(firstPath), "shutdown left the socket directory behind")
+	require.NoError(t, second.Shutdown(t.Context()))
+	require.NoDirExists(t, filepath.Dir(secondPath))
 }
 
 // Compile-time guard: ensure our event-response wrapper keeps the proto field

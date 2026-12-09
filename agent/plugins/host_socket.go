@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,9 @@ import (
 	"google.golang.org/grpc"
 )
 
-var hostSocketSequence atomic.Uint64
+// newHostSocketToken keeps a reloaded plugin's socket name distinct from the
+// one it replaces.
+var newHostSocketToken = func() string { return rand.Text()[:13] }
 
 type stagedHostContextKey struct{}
 
@@ -51,17 +54,39 @@ func (h *hostSocket) close() error {
 	return err
 }
 
-// hostSocketDir returns the directory used for Host service sockets. Prefers
-// $XDG_RUNTIME_DIR (private, tmpfs on systemd systems), then ~/.tau/run, then
-// the shared temp dir as a last resort.
-func hostSocketDir() string {
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "tau")
+// hostSocketDirLocked returns this manager's private directory for Host
+// service sockets, creating it on first use. Only this process's plugins
+// dial them, so a sandboxed instance keeps them inside its own /tmp.
+// Caller must hold m.hostMu.
+func (m *Manager) hostSocketDirLocked() (string, error) {
+	if m.hostDir == "" {
+		dir, err := os.MkdirTemp("", "tau-")
+		if err != nil {
+			return "", fmt.Errorf("create host socket dir: %w", err)
+		}
+		m.hostDir = dir
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".tau", "run")
+	return m.hostDir, nil
+}
+
+// removeHostSocketDir closes any socket still open, such as a handshake
+// probe's, and removes the socket directory once every plugin is gone.
+func (m *Manager) removeHostSocketDir() error {
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	var err error
+	for name, socket := range m.hostSockets {
+		err = errors.Join(err, socket.close())
+		delete(m.hostSockets, name)
 	}
-	return os.TempDir()
+	if m.hostDir == "" {
+		return err
+	}
+	if removeErr := os.RemoveAll(m.hostDir); removeErr != nil {
+		return errors.Join(err, fmt.Errorf("remove host socket dir: %w", removeErr))
+	}
+	m.hostDir = ""
+	return err
 }
 
 // prepareHostSocketLocked creates and starts serving the Host service socket
@@ -84,16 +109,13 @@ func (m *Manager) prepareHostSocket(ctx context.Context, pluginName string) (str
 		}
 	}
 
-	dir := hostSocketDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create host socket dir %s: %w", dir, err)
+	dir, err := m.hostSocketDirLocked()
+	if err != nil {
+		return "", err
 	}
-
-	socketPath := filepath.Join(dir, fmt.Sprintf("tau-host-%s-%d-%d.sock", pluginName, os.Getpid(), hostSocketSequence.Add(1)))
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		return "", fmt.Errorf("remove stale host socket %s: %w", socketPath, err)
-	}
-
+	// Never remove an existing file here: it may be a live socket.
+	// Socket paths are limited to about 100 bytes, so leave the plugin name out.
+	socketPath := filepath.Join(dir, newHostSocketToken()+".sock")
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return "", fmt.Errorf("listen host socket %s: %w", socketPath, err)

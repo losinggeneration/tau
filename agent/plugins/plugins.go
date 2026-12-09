@@ -218,6 +218,7 @@ type Manager struct {
 	// run while m.mu is held by the plugin loader.
 	hostMu      sync.Mutex
 	hostSockets map[string]*hostSocket
+	hostDir     string
 
 	// cleanups tracks plugin cleanup hooks so Shutdown can join them.
 	cleanupMu    sync.Mutex
@@ -1820,7 +1821,8 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		m.unregisterPluginLocked(info)
 		delete(m.plugins, name)
 	}
-	return errors.Join(err, m.waitCleanups(ctx))
+	err = errors.Join(err, m.waitCleanups(ctx))
+	return errors.Join(err, m.removeHostSocketDir())
 }
 
 // GracePeriod is the time to wait after SIGTERM before sending SIGKILL.
