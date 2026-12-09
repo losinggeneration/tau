@@ -34,6 +34,7 @@ type runningEntry struct {
 	CWD             string `json:"cwd"`
 	SessionID       string `json:"session_id"`
 	Name            string `json:"name,omitempty"`
+	Unsafe          bool   `json:"unsafe,omitempty"`
 }
 
 // runningSet persists the instances the user has not stopped. A hard lockup
@@ -144,7 +145,7 @@ func (co *coordinator) recordRunning(w *worker) {
 	if co.running == nil || w.stopped || !ValidLaunchRequestID(inst.LaunchRequestID) {
 		return
 	}
-	co.running.set(runningEntry{InstanceID: inst.ID, LaunchRequestID: inst.LaunchRequestID, CWD: inst.CWD, SessionID: inst.SessionID, Name: w.name})
+	co.running.set(runningEntry{InstanceID: inst.ID, LaunchRequestID: inst.LaunchRequestID, CWD: inst.CWD, SessionID: inst.SessionID, Name: w.name, Unsafe: inst.Unsafe})
 }
 
 // restoreInstances relaunches the instances that went down with the host.
@@ -245,6 +246,7 @@ func (co *coordinator) relaunch(e runningEntry, sessionID string) (Instance, err
 	}
 	id := uuid.NewString()
 	pl := newPendingLaunch(cwd, sessionID, name, requestID.String())
+	pl.unsafe = co.unsandboxed || e.Unsafe
 	co.launches[id] = pl
 	if sessionID != "" {
 		co.startingSessions[sessionID] = struct{}{}

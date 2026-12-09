@@ -39,6 +39,9 @@ const (
 	// that it is going away. A second frame carries the replacement in Instance.
 	TypeInstanceReplacement = OperationInstanceReplacement
 	TypeStartInstance       = "start_instance"
+	// TypeStartUnsafeInstance starts an instance outside the sandbox. Only
+	// the client socket accepts it, which sandboxed agents can't reach.
+	TypeStartUnsafeInstance = "start_unsafe_instance"
 	TypeAttach              = "attach"
 	TypeDetach              = "detach"
 	TypeCommand             = "command"
@@ -172,7 +175,7 @@ func launchTime(id string) time.Time {
 
 // ValidOperationRequestID checks the correlation ID for a client operation.
 func ValidOperationRequestID(operation, id string) bool {
-	if operation == TypeStartInstance {
+	if operation == TypeStartInstance || operation == TypeStartUnsafeInstance {
 		return ValidLaunchRequestID(id)
 	}
 	return ValidRequestID(id)
@@ -266,6 +269,9 @@ type Instance struct {
 	LaunchRequestID string      `json:"launch_request_id,omitempty"`
 	LinkState       string      `json:"link_state,omitempty"`
 	LastActivity    time.Time   `json:"last_activity,omitzero"`
+	// Unsafe marks an instance started outside the sandbox. The coordinator
+	// sets it from the launch; a worker can't claim it.
+	Unsafe bool `json:"unsafe,omitempty"`
 }
 
 // Active reports whether stopping the worker would interrupt a run.
@@ -332,7 +338,7 @@ func decodeFrame(line []byte) (Frame, error) {
 
 func isFrameType(t string) bool {
 	switch t {
-	case TypeHello, TypeWelcome, TypeListInstances, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeAttach,
+	case TypeHello, TypeWelcome, TypeListInstances, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
 		TypeDetach, TypeCommand, TypeStopInstance, TypeResponse, TypeEvent, TypeRegister,
 		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong:
 		return true

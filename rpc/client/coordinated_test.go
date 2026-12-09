@@ -1323,3 +1323,26 @@ func TestSavedSessionOperationsRequireAdvertisedSupport(t *testing.T) {
 		t.Fatalf("unadvertised restart: %v", err)
 	}
 }
+
+func TestStartUnsafeInstance(t *testing.T) {
+	path, _ := runCoordinator(t)
+	ctx := testContext(t)
+	c, err := NewCoordinatedClient(ctx, path)
+	if err != nil {
+		t.Fatalf("NewCoordinatedClient: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	unsafe, err := c.StartInstance(ctx, t.TempDir(), Unsafe())
+	if err != nil || !unsafe.Unsafe {
+		t.Fatalf("StartInstance(Unsafe) = %+v, %v; want an unsafe instance", unsafe, err)
+	}
+	sandboxed, err := c.StartInstance(ctx, t.TempDir())
+	if err != nil || sandboxed.Unsafe {
+		t.Fatalf("StartInstance = %+v, %v; want a sandboxed instance", sandboxed, err)
+	}
+
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeStartInstance}}}
+	if _, err := old.StartInstance(ctx, t.TempDir(), Unsafe()); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("StartInstance(Unsafe) on an old coordinator = %v, want an unsupported error", err)
+	}
+}

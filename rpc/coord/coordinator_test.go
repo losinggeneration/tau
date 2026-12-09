@@ -1675,3 +1675,83 @@ func TestInstanceStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestStartUnsafeInstance(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	h := startCoordinator(t, func(h *harness) LaunchFunc {
+		return func(ctx context.Context, req LaunchRequest) error {
+			launches <- req
+			// The worker claims to be unsafe either way; only the launch decides.
+			hello := Frame{Role: RoleWorker, Token: req.Token, Instance: &Instance{
+				ID: req.InstanceID, NodeID: "node", CWD: req.CWD, SessionID: cmp.Or(req.SessionID, "session-"+req.InstanceID),
+				PID: 42, LaunchRequestID: req.LaunchRequestID, Unsafe: true,
+			}}
+			dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), testTimeout)
+			defer cancel()
+			link, _, err := Dial(dialCtx, WorkerSocketPath(h.path), hello)
+			if err == nil {
+				h.t.Cleanup(func() { _ = link.Close() })
+			}
+			return err
+		}
+	}, launchTimeout)
+	c, welcome := h.client()
+	if !slices.Contains(welcome.Operations, TypeStartUnsafeInstance) {
+		t.Fatalf("welcome operations %q lack %s", welcome.Operations, TypeStartUnsafeInstance)
+	}
+
+	for _, tc := range []struct {
+		typ    string
+		unsafe bool
+	}{{TypeStartInstance, false}, {TypeStartUnsafeInstance, true}} {
+		t.Run(tc.typ, func(t *testing.T) {
+			got := request(t, c, Frame{Type: tc.typ, ID: tc.typ, CWD: h.cwd, RequestID: newLaunchID()})
+			if got.Error != nil || got.Instance == nil {
+				t.Fatalf("start = %+v", got)
+			}
+			if req := <-launches; req.Unsafe != tc.unsafe {
+				t.Fatalf("launch unsafe = %t, want %t", req.Unsafe, tc.unsafe)
+			}
+			if got.Instance.Unsafe != tc.unsafe {
+				t.Fatalf("instance unsafe = %t, want %t", got.Instance.Unsafe, tc.unsafe)
+			}
+		})
+	}
+
+	sandboxed := request(t, c, Frame{Type: TypeStartInstance, ID: "sandboxed", CWD: h.cwd, SessionID: uuid.NewString(), RequestID: newLaunchID()})
+	if sandboxed.Error != nil {
+		t.Fatalf("start sandboxed session = %+v", sandboxed)
+	}
+	<-launches
+	got := request(t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", CWD: h.cwd, SessionID: sandboxed.SessionID, RequestID: newLaunchID()})
+	wantError(t, got, "unsafe", CodeConflict)
+
+	unsafe := request(t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe-session", CWD: h.cwd, SessionID: uuid.NewString(), RequestID: newLaunchID()})
+	if unsafe.Error != nil {
+		t.Fatalf("start unsafe session = %+v", unsafe)
+	}
+	<-launches
+	attached := request(t, c, Frame{Type: TypeStartInstance, ID: "attach", CWD: h.cwd, SessionID: unsafe.SessionID, RequestID: newLaunchID()})
+	if attached.Error != nil || attached.InstanceID != unsafe.InstanceID || !attached.Instance.Unsafe {
+		t.Fatalf("plain start of an unsafe session = %+v, want the running unsafe worker", attached)
+	}
+}
+
+func TestUnsandboxedCoordinatorMarksEveryLaunchUnsafe(t *testing.T) {
+	launches := make(chan LaunchRequest, 1)
+	h := startCoordinator(t, func(h *harness) LaunchFunc {
+		spawn := h.spawnWorker()
+		return func(ctx context.Context, req LaunchRequest) error {
+			launches <- req
+			return spawn(ctx, req)
+		}
+	}, launchTimeout, WithoutSandbox())
+	c, _ := h.client()
+	got := request(t, c, Frame{Type: TypeStartInstance, ID: "plain", CWD: h.cwd, RequestID: newLaunchID()})
+	if got.Error != nil || got.Instance == nil || !got.Instance.Unsafe {
+		t.Fatalf("plain start = %+v, want an unsafe instance", got)
+	}
+	if req := <-launches; !req.Unsafe {
+		t.Fatal("launch request is not marked unsafe")
+	}
+}

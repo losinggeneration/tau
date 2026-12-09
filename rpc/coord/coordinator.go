@@ -50,6 +50,8 @@ type LaunchRequest struct {
 	// Lifetime, when set, must be inherited by the child and held open
 	// until process exit. The launcher must not unlock or close this copy.
 	Lifetime *os.File
+	// Unsafe asks the launcher to run the worker outside the sandbox.
+	Unsafe bool
 }
 
 // LaunchFunc starts a detached worker for a request. It may wait for Ready
@@ -97,6 +99,7 @@ type coordinator struct {
 	receipts       *receiptStore
 	running        *runningSet
 	noRestore      bool
+	unsandboxed    bool
 	resolveDir     func(string) (string, error)
 	sessionDir     SessionDirectoryFunc
 	locateSession  SessionLocatorFunc
@@ -175,6 +178,7 @@ type pendingLaunch struct {
 	sessionID  string
 	name       string
 	requestID  string
+	unsafe     bool
 	ready      chan Instance
 	registered chan struct{}
 	lifetime   *os.File
@@ -221,6 +225,12 @@ func WithSessionLocator(fn SessionLocatorFunc) RecoverableOption {
 // that were running when the host went down. It still tracks them.
 func WithoutInstanceRestore() RecoverableOption {
 	return func(co *coordinator) { co.noRestore = true }
+}
+
+// WithoutSandbox marks every launch unsafe, for a launcher that runs all
+// workers outside the sandbox.
+func WithoutSandbox() RecoverableOption {
+	return func(co *coordinator) { co.unsandboxed = true }
 }
 
 // WithWorkerBuild supplies the build identity of the executable used for new workers.
@@ -410,7 +420,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		replacements:    slices.Contains(hello.Operations, OperationInstanceReplacement),
 	}
 	co.clients[c.id] = c
-	ops := []string{TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch}
+	ops := []string{TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch}
 	if co.sessionDir != nil {
 		ops = append(ops, TypeSessionDirectory)
 	}
@@ -470,7 +480,7 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 		epoch = p.Epoch
 	}
 	key := inst.LaunchRequestID
-	var recoverable bool
+	var recoverable, receiptUnsafe bool
 	if co.receipts != nil && ValidLaunchRequestID(key) {
 		// Prevent pruning from racing the receipt lookup/exit check and registry insertion.
 		co.receipts.mu.RLock()
@@ -479,7 +489,7 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 		if err == nil && r.Generation != co.generation && r.InstanceID == inst.ID && r.CWD == inst.CWD &&
 			subtle.ConstantTimeCompare(hash[:], r.TokenHash[:]) == 1 {
 			if exited, err := co.receipts.exited(key); err == nil && !exited {
-				recoverable = true
+				recoverable, receiptUnsafe = true, r.Unsafe
 			}
 		}
 	}
@@ -520,6 +530,14 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 	}
 	record := *inst
 	record.Name, record.FirstPrompt, record.SessionName, record.BuildID, record.Outdated = "", "", "", "", false
+	switch {
+	case existing != nil:
+		record.Unsafe = existing.instance.Unsafe
+	case pl != nil:
+		record.Unsafe = pl.unsafe
+	default:
+		record.Unsafe = receiptUnsafe
+	}
 	record.LinkState = LinkConnected
 	if record.State == "" {
 		record.State = StateAwaitingUser
@@ -935,7 +953,7 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 	case TypeUnwatchInstances:
 		c.watching = false
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID})
-	case TypeStartInstance:
+	case TypeStartInstance, TypeStartUnsafeInstance:
 		co.startInstance(c, f)
 	case TypeAttach:
 		w := co.workers[f.InstanceID]
@@ -1046,6 +1064,12 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 				replyError(c, f, CodeConflict, "session already has a worker in another project")
 				return
 			}
+			// A plain start attaches to either kind; only an unsafe request
+			// can't be met by a sandboxed worker.
+			if f.Type == TypeStartUnsafeInstance && !w.instance.Unsafe {
+				replyError(c, f, CodeConflict, "session's worker runs in the sandbox; stop it to restart it unsafe")
+				return
+			}
 			if w.link == nil || w.instance.LinkState != LinkConnected {
 				replyError(c, f, CodeBusy, "session's worker is disconnected")
 				return
@@ -1151,6 +1175,7 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		return
 	}
 	pl := newPendingLaunch(cwd, f.SessionID, f.Name, f.RequestID)
+	pl.unsafe = co.unsandboxed || f.Type == TypeStartUnsafeInstance
 	co.launches[id] = pl
 	co.mu.Unlock()
 
@@ -1186,7 +1211,7 @@ func newPendingLaunch(cwd, sessionID, name, requestID string) *pendingLaunch {
 func (co *coordinator) spawn(id string, pl *pendingLaunch) (inst Instance, receiptErr, err error) {
 	if co.receipts != nil {
 		pl.lifetime, receiptErr = co.receipts.create(pl.requestID, launchReceipt{
-			InstanceID: id, CWD: pl.cwd, Generation: co.generation, TokenHash: sha256.Sum256([]byte(pl.token)),
+			InstanceID: id, CWD: pl.cwd, Generation: co.generation, TokenHash: sha256.Sum256([]byte(pl.token)), Unsafe: pl.unsafe,
 		})
 		if receiptErr != nil {
 			return inst, receiptErr, nil
@@ -1231,7 +1256,7 @@ func (co *coordinator) superviseLaunch(id string, pl *pendingLaunch) (Instance, 
 	defer cancel()
 	launched := make(chan error, 1)
 	co.wg.Go(func() {
-		err := co.launch(ctx, LaunchRequest{InstanceID: id, LaunchRequestID: pl.requestID, Token: pl.token, CWD: pl.cwd, SessionID: pl.sessionID, Name: pl.name, Ready: pl.registered, Lifetime: pl.lifetime})
+		err := co.launch(ctx, LaunchRequest{InstanceID: id, LaunchRequestID: pl.requestID, Token: pl.token, CWD: pl.cwd, SessionID: pl.sessionID, Name: pl.name, Ready: pl.registered, Lifetime: pl.lifetime, Unsafe: pl.unsafe})
 		if pl.lifetime != nil {
 			err = errors.Join(err, pl.lifetime.Close())
 		}

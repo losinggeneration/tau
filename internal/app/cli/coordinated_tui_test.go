@@ -117,6 +117,7 @@ func TestCoordinatedStartupFlagsOffline(t *testing.T) {
 		{name: "explicit disable", args: []string{"--offline=false"}, want: "--offline"},
 		{name: "explicit enable", args: []string{"--offline"}, want: "--offline"},
 		{name: "model override", args: []string{"--model", "example"}, want: "--models"},
+		{name: "unsafe starts unsafe instances", args: []string{"--unsafe"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := newRootCommand()

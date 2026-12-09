@@ -73,7 +73,14 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 				return err
 			}
 		}
-		return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, sandboxWorker)
+		wrap := sandboxWorker
+		if request.Unsafe {
+			if alreadySandboxed(cmd) {
+				return errors.New("this daemon runs inside a sandbox, so it can't start unsafe instances")
+			}
+			wrap = nil
+		}
+		return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))
@@ -86,6 +93,9 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	}
 	if !cmd.Bool("restore-instances") {
 		opts = append(opts, coord.WithoutInstanceRestore())
+	}
+	if cmd.Bool("unsafe") && !alreadySandboxed(cmd) {
+		opts = append(opts, coord.WithoutSandbox())
 	}
 	run := func(ctx context.Context, path string, launch coord.LaunchFunc) error {
 		return coord.RunRecoverable(ctx, path, receiptDir, launch, opts...)

@@ -25,6 +25,7 @@ type launchReceipt struct {
 	CWD        string
 	Generation string
 	TokenHash  [sha256.Size]byte
+	Unsafe     bool `json:",omitempty"`
 }
 
 const (

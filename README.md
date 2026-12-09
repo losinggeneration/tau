@@ -89,7 +89,8 @@ system directories, `$PATH` and the Go toolchain read-only, the project, tau's
 state and Go's module and build caches read-write, and nothing else from
 `$HOME`. On Linux, tau refuses to start if
 the sandbox can't; elsewhere it warns and runs unsandboxed until you add a
-launcher. `--unsafe` skips the sandbox.
+launcher. `--unsafe` skips the sandbox; with a daemon running, the instances it
+starts run unsandboxed and stay that way across restarts.
 
 The launcher lives in `~/.config/tau-sandbox/`. tau creates `common` with
 `~/.gitconfig` on first run and leaves it alone afterwards. Add paths to `common` or

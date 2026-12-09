@@ -244,7 +244,7 @@ func TestRestoreRelaunchesInstancesThatWentDown(t *testing.T) {
 	t.Cleanup(func() { _ = lock.Close() })
 	live := runningEntry{InstanceID: "live", LaunchRequestID: liveReq, CWD: h.cwd, SessionID: "busy"}
 	h.seed(
-		runningEntry{InstanceID: "saved", LaunchRequestID: newLaunchID(), CWD: h.cwd, SessionID: "kept", Name: "one"},
+		runningEntry{InstanceID: "saved", LaunchRequestID: newLaunchID(), CWD: h.cwd, SessionID: "kept", Name: "one", Unsafe: true},
 		runningEntry{InstanceID: "unsaved", LaunchRequestID: newLaunchID(), CWD: h.cwd, SessionID: "unsaved", Name: "two"},
 		runningEntry{InstanceID: "gone", LaunchRequestID: newLaunchID(), CWD: filepath.Join(h.cwd, "deleted"), SessionID: "lost"},
 		live,
@@ -260,7 +260,7 @@ func TestRestoreRelaunchesInstancesThatWentDown(t *testing.T) {
 	for _, e := range got {
 		byName[e.Name] = e
 	}
-	if e := byName["one"]; e.SessionID != "kept" || e.InstanceID == "saved" || e.CWD != h.cwd {
+	if e := byName["one"]; e.SessionID != "kept" || e.InstanceID == "saved" || e.CWD != h.cwd || !e.Unsafe {
 		t.Fatalf("saved session was not resumed by a new worker: %+v", got)
 	}
 	if e := byName["two"]; e.InstanceID == "unsaved" || e.SessionID != "fresh-"+e.InstanceID {
@@ -274,6 +274,9 @@ func TestRestoreRelaunchesInstancesThatWentDown(t *testing.T) {
 	for r := range h.launches {
 		if r.InstanceID == "live" || r.SessionID == "busy" || r.CWD != h.cwd {
 			t.Fatalf("unexpected launch %+v", r)
+		}
+		if r.Unsafe != (r.SessionID == "kept") {
+			t.Fatalf("launch for session %q unsafe = %t", r.SessionID, r.Unsafe)
 		}
 		sessions = append(sessions, r.SessionID)
 	}
@@ -293,4 +296,14 @@ func TestRestoreCanBeDisabled(t *testing.T) {
 		t.Fatalf("disabled restore launched %+v", r)
 	default:
 	}
+}
+
+func TestUnsandboxedRestoreMarksInstancesUnsafe(t *testing.T) {
+	h := newRecoverableHarness(t)
+	h.seed(runningEntry{InstanceID: "dead", LaunchRequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString()})
+	h.run(WithoutSandbox())
+	if r := <-h.launches; !r.Unsafe {
+		t.Fatalf("restored launch %+v is not marked unsafe", r)
+	}
+	h.waitRunning(func(got []runningEntry) bool { return len(got) == 1 && got[0].Unsafe })
 }

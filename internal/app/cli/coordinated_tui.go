@@ -70,7 +70,7 @@ func coordinatedStartupFlags(cmd *cli.Command) error {
 	for _, flag := range cmd.Flags {
 		name := flag.Names()[0]
 		switch name {
-		case "help", "version", "standalone", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin":
+		case "help", "version", "standalone", "unsafe", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin":
 			continue
 		}
 		if cmd.IsSet(name) {
@@ -382,9 +382,9 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			var instance *coord.Instance
 			var startErr error
 			if id != "" {
-				instance, startErr = c.StartSavedSession(startCtx, launchDir, id)
+				instance, startErr = c.StartSavedSession(startCtx, launchDir, id, instanceStartOptions(cmd)...)
 			} else {
-				instance, startErr = c.StartInstance(startCtx, launchDir)
+				instance, startErr = c.StartInstance(startCtx, launchDir, instanceStartOptions(cmd)...)
 			}
 			cancel()
 			if startErr != nil {
@@ -706,6 +706,14 @@ func manageTUIInstances(ctx context.Context, c *client.CoordinatedClient, choice
 	return result
 }
 
+// instanceStartOptions applies --unsafe to the instances this client starts.
+func instanceStartOptions(cmd *cli.Command) []client.StartOption {
+	if cmd.Bool("unsafe") {
+		return []client.StartOption{client.Unsafe()}
+	}
+	return nil
+}
+
 func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target coord.Instance) (*coord.Instance, bool, error) {
 	// Check that the daemon can resume sessions before shutting anything down.
 	if !slices.Contains(c.Welcome().Operations, coord.OperationSavedSessionLaunch) || target.SessionID == "" || !filepath.IsAbs(target.CWD) {
@@ -719,7 +727,11 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	instance, err := c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name)
+	var opts []client.StartOption
+	if target.Unsafe {
+		opts = append(opts, client.Unsafe())
+	}
+	instance, err := c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name, opts...)
 	if err != nil {
 		return nil, true, fmt.Errorf("worker stopped but could not resume session %s: %w", target.SessionID, err)
 	}

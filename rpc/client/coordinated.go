@@ -411,11 +411,22 @@ func (c *CoordinatedClient) UnwatchInstances(ctx context.Context) error {
 	return err
 }
 
+// StartOption configures an instance launch.
+type StartOption func(*startOptions)
+
+type startOptions struct{ frameType string }
+
+// Unsafe starts the instance outside the sandbox. The coordinator only
+// accepts it from clients, which sandboxed agents can't reach.
+func Unsafe() StartOption {
+	return func(o *startOptions) { o.frameType = coord.TypeStartUnsafeInstance }
+}
+
 // StartInstance asks the coordinator to launch an instance rooted at cwd,
 // which must be absolute, and waits for it to register. It sends a fresh
 // request ID; see StartInstanceWithRequestID.
-func (c *CoordinatedClient) StartInstance(ctx context.Context, cwd string) (*coord.Instance, error) {
-	return c.StartInstanceWithRequestID(ctx, cwd, "")
+func (c *CoordinatedClient) StartInstance(ctx context.Context, cwd string, opts ...StartOption) (*coord.Instance, error) {
+	return c.StartInstanceWithRequestID(ctx, cwd, "", opts...)
 }
 
 // StartInstanceWithRequestID is StartInstance under the caller's UUIDv7
@@ -425,20 +436,20 @@ func (c *CoordinatedClient) StartInstance(ctx context.Context, cwd string) (*coo
 // matching live worker, regardless of cwd, but cannot launch a replacement
 // for a recorded intent. An expired ID or a recorded ID with no live match
 // reports *OutcomeUnknownError. Other mutations do not deduplicate.
-func (c *CoordinatedClient) StartInstanceWithRequestID(ctx context.Context, cwd, requestID string) (*coord.Instance, error) {
-	return c.startInstance(ctx, cwd, "", "", requestID)
+func (c *CoordinatedClient) StartInstanceWithRequestID(ctx context.Context, cwd, requestID string, opts ...StartOption) (*coord.Instance, error) {
+	return c.startInstance(ctx, cwd, "", "", requestID, opts)
 }
 
 // StartSavedSession returns the connected worker for the saved session in cwd,
 // or launches one if it has no worker. If a worker is starting or reconnecting,
 // it waits for the worker within ctx. It does not attach to the returned worker.
-func (c *CoordinatedClient) StartSavedSession(ctx context.Context, cwd, sessionID string) (*coord.Instance, error) {
-	return c.StartNamedSavedSession(ctx, cwd, sessionID, "")
+func (c *CoordinatedClient) StartSavedSession(ctx context.Context, cwd, sessionID string, opts ...StartOption) (*coord.Instance, error) {
+	return c.StartNamedSavedSession(ctx, cwd, sessionID, "", opts...)
 }
 
 // StartNamedSavedSession is StartSavedSession for a worker labeled name. An
 // already running worker keeps its own name.
-func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, sessionID, name string) (*coord.Instance, error) {
+func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, sessionID, name string, opts ...StartOption) (*coord.Instance, error) {
 	if sessionID == "" {
 		return nil, errors.New("saved session ID required")
 	}
@@ -446,7 +457,7 @@ func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, ses
 		return nil, errors.New("this connection does not support launching saved sessions")
 	}
 	for {
-		inst, err := c.startInstance(ctx, cwd, sessionID, name, "")
+		inst, err := c.startInstance(ctx, cwd, sessionID, name, "", opts)
 		// Busy guarantees that this request didn't start a worker. Don't
 		// retry a launch whose outcome is unknown.
 		if e, ok := errors.AsType[*coord.Error](err); !ok || e.Code != coord.CodeBusy || errors.Is(err, ErrOutcomeUnknown) {
@@ -462,13 +473,20 @@ func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, ses
 	}
 }
 
-func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, name, requestID string) (*coord.Instance, error) {
+func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, name, requestID string, opts []StartOption) (*coord.Instance, error) {
+	o := startOptions{frameType: coord.TypeStartInstance}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.frameType == coord.TypeStartUnsafeInstance && !slices.Contains(c.welcome.Operations, o.frameType) {
+		return nil, errors.New("this connection does not support unsafe instances")
+	}
 	if requestID == "" {
 		requestID = c.NewStartRequestID()
 	} else if !coord.ValidLaunchRequestID(requestID) {
 		return nil, ErrInvalidRequestID
 	}
-	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeStartInstance, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
+	reply, err := c.request(ctx, coord.Frame{Type: o.frameType, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
 	if err != nil {
 		return nil, err
 	}
