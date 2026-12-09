@@ -154,6 +154,43 @@ func TestClaudeAgentBuildOptionsSkipsInvalidTools(t *testing.T) {
 	}
 }
 
+func TestClaudeAgentStreamQuotaUpdates(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Truncate(time.Second).UTC()
+	client := &claudeAgentClient{runner: func(context.Context, any, claude.Options) (<-chan claude.Message, <-chan error) {
+		messages := make(chan claude.Message, 5)
+		for _, info := range []claude.RateLimitInfo{
+			{Status: "allowed"},
+			{Status: "allowed_warning", RateLimitType: "five_hour", ResetsAt: new(reset.Unix()), Utilization: new(0.75)},
+			{Status: "rejected", RateLimitType: "seven_day", ResetsAt: new(reset.Unix())},
+			{Status: "allowed_warning", RateLimitType: "seven_day_sonnet", ResetsAt: new(reset.Unix()), Utilization: new(0.9)},
+		} {
+			messages <- claude.RateLimitEvent{RateLimitInfo: info}
+		}
+		messages <- claude.ResultMessage{StopReason: "end_turn", Usage: map[string]any{"input_tokens": 12}}
+		close(messages)
+		return messages, nil
+	}}
+	var events []StreamEvent
+	model := &Model{ID: "sonnet", API: APIClaudeAgent, Provider: ProviderClaudeAgent}
+	if err := client.Stream(t.Context(), model, &Context{}, func(_ context.Context, event StreamEvent) {
+		events = append(events, event)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTypeNames(events); !reflect.DeepEqual(got, []string{"Start", "ClaudeQuotaUpdate", "ClaudeQuotaUpdate", "Done"}) {
+		t.Fatalf("stream events = %v", got)
+	}
+	if got := events[1].(ClaudeQuotaUpdate); got.Window != ClaudeQuotaFiveHour || !got.ResetsAt.Equal(reset) || got.Utilization == nil || *got.Utilization != 0.75 {
+		t.Fatalf("five-hour update = %+v", got)
+	}
+	if got := events[2].(ClaudeQuotaUpdate); got.Window != ClaudeQuotaWeekly || !got.ResetsAt.Equal(reset) || got.Utilization != nil {
+		t.Fatalf("weekly update = %+v", got)
+	}
+	if got := events[3].(Done).Message.Usage.Input; got != 12 {
+		t.Fatalf("input tokens = %d, want 12", got)
+	}
+}
+
 func TestClaudeAgentStreamText(t *testing.T) {
 	client := &claudeAgentClient{runner: func(ctx context.Context, prompt any, opts claude.Options) (<-chan claude.Message, <-chan error) {
 		messages := make(chan claude.Message, 2)
@@ -667,6 +704,8 @@ func eventTypeNames(events []StreamEvent) []string {
 			names = append(names, "ToolCallDelta")
 		case ToolCallEnd:
 			names = append(names, "ToolCallEnd")
+		case ClaudeQuotaUpdate:
+			names = append(names, "ClaudeQuotaUpdate")
 		case Done:
 			names = append(names, "Done")
 		case StreamError:

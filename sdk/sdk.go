@@ -618,6 +618,123 @@ type SessionStats struct {
 	// Usage totals every billed call recorded in the session file, across all
 	// branches, including summaries.
 	Usage ai.Usage `json:"usage"`
+	// ClaudeQuota contains the last reported utilization for the current windows.
+	ClaudeQuota ClaudeQuota `json:"claude_quota,omitzero"`
+}
+
+// ClaudeQuota contains only observations with a known utilization and reset.
+type ClaudeQuota struct {
+	FiveHour ClaudeQuotaWindowStats `json:"five_hour,omitzero"`
+	Weekly   ClaudeQuotaWindowStats `json:"seven_day,omitzero"`
+}
+
+// ClaudeQuotaWindowStats reports percentages from 0 to 100. A zero reset means unknown.
+type ClaudeQuotaWindowStats struct {
+	UsedPct      float64   `json:"used_pct"`
+	RemainingPct float64   `json:"remaining_pct"`
+	ResetsAt     time.Time `json:"resets_at"`
+}
+
+type claudeQuotaTracker struct {
+	mu      sync.Mutex
+	windows map[ai.ClaudeQuotaWindow]ai.ClaudeQuotaUpdate
+	// path is the file readings are shared through, so later conversations
+	// and other tau processes start from the last one. Empty keeps them in
+	// memory.
+	path string
+	// synced is the modification time of the file last merged.
+	synced time.Time
+	logger *slog.Logger
+}
+
+func (q *claudeQuotaTracker) observe(_ context.Context, event ai.StreamEvent) {
+	u, ok := event.(ai.ClaudeQuotaUpdate)
+	if !ok {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := time.Now()
+	// Merging first lets this reading win over a saved one for the same window.
+	q.sync(now)
+	if !q.accept(u, now) || q.path == "" {
+		return
+	}
+	// ponytail: unlocked read-merge-write, so a process saving at the same
+	// moment can lose its reading until its next event. Lock the file if
+	// that ever shows.
+	data, err := json.Marshal(q.windows)
+	if err == nil {
+		err = writeCacheFile(q.path, data)
+	}
+	if err != nil {
+		q.logger.Warn("save Claude quota", "error", err)
+	}
+}
+
+// accept keeps u unless it is malformed, already reset, or older than the
+// reading held for its window.
+func (q *claudeQuotaTracker) accept(u ai.ClaudeQuotaUpdate, now time.Time) bool {
+	if (u.Window != ai.ClaudeQuotaFiveHour && u.Window != ai.ClaudeQuotaWeekly) || !u.ResetsAt.After(now) {
+		return false
+	}
+	if u.Utilization != nil && (*u.Utilization < 0 || *u.Utilization > 1) {
+		u.Utilization = nil
+	}
+	previous := q.windows[u.Window]
+	if u.ResetsAt.Before(previous.ResetsAt) || (u.ResetsAt.Equal(previous.ResetsAt) && u.Utilization == nil) {
+		return false
+	}
+	if q.windows == nil {
+		q.windows = make(map[ai.ClaudeQuotaWindow]ai.ClaudeQuotaUpdate, 2)
+	}
+	q.windows[u.Window] = u
+	return true
+}
+
+// sync merges the saved readings when the file changed since the last look.
+func (q *claudeQuotaTracker) sync(now time.Time) {
+	if q.path == "" {
+		return
+	}
+	info, err := os.Stat(q.path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			q.logger.Warn("check saved Claude quota", "error", err)
+		}
+		return
+	}
+	if info.ModTime().Equal(q.synced) {
+		return
+	}
+	q.synced = info.ModTime()
+	var saved map[ai.ClaudeQuotaWindow]ai.ClaudeQuotaUpdate
+	data, err := os.ReadFile(q.path)
+	if err == nil {
+		err = json.Unmarshal(data, &saved)
+	}
+	if err != nil {
+		q.logger.Warn("load saved Claude quota", "error", err)
+		return
+	}
+	for _, u := range saved {
+		q.accept(u, now)
+	}
+}
+
+func (q *claudeQuotaTracker) current(now time.Time) ClaudeQuota {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.sync(now)
+	window := func(key ai.ClaudeQuotaWindow) ClaudeQuotaWindowStats {
+		u := q.windows[key]
+		if u.Utilization == nil || !u.ResetsAt.After(now) {
+			return ClaudeQuotaWindowStats{}
+		}
+		used := *u.Utilization * 100
+		return ClaudeQuotaWindowStats{UsedPct: used, RemainingPct: 100 - used, ResetsAt: u.ResetsAt}
+	}
+	return ClaudeQuota{FiveHour: window(ai.ClaudeQuotaFiveHour), Weekly: window(ai.ClaudeQuotaWeekly)}
 }
 
 // Statser exposes session statistics.
@@ -3802,31 +3919,35 @@ func catalogCachePath(key catalogCacheKey) string {
 	return filepath.Join(paths.ConfigDir(), "cache", key.provider, fmt.Sprintf("%x.json", key.hash))
 }
 
-func saveCatalog(key catalogCacheKey, models []*ai.Model) (err error) {
+func saveCatalog(key catalogCacheKey, models []*ai.Model) error {
 	data, err := json.Marshal(models)
 	if err != nil {
 		return fmt.Errorf("encode catalog: %w", err)
 	}
-	path := catalogCachePath(key)
+	return writeCacheFile(catalogCachePath(key), data)
+}
+
+// writeCacheFile replaces path in one step, creating its directory.
+func writeCacheFile(path string, data []byte) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create catalog cache: %w", err)
+		return fmt.Errorf("create cache directory: %w", err)
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".catalog-*")
+	file, err := os.CreateTemp(filepath.Dir(path), ".cache-*")
 	if err != nil {
-		return fmt.Errorf("create catalog file: %w", err)
+		return fmt.Errorf("create cache file: %w", err)
 	}
 	defer func() {
 		if removeErr := os.Remove(file.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, fmt.Errorf("remove catalog temporary file: %w", removeErr))
+			err = errors.Join(err, fmt.Errorf("remove temporary cache file: %w", removeErr))
 		}
 	}()
 	_, writeErr := file.Write(data)
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
-		return fmt.Errorf("write catalog: %w", err)
+		return fmt.Errorf("write cache file: %w", err)
 	}
 	if err := os.Rename(file.Name(), path); err != nil {
-		return fmt.Errorf("replace catalog cache: %w", err)
+		return fmt.Errorf("replace cache file: %w", err)
 	}
 	return nil
 }
@@ -4321,6 +4442,10 @@ func (s *agentSession) Stats() SessionStats {
 	autoCompaction := s.compactionConfig.TriggerPct > 0
 	usage := s.usageTotals
 	s.mu.Unlock()
+	var quota ClaudeQuota
+	if s.runtime != nil {
+		quota = s.runtime.claudeQuota.current(time.Now())
+	}
 	return SessionStats{
 		SessionID:      state.SessionID(),
 		MessageCount:   len(messages),
@@ -4331,6 +4456,7 @@ func (s *agentSession) Stats() SessionStats {
 		ThinkingLevel:  thinkingLevel,
 		AutoCompaction: autoCompaction,
 		Usage:          usage,
+		ClaudeQuota:    quota,
 	}
 }
 
@@ -5390,6 +5516,7 @@ func commandResultToToolResult(result commands.Result, err error) (content strin
 
 // runtime implements Runtime.
 type runtime struct {
+	claudeQuota claudeQuotaTracker
 	// mcpTransport replaces MCP transports in tests.
 	mcpTransport mcp.TransportFactory
 	// pluginVirtualModels are the virtual models plugins last registered.
@@ -5616,6 +5743,8 @@ func NewRuntime(opts RuntimeOptions) (Runtime, error) {
 		logger:           logging.OrDiscard(opts.Logger),
 		openSessions:     make(map[string]struct{}),
 	}
+	r.claudeQuota.path = filepath.Join(paths.ConfigDir(), "cache", "claude-quota.json")
+	r.claudeQuota.logger = r.logger
 
 	r.compactionOptions = opts.Compaction
 	r.replaceSettings(settings)
@@ -6217,6 +6346,7 @@ func (r *runtime) NewSession(ctx context.Context, opts SessionOptions) (ret Sess
 		agent.WithAPIKeyProvider(credentialProvider),
 		agent.WithRequestCredentials(requestCredentials),
 	)
+	agentCfg.OnProviderStreamEvent = r.claudeQuota.observe
 
 	// Honor the thinking level from SessionOptions or RuntimeOptions if set.
 	// SessionOptions takes precedence over RuntimeOptions. Coding-agent sessions

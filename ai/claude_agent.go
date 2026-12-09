@@ -131,6 +131,20 @@ type claudeAgentRequestState struct {
 
 func (c *claudeAgentClient) handleMessage(ctx context.Context, msg claude.Message, requestState claudeAgentRequestState, output *AssistantMessage, handler EventHandler) bool {
 	switch m := msg.(type) {
+	case claude.RateLimitEvent:
+		info := m.RateLimitInfo
+		if info.ResetsAt == nil || *info.ResetsAt <= 0 {
+			break
+		}
+		window := ClaudeQuotaWindow(info.RateLimitType)
+		if window != ClaudeQuotaFiveHour && window != ClaudeQuotaWeekly {
+			break
+		}
+		var utilization *float64
+		if info.Utilization != nil {
+			utilization = new(*info.Utilization)
+		}
+		handler(ctx, ClaudeQuotaUpdate{Window: window, ResetsAt: time.Unix(*info.ResetsAt, 0).UTC(), Utilization: utilization})
 	case claude.AssistantMessage:
 		if m.Error != "" {
 			for _, block := range m.Content {

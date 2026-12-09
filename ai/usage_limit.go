@@ -5,6 +5,23 @@ import (
 	"time"
 )
 
+// ClaudeQuotaWindow identifies a subscription-wide Claude usage window.
+type ClaudeQuotaWindow string
+
+const (
+	ClaudeQuotaFiveHour ClaudeQuotaWindow = "five_hour"
+	ClaudeQuotaWeekly   ClaudeQuotaWindow = "seven_day"
+)
+
+// ClaudeQuotaUpdate carries a window's reset time and its reported fraction used, if any.
+type ClaudeQuotaUpdate struct {
+	Window      ClaudeQuotaWindow
+	ResetsAt    time.Time
+	Utilization *float64
+}
+
+func (ClaudeQuotaUpdate) isStreamEvent() {}
+
 // UsageLimitResetAt reports when a provider usage limit becomes available
 // again, for errors that carry a provider-reported reset time.
 // ok is false for any error without usable reset

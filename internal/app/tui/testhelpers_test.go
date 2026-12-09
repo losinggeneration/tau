@@ -49,6 +49,7 @@ type fakeSession struct {
 	usedPct          float64
 	autoCompact      bool
 	usage            ai.Usage
+	claudeQuota      sdkpkg.ClaudeQuota
 	setModelErr      error
 	setThinkingErr   error
 	thinkingLevels   []string
@@ -315,6 +316,7 @@ func (f *fakeSession) Stats() sdkpkg.SessionStats {
 		ContextUsedPct: f.usedPct,
 		AutoCompaction: f.autoCompact,
 		Usage:          f.usage,
+		ClaudeQuota:    f.claudeQuota,
 	}
 }
 

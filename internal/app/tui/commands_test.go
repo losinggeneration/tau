@@ -28,13 +28,10 @@ type sdkSlashInfo = sdkpkg.SlashCommandInfo
 func TestCommandsBuiltins(t *testing.T) {
 	c := NewCommands()
 
-	// NewCommands seeds 22 builtins: the original interactive commands,
-	// show-model, /layout, plus the interactive stubs. The ordering is
-	// significant (it controls completion popup order) so
-	// we list every entry.
+	// The order controls completion popup order, so list every entry.
 	want := []string{
 		"help", "model", "show-model", "quit",
-		"settings", "scoped-models", "export", "import",
+		"settings", "usage", "scoped-models", "export", "import",
 		"copy", "name", "session", "sessions", "mcp", "plugins", "hotkeys", "layout", "fork", "forget",
 		"tree", "login", "logout", "new", "compact", "retry", "resume", "history",
 	}
@@ -81,7 +78,7 @@ func TestCommandsFilter(t *testing.T) {
 		// (this is the canonical command list for the TUI).
 		{"", []string{
 			"help", "model", "show-model", "quit",
-			"settings", "scoped-models", "export", "import",
+			"settings", "usage", "scoped-models", "export", "import",
 			"copy", "name", "session", "sessions", "mcp", "plugins", "hotkeys", "layout", "fork", "forget",
 			"tree", "login", "logout", "new", "compact", "retry", "resume", "history",
 		}},
@@ -396,6 +393,25 @@ func TestTrySubmitShowModelHandledLocally(t *testing.T) {
 	}
 }
 
+func TestTrySubmitUsageShowsCurrentQuotaWithoutSendingPrompt(t *testing.T) {
+	app := newTestApp(t)
+	fs := app.sess.(*fakeSession)
+	fs.claudeQuota = sdk.ClaudeQuota{
+		FiveHour: sdk.ClaudeQuotaWindowStats{UsedPct: 65, RemainingPct: 35, ResetsAt: time.Now().Add(time.Hour)},
+		Weekly:   sdk.ClaudeQuotaWindowStats{UsedPct: 80, RemainingPct: 20, ResetsAt: time.Now().Add(-time.Hour)},
+	}
+	app.editor = newPromptEditorForTest()
+	ctx := testCtx()
+	ctx.FocusedID = app.editor.ID()
+	app.editor.SetText(ctx, "/usage")
+	require.True(t, app.trySubmit(ctx))
+	require.Empty(t, fs.sentTexts)
+	messages := app.conv.Messages()
+	require.Len(t, messages, 1)
+	assert.Contains(t, messages[0].Text, "5-hour: 65.0% used, 35.0% left (resets ")
+	assert.Contains(t, messages[0].Text, "Weekly: unknown")
+}
+
 // /sessions must open the TUI's session workspace instead of being
 // forwarded to the session's command pipeline, whose builtin answer
 // ("use tau sessions <subcommand> from the shell") is impossible to
@@ -521,13 +537,12 @@ func TestCompletionItemsMergesExternal(t *testing.T) {
 	fs.mu.Unlock()
 
 	items := app.completionItems("")
-	// The local registry has 24 entries; the two same-named session
-	// commands are shadowed by the local registry, leaving one external
-	// entry. We don't assert the exact list ordering beyond the first
+	// The two same-named session commands are shadowed by the local registry,
+	// leaving one external entry. We don't assert the exact list ordering beyond the first
 	// five (the originals) so future stub additions don't break this
 	// test.
-	if len(items) != 27 {
-		t.Fatalf("completionItems = %d items, want 27 (26 local + 1 external)", len(items))
+	if len(items) != 28 {
+		t.Fatalf("completionItems = %d items, want 28 (27 local + 1 external)", len(items))
 	}
 	wantLocal := []string{"help", "model", "show-model", "quit", "settings"}
 	for i, name := range wantLocal {
@@ -568,15 +583,9 @@ func TestRegisterUnregisterAtRuntime(t *testing.T) {
 	if _, ok := c.Lookup("plugin-cmd"); !ok {
 		t.Fatal("plugin-cmd not present after register")
 	}
-	// NewCommands seeds the builtins: 4 originals (help, model,
-	// show-model, quit) plus the interactive stubs/commands (settings,
-	// scoped-models, export, import, copy, name, session,
-	// sessions, hotkeys, fork, tree, login, logout, new,
-	// compact, resume, history, layout, forget). /reload is not a TUI
-	// local — the session owns it. With 1 plugin registered, All()
-	// returns 27.
-	if got := len(c.All()); got != 27 {
-		t.Errorf("All() length = %d, want 27 (26 builtins + 1 plugin)", got)
+	// /reload is not a TUI local; the session owns it.
+	if got := len(c.All()); got != 28 {
+		t.Errorf("All() length = %d, want 28 (27 builtins + 1 plugin)", got)
 	}
 	if !c.Unregister("plugin-cmd") {
 		t.Error("Unregister(plugin-cmd) returned false")

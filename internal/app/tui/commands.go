@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/ai/store"
@@ -123,6 +124,7 @@ func NewCommands() *Commands {
 	// their respective backends (OAuth, session store, etc.) are
 	// hooked up.
 	c.Register(Command{Name: "settings", Description: "Open settings", Handler: cmdSettingsOverlay})
+	c.Register(Command{Name: "usage", Description: "Show last reported Claude subscription usage", Handler: cmdUsage})
 	c.Register(Command{Name: "scoped-models", Description: "Scope available models", Handler: cmdScopedModelsOverlay})
 	c.Register(Command{Name: "export", Description: "Export the current session", Handler: cmdExport})
 	c.Register(Command{Name: "import", Description: "Import a session", Handler: cmdImport})
@@ -560,6 +562,25 @@ func cmdShowModel(app *App, _ string) {
 		model = "(none)"
 	}
 	app.conv.AddSystem("Current model: " + model)
+	app.refreshChat()
+}
+
+func cmdUsage(app *App, _ string) {
+	if app == nil {
+		return
+	}
+	var quota sdk.ClaudeQuota
+	if statser, ok := app.sess.(sdk.Statser); ok {
+		quota = statser.Stats().ClaudeQuota
+	}
+	now := time.Now()
+	line := func(label string, window sdk.ClaudeQuotaWindowStats) string {
+		if !window.ResetsAt.After(now) {
+			return label + ": unknown"
+		}
+		return fmt.Sprintf("%s: %.1f%% used, %.1f%% left (resets %s)", label, window.UsedPct, window.RemainingPct, window.ResetsAt.Local().Format("Mon Jan 2, 15:04 MST"))
+	}
+	app.conv.AddSystem("Claude subscription usage (last reported)\n" + line("5-hour", quota.FiveHour) + "\n" + line("Weekly", quota.Weekly))
 	app.refreshChat()
 }
 

@@ -186,6 +186,7 @@ type recordingProvider struct {
 	responseText string
 	caps         ai.Capabilities
 	usage        ai.Usage
+	quotaUpdates []ai.ClaudeQuotaUpdate
 	streamErr    error
 
 	mu              sync.Mutex
@@ -247,6 +248,9 @@ func (c *recordingClient) Stream(ctx context.Context, model *ai.Model, prompt *a
 		Content:   []ai.ContentBlock{},
 	}
 	handler(ctx, ai.Start{Partial: partial})
+	for _, update := range c.provider.quotaUpdates {
+		handler(ctx, update)
+	}
 
 	partial.Content = []ai.ContentBlock{{Type: ai.ContentBlockText, Text: ""}}
 	handler(ctx, ai.TextStart{ContentIndex: 0, Partial: partial})
@@ -1647,6 +1651,90 @@ func TestSessionSetModelPreservesContextForNextTurn(t *testing.T) {
 	require.NotNil(t, last.Model)
 	assert.Equal(t, "test-provider", *last.Provider)
 	assert.Equal(t, "second-model", *last.Model)
+}
+
+func TestSessionStatsTrackOnlyCurrentClaudeQuotaWindows(t *testing.T) {
+	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	provider, model := registerRecordingProvider(t, "ok")
+	now := time.Now().UTC()
+	fiveHour, weekly := now.Add(time.Hour), now.Add(5*24*time.Hour)
+	rt, err := NewRuntime(RuntimeOptions{
+		CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")},
+		ExplicitModel:   model,
+	})
+	require.NoError(t, err)
+	sess, err := rt.NewSession(t.Context(), SessionOptions{NoSession: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sess.Close(context.Background())) })
+
+	quota := func() ClaudeQuota { return sess.(Statser).Stats().ClaudeQuota }
+	send := func(updates ...ai.ClaudeQuotaUpdate) {
+		provider.quotaUpdates = updates
+		events, err := sess.Send(t.Context(), Message{Text: "hi"})
+		require.NoError(t, err)
+		_ = collectSessionEvents(t, events)
+	}
+
+	assert.Empty(t, quota())
+	send(
+		ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: fiveHour, Utilization: new(0.75)},
+		ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaWeekly, ResetsAt: weekly, Utilization: new(0.0)},
+	)
+	assert.Equal(t, ClaudeQuota{
+		FiveHour: ClaudeQuotaWindowStats{UsedPct: 75, RemainingPct: 25, ResetsAt: fiveHour},
+		Weekly:   ClaudeQuotaWindowStats{UsedPct: 0, RemainingPct: 100, ResetsAt: weekly},
+	}, quota())
+
+	send(
+		ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: fiveHour},
+		ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: fiveHour.Add(-time.Minute), Utilization: new(1.0)},
+		ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaWeekly, ResetsAt: weekly, Utilization: new(1.5)},
+	)
+	assert.Equal(t, 75.0, quota().FiveHour.UsedPct)
+	assert.Equal(t, 100.0, quota().Weekly.RemainingPct)
+
+	next := fiveHour.Add(time.Hour)
+	send(ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: next})
+	assert.Empty(t, quota().FiveHour, "do not carry utilization into a new window")
+	send(ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: next, Utilization: new(0.25)})
+	assert.Equal(t, 25.0, quota().FiveHour.UsedPct)
+
+	other, err := rt.NewSession(t.Context(), SessionOptions{NoSession: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, other.Close(context.Background())) })
+	assert.Equal(t, quota(), other.(Statser).Stats().ClaudeQuota, "quota belongs to the runtime, not the conversation")
+	assert.Empty(t, rt.(*runtime).claudeQuota.current(weekly), "no observation survives its reset")
+}
+
+func TestClaudeQuotaTrackerSharesReadingsThroughItsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache", "claude-quota.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	fiveHour, weekly := now.Add(time.Hour), now.Add(5*24*time.Hour)
+	tracker := func() *claudeQuotaTracker {
+		return &claudeQuotaTracker{path: path, logger: slog.New(slog.DiscardHandler)}
+	}
+
+	first := tracker()
+	assert.Empty(t, first.current(now), "no file yet")
+	first.observe(t.Context(), ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaFiveHour, ResetsAt: fiveHour, Utilization: new(0.75)})
+
+	second := tracker()
+	assert.Equal(t, ClaudeQuota{FiveHour: ClaudeQuotaWindowStats{UsedPct: 75, RemainingPct: 25, ResetsAt: fiveHour}}, second.current(now))
+
+	second.observe(t.Context(), ai.ClaudeQuotaUpdate{Window: ai.ClaudeQuotaWeekly, ResetsAt: weekly, Utilization: new(0.5)})
+	want := ClaudeQuota{
+		FiveHour: ClaudeQuotaWindowStats{UsedPct: 75, RemainingPct: 25, ResetsAt: fiveHour},
+		Weekly:   ClaudeQuotaWindowStats{UsedPct: 50, RemainingPct: 50, ResetsAt: weekly},
+	}
+	assert.Equal(t, want, first.current(now), "a running process picks up another's reading")
+	assert.Equal(t, want, tracker().current(now), "saving one window keeps the other")
+
+	assert.Equal(t, ClaudeQuota{Weekly: want.Weekly}, tracker().current(fiveHour), "a saved window is unknown once it resets")
+	assert.Empty(t, tracker().current(weekly))
+
+	require.NoError(t, os.WriteFile(path, []byte("not json"), 0o600))
+	assert.Empty(t, tracker().current(now))
+	assert.Equal(t, want, first.current(now), "a damaged file does not drop held readings")
 }
 
 func TestSessionStatsUseCurrentContextTokensNotCumulativeUsage(t *testing.T) {

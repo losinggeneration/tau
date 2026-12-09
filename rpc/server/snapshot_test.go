@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
@@ -252,7 +253,11 @@ func (s *statsSnapshotSession) Stats() sdk.SessionStats { return s.stats }
 
 func TestWorkerSnapshotUsesSessionStats(t *testing.T) {
 	rt := newWorkerRuntime()
-	stats := sdk.SessionStats{SessionID: "session", Model: "demo/reasoner", ThinkingLevel: "medium", TotalTokens: 500, ContextWindow: 10000, ContextUsedPct: 5, AutoCompaction: true}
+	stats := sdk.SessionStats{
+		SessionID: "session", Model: "claude-agent/sonnet", ThinkingLevel: "medium", TotalTokens: 500,
+		ContextWindow: 10000, ContextUsedPct: 5, AutoCompaction: true,
+		ClaudeQuota: sdk.ClaudeQuota{FiveHour: sdk.ClaudeQuotaWindowStats{UsedPct: 60, RemainingPct: 40, ResetsAt: time.Unix(1800000000, 0).UTC()}},
+	}
 	sess := &statsSnapshotSession{rt.sess, stats}
 	rt.newFn = func(sdk.SessionOptions) (sdk.Session, error) { return sess, nil }
 	h := startWorker(t, rt, nil)
