@@ -297,6 +297,25 @@ var workerCmd = &cli.Command{
 	Action: runWorker,
 }
 
+var sandboxCmd = &cli.Command{
+	Name:  "sandbox",
+	Usage: "Show or edit the extra paths sandboxed agents can reach",
+	Description: `Each project has a bind list in ~/.config/tau-sandbox/projects, named
+		after the project's git work tree, or its directory outside a repository.
+		The common list there applies to every project. Each line is
+		"PATH [ro|rw]", and the mode defaults to ro.
+
+		Without --edit, this prints which file applies. --edit opens it in
+		$VISUAL or $EDITOR, creating it first. Changes apply to instances
+		started afterwards.`,
+	Flags: []cli.Flag{
+		&cli.BoolFlag{Name: "edit", Usage: "Open the bind list in $VISUAL or $EDITOR, creating it if needed"},
+		&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
+		&cli.BoolFlag{Name: "common", Usage: "Use the bind list every project shares"},
+	},
+	Action: runSandbox,
+}
+
 var daemonCmd = &cli.Command{
 	Name:  "daemon",
 	Usage: "Start the local instance coordinator",
@@ -469,6 +488,7 @@ var Commands = []*cli.Command{
 	sessionsCmd,
 	daemonCmd,
 	workerCmd,
+	sandboxCmd,
 	doctorCmd,
 	reloadCmd,
 	skillsCmd,
@@ -617,6 +637,12 @@ func runRoot(ctx context.Context, cmd *cli.Command) error {
 	messages := cmd.StringSlice("message")
 
 	mode := resolveAppMode(cmd, stdinIsTTY)
+	// Print modes may read stdin, so they enter the sandbox before it's consumed.
+	if mode != "interactive" {
+		if err := enterSandbox(cmd); err != nil {
+			return err
+		}
+	}
 	prompts, fileImages, err := buildPromptSequenceWithFiles(args, messages, os.Stdin, stdinIsTTY, cmd.Bool("stdin"))
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("read stdin: %v", err), ExitUserError)
@@ -652,6 +678,11 @@ func runRoot(ctx context.Context, cmd *cli.Command) error {
 			if client != nil {
 				return runCoordinatedInteractive(ctx, cmd, client, socket, prompts, fileImages)
 			}
+		}
+		// A coordinated client runs its agent in a sandboxed worker; a
+		// standalone TUI runs it in this process.
+		if err := enterSandbox(cmd); err != nil {
+			return err
 		}
 		code := runInteractive(ctx, cmd, prompts)
 		if code != 0 {

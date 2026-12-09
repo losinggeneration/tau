@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/losinggeneration/tau/internal/sandbox"
 )
 
 func TestMain(m *testing.M) {
@@ -45,6 +47,10 @@ func TestMain(m *testing.M) {
 	mustSetenv("USERPROFILE", homeDir)
 	mustSetenv("TAU_CONFIG_DIR", configDir)
 	mustSetenv("TAU_SESSION_DIR", sessionsDir)
+	mustSetenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "xdg"))
+	// Root-command tests would otherwise replace the test binary with the
+	// sandbox launcher.
+	mustSetenv(sandbox.Env, "1")
 	if err := os.Chdir(workDir); err != nil {
 		fmt.Fprintf(os.Stderr, "chdir cli test work dir: %v\n", err)
 		os.Exit(1)

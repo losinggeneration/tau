@@ -1,0 +1,216 @@
+package cli
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
+
+	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/sandbox"
+)
+
+func TestProjectRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setup       func(t *testing.T, base string) (cwd string)
+		wantRoot    string
+		wantGitDirs []string
+	}{
+		{name: "outside a repository", setup: func(t *testing.T, base string) string { return base }, wantRoot: "."},
+		{name: "repository subdirectory", setup: func(t *testing.T, base string) string {
+			require.NoError(t, os.MkdirAll(filepath.Join(base, ".git"), 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "sub", "dir"), 0o700))
+			return filepath.Join(base, "sub", "dir")
+		}, wantRoot: ".", wantGitDirs: []string{".git"}},
+		{name: "linked worktree", setup: func(t *testing.T, base string) string {
+			gitDir := filepath.Join(base, "main", ".git", "worktrees", "wt")
+			require.NoError(t, os.MkdirAll(gitDir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o600))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "wt"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(base, "wt", ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
+			return filepath.Join(base, "wt")
+		}, wantRoot: "wt", wantGitDirs: []string{filepath.Join("main", ".git", "worktrees", "wt"), filepath.Join("main", ".git")}},
+		{name: "repository at home is not the project", setup: func(t *testing.T, base string) string {
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "home", ".git"), 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "home", "notes"), 0o700))
+			return filepath.Join(base, "home", "notes")
+		}, wantRoot: filepath.Join("home", "notes")},
+		{name: "home itself", setup: func(t *testing.T, base string) string {
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "home", ".git"), 0o700))
+			return filepath.Join(base, "home")
+		}, wantRoot: "home", wantGitDirs: []string{filepath.Join("home", ".git")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			root, gitDirs, err := projectRoot(tc.setup(t, base), filepath.Join(base, "home"))
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(base, tc.wantRoot), root)
+			var want []string
+			for _, dir := range tc.wantGitDirs {
+				want = append(want, filepath.Join(base, dir))
+			}
+			assert.Equal(t, want, gitDirs)
+		})
+	}
+}
+
+func TestSandboxMounts(t *testing.T) {
+	base := t.TempDir()
+	runtime := filepath.Join(base, "run")
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Setenv("TAU_SKILLS_DIR", "")
+	t.Setenv("TAU_PROMPTS_DIR", "")
+	t.Setenv("TAU_THEMES_DIR", "")
+	cfg := filepath.Join(base, "cfg")
+	t.Setenv("TAU_CONFIG_DIR", cfg)
+	require.NoError(t, os.MkdirAll(cfg, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cfg, "mcp.json"), []byte("{}"), 0o600))
+	daemonState := []string{filepath.Join(cfg, "coordinator-abc.workers"), filepath.Join(cfg, "workers")}
+	for _, dir := range daemonState {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	daemonState = append(daemonState, filepath.Join(cfg, "node-id"))
+	require.NoError(t, os.WriteFile(filepath.Join(cfg, "node-id"), nil, 0o600))
+	project := filepath.Join(base, "src", "app")
+	require.NoError(t, os.MkdirAll(filepath.Join(project, ".git", "hooks"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".git", "config"), nil, 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(project, ".tau", "extensions"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "src", "AGENTS.md"), []byte("ancestor"), 0o600))
+	executable := filepath.Join(base, "bin", "tau")
+	require.NoError(t, os.MkdirAll(filepath.Dir(executable), 0o700))
+	require.NoError(t, os.WriteFile(executable, nil, 0o700))
+	sessions := filepath.Join(base, "elsewhere", "sessions")
+
+	mounts, gotProject, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
+		cfgDir: cfg, sessionDir: sessions, cwd: filepath.Join(project, "pkg"), home: filepath.Join(base, "home"),
+		executables: []string{executable},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, project, gotProject)
+	assert.ElementsMatch(t, []string{project, filepath.Join(project, ".git"), cfg, sessions, filepath.Join(runtime, "tau")}, mounts.ReadWrite)
+	assert.Subset(t, mounts.ReadOnly, []string{
+		filepath.Join(cfg, "packages"), filepath.Join(cfg, "extensions"), filepath.Join(cfg, "mcp.json"),
+		filepath.Join(project, ".tau", "extensions"), filepath.Join(project, ".git", "hooks"), filepath.Join(project, ".git", "config"),
+		filepath.Join(base, "src", "AGENTS.md"), executable,
+	})
+	assert.Subset(t, mounts.ReadOnly, daemonState, "the daemon's recovery state is writable from the sandbox")
+	assert.NotContains(t, mounts.ReadOnly, filepath.Dir(executable), "the executable's whole directory is exposed")
+	assert.NotContains(t, mounts.ReadOnly, filepath.Join(cfg, "SYSTEM.md"), "missing files must not be mounted")
+	for _, dir := range protectedConfigDirs {
+		assert.DirExists(t, filepath.Join(cfg, dir), "protected directories exist before mounting")
+	}
+	assert.DirExists(t, sessions)
+	assert.DirExists(t, filepath.Join(runtime, "tau"))
+}
+
+func TestGlobalSessionDir(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, setting, flag, want string
+	}{
+		{name: "default", want: "/cfg/sessions"},
+		{name: "setting", setting: "/var/sessions", want: "/var/sessions"},
+		{name: "environment beats setting", env: "/env/sessions", setting: "/var/sessions", want: "/env/sessions"},
+		{name: "flag beats everything", env: "/env/sessions", flag: "/flag/sessions", want: "/flag/sessions"},
+		{name: "relative to cwd", setting: "rel", want: "/work/rel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TAU_SESSION_DIR", tc.env)
+			assert.Equal(t, tc.want, globalSessionDir(&ai.Settings{SessionDir: tc.setting}, "/cfg", "/work", tc.flag))
+		})
+	}
+}
+
+func TestSandboxedCommand(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+	t.Setenv("TAU_SESSION_DIR", "")
+	cfg := filepath.Join(base, "cfg")
+	require.NoError(t, os.MkdirAll(cfg, 0o700))
+	executable := filepath.Join(base, "tau")
+	require.NoError(t, os.WriteFile(executable, nil, 0o700))
+	cwd := filepath.Join(base, "work")
+	require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "settings.json"), []byte(`{"sessionDir":"/"}`), 0o600))
+
+	argv, env, err := sandboxedCommand(cfg, "", cwd, []string{executable, "worker"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + cwd}, env)
+	assert.Equal(t, filepath.Join(base, "xdg", "tau-sandbox", "tau-sandbox.default.sh"), argv[0])
+	assert.FileExists(t, argv[0])
+	assert.Equal(t, []string{"--", executable, "worker"}, argv[len(argv)-3:])
+	assert.NotContains(t, argv, "/", "project settings widened the sandbox")
+}
+
+func TestEnterSandboxStaysPut(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		args      []string
+	}{
+		{name: "already sandboxed", env: "1", args: []string{"tau"}},
+		{name: "unsafe", args: []string{"tau", "--unsafe"}},
+		{name: "launcher cleared the environment", args: []string{"tau", "--sandboxed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(sandbox.Env, tc.env)
+			var ran bool
+			cmd := &cli.Command{Name: "tau", Flags: RootFlags, Action: func(_ context.Context, cmd *cli.Command) error {
+				ran = true
+				return enterSandbox(cmd)
+			}}
+			require.NoError(t, cmd.Run(t.Context(), tc.args))
+			require.True(t, ran)
+		})
+	}
+}
+
+func TestSandboxCommand(t *testing.T) {
+	project := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(project, ".git"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(project, "sub"), 0o700))
+	file := filepath.Join(project, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		want    []string
+		wantErr string
+	}{
+		{name: "current project", args: []string{"sandbox"}, want: []string{"Sandbox binds for " + project, filepath.Join("projects", strings.ReplaceAll(strings.TrimPrefix(project, "/"), "/", "-")) + " (not created yet)", "--common"}},
+		{name: "project flag finds the work tree", args: []string{"sandbox", "--project", filepath.Join(project, "sub")}, want: []string{"Sandbox binds for " + project + ":"}},
+		{name: "common", args: []string{"sandbox", "--common"}, want: []string{"every project", filepath.Join("tau-sandbox", "common")}},
+		{name: "common and project conflict", args: []string{"sandbox", "--common", "--project", project}, wantErr: "can't be combined"},
+		{name: "missing project", args: []string{"sandbox", "--project", filepath.Join(project, "missing")}, wantErr: "project directory"},
+		{name: "project is a file", args: []string{"sandbox", "--project", file}, wantErr: "not a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", config)
+			t.Chdir(filepath.Join(project, "sub"))
+			var out strings.Builder
+			cmd := newRootCommand()
+			cmd.Writer = &out
+			cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+			err := cmd.Run(t.Context(), append([]string{"tau"}, tc.args...))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			for _, want := range tc.want {
+				assert.Contains(t, out.String(), want)
+			}
+			entries, err := os.ReadDir(config)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "showing a bind list must not create it")
+		})
+	}
+}

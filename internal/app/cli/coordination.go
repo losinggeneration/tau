@@ -52,6 +52,13 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
 		return daemonSessionDirectory(ctx, cfgDir, cwd)
 	}
+	var sandboxWorker workerSandbox
+	// A daemon that already runs in a sandbox keeps its workers in it.
+	if !cmd.Bool("unsafe") && !alreadySandboxed(cmd) {
+		sandboxWorker = func(cwd string, argv []string) ([]string, []string, error) {
+			return sandboxedCommand(cfgDir, "", cwd, argv)
+		}
+	}
 	launch := func(ctx context.Context, request coord.LaunchRequest) error {
 		// Resolve storage in the daemon for fresh and resumed workers, so
 		// worker-only plugin trust decisions cannot redirect persistence away
@@ -65,7 +72,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 				return err
 			}
 		}
-		return launchWorkerProcess(ctx, executable, path, node, request, sessionDir)
+		return launchWorkerProcess(ctx, executable, path, node, request, sessionDir, sandboxWorker)
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))
@@ -307,7 +314,12 @@ func workerLaunchPath(configuredRoot, executable string) (string, error) {
 	return executable, nil
 }
 
-func launchWorkerProcess(ctx context.Context, executable, socket, node string, request coord.LaunchRequest, sessionDir string) (err error) {
+// workerSandbox wraps a worker's argv, and returns extra environment, to run
+// it inside the sandbox for an agent working in cwd. A nil workerSandbox runs
+// workers unsandboxed.
+type workerSandbox func(cwd string, argv []string) (wrapped, env []string, err error)
+
+func launchWorkerProcess(ctx context.Context, executable, socket, node string, request coord.LaunchRequest, sessionDir string, wrap workerSandbox) (err error) {
 	instance, cwd, ready := request.InstanceID, request.CWD, request.Ready
 	if err := ctx.Err(); err != nil {
 		return err
@@ -331,9 +343,18 @@ func launchWorkerProcess(ctx context.Context, executable, socket, node string, r
 		return fmt.Errorf("open worker log: %w", err)
 	}
 	defer func() { err = errors.Join(err, log.Close()) }()
-	child := exec.Command(executable, "--config-dir", cfg, "worker", "--socket", socket)
+	argv := []string{executable, "--config-dir", cfg, "worker", "--socket", socket}
+	env := workerEnvironment(os.Environ(), node, request, sessionDir)
+	if wrap != nil {
+		wrapped, extra, err := wrap(cwd, argv)
+		if err != nil {
+			return fmt.Errorf("sandbox worker (start the daemon with --unsafe to skip it): %w", err)
+		}
+		argv, env = wrapped, append(env, extra...)
+	}
+	child := exec.Command(argv[0], argv[1:]...)
 	child.Dir = cwd
-	child.Env = workerEnvironment(os.Environ(), node, request, sessionDir)
+	child.Env = env
 	if request.Lifetime != nil {
 		child.ExtraFiles = []*os.File{request.Lifetime}
 	}

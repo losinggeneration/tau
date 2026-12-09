@@ -44,6 +44,15 @@ var RootFlags = []cli.Flag{
 		Name:  "ignore-env",
 		Usage: "Skip environment variable credential sources",
 	},
+	&cli.BoolFlag{
+		Name:  "unsafe",
+		Usage: "Run agents without the sandbox",
+	},
+	&cli.BoolFlag{
+		Name:   "sandboxed",
+		Usage:  "Mark a process the sandbox launcher started",
+		Hidden: true,
+	},
 }
 
 // ConversationFlags are flags for the root command (prompt mode).

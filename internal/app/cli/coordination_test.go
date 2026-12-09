@@ -318,8 +318,27 @@ func TestWorkerLaunchPathFollowsManagedActivation(t *testing.T) {
 func TestCancelledWorkerLaunchDoesNotSpawn(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := launchWorkerProcess(ctx, "unused", "unused", "node", coord.LaunchRequest{InstanceID: "instance", Token: "token", CWD: t.TempDir()}, ""); err == nil {
+	if err := launchWorkerProcess(ctx, "unused", "unused", "node", coord.LaunchRequest{InstanceID: "instance", Token: "token", CWD: t.TempDir()}, "", nil); err == nil {
 		t.Fatal("cancelled launch succeeded")
+	}
+}
+
+func TestWorkerLaunchRunsThroughSandbox(t *testing.T) {
+	cwd := t.TempDir()
+	failure := errors.New("no launcher")
+	var gotCWD string
+	var gotArgv []string
+	wrap := func(cwd string, argv []string) ([]string, []string, error) {
+		gotCWD, gotArgv = cwd, argv
+		return nil, nil, failure
+	}
+	request := coord.LaunchRequest{InstanceID: uuid.NewString(), Token: "token", CWD: cwd}
+	err := launchWorkerProcess(t.Context(), "/opt/tau", "/run/tau.sock", "node", request, "", wrap)
+	if !errors.Is(err, failure) {
+		t.Fatalf("launch error = %v, want sandbox failure", err)
+	}
+	if gotCWD != cwd || len(gotArgv) == 0 || gotArgv[0] != "/opt/tau" || !slices.Contains(gotArgv, "worker") {
+		t.Fatalf("sandbox wrapped cwd=%q argv=%q", gotCWD, gotArgv)
 	}
 }
 

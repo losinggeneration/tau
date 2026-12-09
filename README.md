@@ -78,6 +78,27 @@ tau install github.com/user/some-package
 tau packages list
 ```
 
+Packages are only set up by the CLI, never at startup. After moving `node` or
+changing tau outside `tau update self`, run `tau install --reconfigure`.
+
+## Sandbox
+
+Agents run inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox: the standalone TUI, print mode, and every daemon instance. They see
+system directories, `$PATH` and the Go toolchain read-only, the project, tau's
+state and Go's module and build caches read-write, and nothing else from
+`$HOME`. On Linux, tau refuses to start if
+the sandbox can't; elsewhere it warns and runs unsandboxed until you add a
+launcher. `--unsafe` skips the sandbox.
+
+The launcher lives in `~/.config/tau-sandbox/`. tau creates `common` with
+`~/.gitconfig` on first run and leaves it alone afterwards. Add paths to `common` or
+`projects/<slug>`, one `PATH [ro|rw]` per line; the header of
+`tau-sandbox.default.sh` explains both. `tau sandbox` shows which project file
+applies to the current directory, and `tau sandbox --edit` (or
+`tau sandbox --common --edit`) opens it in your editor. To replace the
+launcher, copy it to `tau-sandbox.sh` there and edit that.
+
 ## License
 
 [The Universal Permissive License (UPL), Version 1.0](LICENSE).

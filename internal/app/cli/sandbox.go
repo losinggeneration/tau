@@ -1,0 +1,359 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/urfave/cli/v3"
+
+	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/sandbox"
+	"github.com/losinggeneration/tau/paths"
+	"github.com/losinggeneration/tau/rpc/server"
+)
+
+// protectedConfigEntries stay read-only inside the sandbox, in tau's config
+// directory and in a project's .tau directory. They hold code, or settings
+// that start code, which only CLI commands change and which tau processes
+// outside the sandbox trust.
+var protectedConfigEntries = []string{
+	"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim",
+	"models.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md",
+	"remote-tokens.json", "keybindings.json",
+}
+
+// protectedConfigDirs are created before mounting, so an agent can't create
+// one that tau later trusts. Protected files are only covered once they exist.
+var protectedConfigDirs = []string{"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim"}
+
+// daemonState is the daemon's own state in tau's config directory: launch
+// receipts and running instances, which decide how instances are restored,
+// plus worker logs and the node identity. Only the daemon writes them.
+var daemonState = []string{"coordinator-*.workers", "workers", "node-id"}
+
+// protectedGitEntries run code when the user next uses git outside the sandbox.
+var protectedGitEntries = []string{"hooks", "config"}
+
+var contextFileNames = []string{"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"}
+
+// sandboxTarget describes the agent process a sandbox is built for.
+type sandboxTarget struct {
+	cfgDir, sessionDir, cwd, home string
+	executables                   []string
+}
+
+// sandboxMounts lists what an agent process needs and returns its project
+// directory. The paths come only from global settings, the environment and
+// flags, so project settings can't widen the sandbox.
+func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, string, error) {
+	var mounts sandbox.Mounts
+	project, gitDirs, err := projectRoot(target.cwd, target.home)
+	if err != nil {
+		return mounts, "", err
+	}
+	mounts.ReadWrite = append(mounts.ReadWrite, project, target.cfgDir)
+	mounts.ReadWrite = append(mounts.ReadWrite, gitDirs...)
+	writable := []string{target.sessionDir, filepath.Dir(server.SocketPath())}
+	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+		writable = append(writable, filepath.Join(target.home, ".tau", "run"))
+	}
+	for _, name := range protectedConfigDirs {
+		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
+			return mounts, "", fmt.Errorf("create protected directory: %w", err)
+		}
+	}
+	for _, dir := range writable {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return mounts, "", fmt.Errorf("create sandbox directory: %w", err)
+		}
+		mounts.ReadWrite = append(mounts.ReadWrite, dir)
+	}
+
+	for _, base := range []string{target.cfgDir, filepath.Join(project, ".tau")} {
+		for _, name := range protectedConfigEntries {
+			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(base, name))
+		}
+	}
+	for _, pattern := range daemonState {
+		matches, err := filepath.Glob(filepath.Join(target.cfgDir, pattern))
+		if err != nil {
+			return mounts, "", fmt.Errorf("find daemon state: %w", err)
+		}
+		mounts.ReadOnly = append(mounts.ReadOnly, matches...)
+	}
+	for _, dir := range gitDirs {
+		for _, name := range protectedGitEntries {
+			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(dir, name))
+		}
+	}
+	userPackages, _ := packageDirsFromSettings(global)
+	mounts.ReadOnly = appendExisting(mounts.ReadOnly, userPackages)
+	for _, dir := range artifactUserDirs(global) {
+		mounts.ReadOnly = appendExisting(mounts.ReadOnly, dir)
+	}
+	for _, executable := range target.executables {
+		resolved, err := filepath.EvalSymlinks(executable)
+		if err != nil {
+			return mounts, "", fmt.Errorf("resolve executable: %w", err)
+		}
+		mounts.ReadOnly = append(mounts.ReadOnly, executable, resolved)
+	}
+	for dir := filepath.Dir(project); ; dir = filepath.Dir(dir) {
+		for _, name := range contextFileNames {
+			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(dir, name))
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	slices.Sort(mounts.ReadOnly)
+	slices.Sort(mounts.ReadWrite)
+	mounts.ReadOnly = slices.Compact(mounts.ReadOnly)
+	mounts.ReadWrite = slices.Compact(mounts.ReadWrite)
+	return mounts, project, nil
+}
+
+func appendExisting(list []string, path string) []string {
+	if _, err := os.Stat(path); err != nil {
+		return list
+	}
+	return append(list, path)
+}
+
+// projectRoot returns the git work tree containing cwd, or cwd outside one,
+// with the git directories that work tree writes to. The search stops below
+// home, so a repository at $HOME (dotfiles) never makes all of it the project.
+func projectRoot(cwd, home string) (root string, gitDirs []string, err error) {
+	for dir := cwd; ; dir = filepath.Dir(dir) {
+		if dir == home && dir != cwd {
+			return cwd, nil, nil
+		}
+		info, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err == nil && info.IsDir() {
+			return dir, []string{filepath.Join(dir, ".git")}, nil
+		}
+		if err == nil && info.Mode().IsRegular() {
+			gitDirs, err := worktreeGitDirs(dir)
+			return dir, gitDirs, err
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", nil, fmt.Errorf("inspect %s: %w", dir, err)
+		}
+		if dir == filepath.Dir(dir) {
+			return cwd, nil, nil
+		}
+	}
+}
+
+// worktreeGitDirs follows a .git file to the worktree's git directory and,
+// for a linked worktree, the main repository's common directory.
+func worktreeGitDirs(root string) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join(root, ".git"))
+	if err != nil {
+		return nil, fmt.Errorf("read worktree link: %w", err)
+	}
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	if !ok {
+		return nil, fmt.Errorf("unrecognized .git file in %s", root)
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(root, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	common, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{gitDir}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read worktree common directory: %w", err)
+	}
+	dir := strings.TrimSpace(string(common))
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(gitDir, dir)
+	}
+	return []string{gitDir, filepath.Clean(dir)}, nil
+}
+
+// globalSessionDir resolves the session directory without project settings.
+func globalSessionDir(global *ai.Settings, cfgDir, cwd, flag string) string {
+	dir := flag
+	if dir == "" {
+		dir = paths.Dir("TAU_SESSION_DIR", global.SessionDir, filepath.Join(cfgDir, "sessions"))
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(cwd, dir)
+	}
+	return filepath.Clean(dir)
+}
+
+// sandboxedCommand returns the argv and extra environment that run target
+// inside the sandbox for an agent working in cwd.
+func sandboxedCommand(cfgDir, sessionFlag, cwd string, target []string) (argv, env []string, err error) {
+	global, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("load sandbox settings: %w", err)
+	}
+	policyDir, err := sandbox.Dir()
+	if err != nil {
+		return nil, nil, err
+	}
+	launcher, err := sandbox.Launcher(policyDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	mounts, project, err := sandboxMounts(global, sandboxTarget{
+		cfgDir:      cfgDir,
+		sessionDir:  globalSessionDir(global, cfgDir, cwd, sessionFlag),
+		cwd:         cwd,
+		home:        home,
+		executables: target[:1],
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
+	}
+	return sandbox.Command(launcher, mounts, target), []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + project}, nil
+}
+
+// enterSandbox replaces this process with the same tau command running
+// inside the sandbox. It returns nil without doing anything when the process
+// is already sandboxed or the user passed --unsafe. The hidden --sandboxed
+// flag also marks the re-executed process, in case a launcher clears the
+// environment.
+func enterSandbox(cmd *cli.Command) error {
+	if alreadySandboxed(cmd) || cmd.Bool("unsafe") {
+		return nil
+	}
+	executable, err := workerExecutable()
+	if err != nil {
+		return err
+	}
+	cfg, err := filepath.Abs(configDir())
+	if err != nil {
+		return fmt.Errorf("resolve configuration directory: %w", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("resolve working directory: %w", err)
+	}
+	target := append([]string{executable, "--sandboxed"}, os.Args[1:]...)
+	argv, env, err := sandboxedCommand(cfg, cmd.String("session-dir"), cwd, target)
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("sandbox: %v (run with --unsafe to skip it)", err), ExitSubsystemError)
+	}
+	path, err := exec.LookPath(argv[0])
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("sandbox launcher: %v (run with --unsafe to skip it)", err), ExitSubsystemError)
+	}
+	if err := syscall.Exec(path, argv, append(os.Environ(), env...)); err != nil {
+		return cli.Exit(fmt.Sprintf("start sandbox launcher %s: %v", path, err), ExitSubsystemError)
+	}
+	return nil
+}
+
+func alreadySandboxed(cmd *cli.Command) bool {
+	return os.Getenv(sandbox.Env) != "" || cmd.Bool("sandboxed")
+}
+
+// runSandbox handles `tau sandbox`: it names the bind list for a project, or
+// the shared one with --common, and opens it in an editor with --edit.
+func runSandbox(ctx context.Context, cmd *cli.Command) error {
+	common := cmd.Bool("common")
+	if common && cmd.IsSet("project") {
+		return cli.Exit("--common and --project can't be combined", ExitUserError)
+	}
+	dir, err := sandbox.Dir()
+	if err != nil {
+		return cli.Exit(err.Error(), ExitSubsystemError)
+	}
+	var project string
+	if !common {
+		if project, err = sandboxProject(cmd.String("project")); err != nil {
+			return cli.Exit(err.Error(), ExitUserError)
+		}
+	}
+	if !cmd.Bool("edit") {
+		describeBinds(cmd.Root().Writer, dir, project)
+		return nil
+	}
+	path, err := sandbox.CreateBinds(dir, project)
+	if err != nil {
+		return cli.Exit(err.Error(), ExitSubsystemError)
+	}
+	return editFile(ctx, path)
+}
+
+// sandboxProject resolves dir, or the working directory, to the project the
+// launcher would use for it.
+func sandboxProject(dir string) (string, error) {
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory: %w", err)
+		}
+		dir = wd
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve project directory: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("project directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("project %s is not a directory", dir)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	root, _, err := projectRoot(dir, home)
+	return root, err
+}
+
+func describeBinds(w io.Writer, dir, project string) {
+	path := sandbox.BindsFile(dir, project)
+	if project == "" {
+		writeLine(w, "Sandbox binds for every project:\n")
+	} else {
+		writeLine(w, "Sandbox binds for %s:\n", project)
+	}
+	state := ""
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		state = " (not created yet)"
+	}
+	writeLine(w, "  %s%s\n\n", path, state)
+	writeLine(w, "One \"PATH [ro|rw]\" per line; the mode defaults to ro.\n")
+	writeLine(w, "Run with --edit to create and edit it.\n")
+	if project != "" {
+		writeLine(w, "Use --common for the binds every project shares.\n")
+	}
+}
+
+// editFile opens path in $VISUAL or $EDITOR, falling back to vi.
+func editFile(ctx context.Context, path string) error {
+	editor := strings.Fields(cmp.Or(os.Getenv("VISUAL"), os.Getenv("EDITOR")))
+	if len(editor) == 0 {
+		editor = []string{"vi"}
+	}
+	run := exec.CommandContext(ctx, editor[0], append(editor[1:], path)...)
+	run.Stdin, run.Stdout, run.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := run.Run(); err != nil {
+		return cli.Exit(fmt.Sprintf("edit %s: %v", path, err), ExitSubsystemError)
+	}
+	return nil
+}
