@@ -56,29 +56,30 @@ type sandboxTarget struct {
 	executables                []string
 }
 
-// sandboxMounts lists what an agent process needs and returns its project
-// directory. The paths come only from global settings, the environment and
-// flags, so project settings can't widen the sandbox.
-func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, string, error) {
+// sandboxMounts lists what an agent process needs and returns its project.
+// The paths come only from global settings, the environment and flags, so
+// project settings can't widen the sandbox.
+func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, workTree, error) {
 	var mounts sandbox.Mounts
-	project, gitDirs, err := projectRoot(target.cwd, target.home)
+	tree, err := projectRoot(target.cwd, target.home)
 	if err != nil {
-		return mounts, "", err
+		return mounts, tree, err
 	}
+	project := tree.root
 	mounts.ReadWrite = append(mounts.ReadWrite, project, target.cfgDir)
-	mounts.ReadWrite = append(mounts.ReadWrite, gitDirs...)
+	mounts.ReadWrite = append(mounts.ReadWrite, tree.gitDirs...)
 	writable := []string{target.sessionDir}
 	if target.workerSocket != "" {
 		mounts.ReadOnly = append(mounts.ReadOnly, filepath.Dir(target.workerSocket))
 	}
 	for _, name := range protectedConfigDirs {
 		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
-			return mounts, "", fmt.Errorf("create protected directory: %w", err)
+			return mounts, tree, fmt.Errorf("create protected directory: %w", err)
 		}
 	}
 	for _, dir := range writable {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return mounts, "", fmt.Errorf("create sandbox directory: %w", err)
+			return mounts, tree, fmt.Errorf("create sandbox directory: %w", err)
 		}
 		mounts.ReadWrite = append(mounts.ReadWrite, dir)
 	}
@@ -91,11 +92,11 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 	for _, pattern := range daemonState {
 		matches, err := filepath.Glob(filepath.Join(target.cfgDir, pattern))
 		if err != nil {
-			return mounts, "", fmt.Errorf("find daemon state: %w", err)
+			return mounts, tree, fmt.Errorf("find daemon state: %w", err)
 		}
 		mounts.ReadOnly = append(mounts.ReadOnly, matches...)
 	}
-	for _, dir := range gitDirs {
+	for _, dir := range tree.gitDirs {
 		for _, name := range protectedGitEntries {
 			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(dir, name))
 		}
@@ -108,7 +109,7 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 	for _, executable := range target.executables {
 		resolved, err := filepath.EvalSymlinks(executable)
 		if err != nil {
-			return mounts, "", fmt.Errorf("resolve executable: %w", err)
+			return mounts, tree, fmt.Errorf("resolve executable: %w", err)
 		}
 		mounts.ReadOnly = append(mounts.ReadOnly, executable, resolved)
 	}
@@ -122,14 +123,14 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, s
 	}
 	for _, mount := range slices.Concat(mounts.ReadOnly, mounts.ReadWrite) {
 		if within(target.clientSocket, mount) {
-			return mounts, "", fmt.Errorf("the sandbox would expose the coordinator socket %s through %s", target.clientSocket, mount)
+			return mounts, tree, fmt.Errorf("the sandbox would expose the coordinator socket %s through %s", target.clientSocket, mount)
 		}
 	}
 	slices.Sort(mounts.ReadOnly)
 	slices.Sort(mounts.ReadWrite)
 	mounts.ReadOnly = slices.Compact(mounts.ReadOnly)
 	mounts.ReadWrite = slices.Compact(mounts.ReadWrite)
-	return mounts, project, nil
+	return mounts, tree, nil
 }
 
 func appendExisting(list []string, path string) []string {
@@ -139,59 +140,76 @@ func appendExisting(list []string, path string) []string {
 	return append(list, path)
 }
 
-// projectRoot returns the git work tree containing cwd, or cwd outside one,
-// with the git directories that work tree writes to. The search stops below
-// home, so a repository at $HOME (dotfiles) never makes all of it the project.
-func projectRoot(cwd, home string) (root string, gitDirs []string, err error) {
+// workTree is the project an agent works in.
+type workTree struct {
+	root string
+	// main is the main work tree of a linked worktree, or the bare
+	// repository it belongs to, and empty for anything else.
+	main string
+	// gitDirs are the git directories the work tree writes to.
+	gitDirs []string
+}
+
+// projectRoot returns the git work tree containing cwd, or cwd outside one.
+// The search stops below home, so a repository at $HOME (dotfiles) never
+// makes all of it the project.
+func projectRoot(cwd, home string) (workTree, error) {
 	for dir := cwd; ; dir = filepath.Dir(dir) {
 		if dir == home && dir != cwd {
-			return cwd, nil, nil
+			return workTree{root: cwd}, nil
 		}
 		info, err := os.Lstat(filepath.Join(dir, ".git"))
 		if err == nil && info.IsDir() {
-			return dir, []string{filepath.Join(dir, ".git")}, nil
+			return workTree{root: dir, gitDirs: []string{filepath.Join(dir, ".git")}}, nil
 		}
 		if err == nil && info.Mode().IsRegular() {
-			gitDirs, err := worktreeGitDirs(dir)
-			return dir, gitDirs, err
+			return linkedWorkTree(dir)
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", nil, fmt.Errorf("inspect %s: %w", dir, err)
+			return workTree{}, fmt.Errorf("inspect %s: %w", dir, err)
 		}
 		if dir == filepath.Dir(dir) {
-			return cwd, nil, nil
+			return workTree{root: cwd}, nil
 		}
 	}
 }
 
-// worktreeGitDirs follows a .git file to the worktree's git directory and,
+// linkedWorkTree follows a .git file to the worktree's git directory and,
 // for a linked worktree, the main repository's common directory.
-func worktreeGitDirs(root string) ([]string, error) {
+func linkedWorkTree(root string) (workTree, error) {
+	tree := workTree{root: root}
 	data, err := os.ReadFile(filepath.Join(root, ".git"))
 	if err != nil {
-		return nil, fmt.Errorf("read worktree link: %w", err)
+		return tree, fmt.Errorf("read worktree link: %w", err)
 	}
 	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
 	if !ok {
-		return nil, fmt.Errorf("unrecognized .git file in %s", root)
+		return tree, fmt.Errorf("unrecognized .git file in %s", root)
 	}
 	gitDir = strings.TrimSpace(gitDir)
 	if !filepath.IsAbs(gitDir) {
 		gitDir = filepath.Join(root, gitDir)
 	}
 	gitDir = filepath.Clean(gitDir)
+	tree.gitDirs = []string{gitDir}
 	common, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
 	if errors.Is(err, os.ErrNotExist) {
-		return []string{gitDir}, nil
+		return tree, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read worktree common directory: %w", err)
+		return tree, fmt.Errorf("read worktree common directory: %w", err)
 	}
 	dir := strings.TrimSpace(string(common))
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(gitDir, dir)
 	}
-	return []string{gitDir, filepath.Clean(dir)}, nil
+	dir = filepath.Clean(dir)
+	tree.gitDirs = append(tree.gitDirs, dir)
+	tree.main = dir
+	if filepath.Base(dir) == ".git" {
+		tree.main = filepath.Dir(dir)
+	}
+	return tree, nil
 }
 
 // globalSessionDir resolves the session directory without project settings.
@@ -230,7 +248,7 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 	if daemonSocket != "" {
 		workerSocket = coord.WorkerSocketPath(daemonSocket)
 	}
-	mounts, project, err := sandboxMounts(global, sandboxTarget{
+	mounts, tree, err := sandboxMounts(global, sandboxTarget{
 		cfgDir:       cfgDir,
 		sessionDir:   globalSessionDir(global, cfgDir, cwd, sessionFlag),
 		cwd:          cwd,
@@ -242,7 +260,11 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 	if err != nil {
 		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
 	}
-	return sandbox.Command(launcher, mounts, target), []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + project}, nil
+	env = []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + tree.root}
+	if tree.main != "" {
+		env = append(env, sandbox.MainProjectEnv+"="+tree.main)
+	}
+	return sandbox.Command(launcher, mounts, target), env, nil
 }
 
 // enterSandbox replaces this process with the same tau command running
@@ -296,17 +318,17 @@ func runSandbox(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return cli.Exit(err.Error(), ExitSubsystemError)
 	}
-	var project string
+	var tree workTree
 	if !common {
-		if project, err = sandboxProject(cmd.String("project")); err != nil {
+		if tree, err = sandboxProject(cmd.String("project")); err != nil {
 			return cli.Exit(err.Error(), ExitUserError)
 		}
 	}
 	if !cmd.Bool("edit") {
-		describeBinds(cmd.Root().Writer, dir, project)
+		describeBinds(cmd.Root().Writer, dir, tree)
 		return nil
 	}
-	path, err := sandbox.CreateBinds(dir, project)
+	path, err := sandbox.CreateBinds(dir, tree.root)
 	if err != nil {
 		return cli.Exit(err.Error(), ExitSubsystemError)
 	}
@@ -315,50 +337,57 @@ func runSandbox(ctx context.Context, cmd *cli.Command) error {
 
 // sandboxProject resolves dir, or the working directory, to the project the
 // launcher would use for it.
-func sandboxProject(dir string) (string, error) {
+func sandboxProject(dir string) (workTree, error) {
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", fmt.Errorf("resolve working directory: %w", err)
+			return workTree{}, fmt.Errorf("resolve working directory: %w", err)
 		}
 		dir = wd
 	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {
-		return "", fmt.Errorf("resolve project directory: %w", err)
+		return workTree{}, fmt.Errorf("resolve project directory: %w", err)
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return "", fmt.Errorf("project directory: %w", err)
+		return workTree{}, fmt.Errorf("project directory: %w", err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("project %s is not a directory", dir)
+		return workTree{}, fmt.Errorf("project %s is not a directory", dir)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+		return workTree{}, fmt.Errorf("resolve home directory: %w", err)
 	}
-	root, _, err := projectRoot(dir, home)
-	return root, err
+	return projectRoot(dir, home)
 }
 
-func describeBinds(w io.Writer, dir, project string) {
-	path := sandbox.BindsFile(dir, project)
+func describeBinds(w io.Writer, dir string, tree workTree) {
+	project := tree.root
 	if project == "" {
 		writeLine(w, "Sandbox binds for every project:\n")
 	} else {
 		writeLine(w, "Sandbox binds for %s:\n", project)
 	}
-	state := ""
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		state = " (not created yet)"
+	writeLine(w, "  %s\n", bindsState(sandbox.BindsFile(dir, project)))
+	if tree.main != "" {
+		writeLine(w, "Also loaded from its main work tree %s:\n", tree.main)
+		writeLine(w, "  %s\n", bindsState(sandbox.BindsFile(dir, tree.main)))
 	}
-	writeLine(w, "  %s%s\n\n", path, state)
+	writeLine(w, "\n")
 	writeLine(w, "One \"PATH [ro|rw]\" per line; the mode defaults to ro.\n")
 	writeLine(w, "Run with --edit to create and edit it.\n")
 	if project != "" {
 		writeLine(w, "Use --common for the binds every project shares.\n")
 	}
+}
+
+func bindsState(path string) string {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return path + " (not created yet)"
+	}
+	return path
 }
 
 // editFile opens path in $VISUAL or $EDITOR, falling back to vi.

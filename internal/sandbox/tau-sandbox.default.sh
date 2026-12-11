@@ -13,16 +13,19 @@
 #   projects/<slug>    applies to one project: the git work tree tau runs in,
 #                      or its directory outside a repository. <slug> is the
 #                      absolute path without its leading "/", with every other
-#                      "/" replaced by "-", e.g. projects/home-me-src-app
+#                      "/" replaced by "-", e.g. projects/home-me-src-app.
+#                      A linked worktree also gets its main work tree's file,
+#                      or its bare repository's, before its own.
 # `tau sandbox --edit` opens the current project's file, creating it first.
 #
 # Usage: tau-sandbox.default.sh [--ro PATH | --rw PATH]... -- COMMAND [ARG]...
 #
 # tau passes the paths it needs itself, sorted so a parent comes before what
-# is nested in it, and sets TAU_SANDBOX_PROJECT to the project directory. A
-# replacement launcher must run COMMAND in the current directory with the
-# current environment and leave inherited file descriptors open: daemon
-# workers hold a lock on fd 3. Here, COMMAND also gets a private /tmp and an
+# is nested in it, and sets TAU_SANDBOX_PROJECT to the project directory. In
+# a linked worktree, TAU_SANDBOX_MAIN_PROJECT names the main work tree, or the
+# bare repository. A replacement launcher must run COMMAND in the current
+# directory with the current environment and leave inherited file descriptors
+# open: daemon workers hold a lock on fd 3. Here, COMMAND also gets a private /tmp and an
 # empty, throwaway $HOME apart from what is bound into it.
 set -euo pipefail
 
@@ -151,10 +154,13 @@ if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
 	fi
 fi
 
-slug="${TAU_SANDBOX_PROJECT:-$PWD}"
-slug="${slug#/}"
+add_project() {
+	local slug="${1#/}"
+	add_policy "$here/projects/${slug//\//-}"
+}
 add_policy "$here/common"
-add_policy "$here/projects/${slug//\//-}"
+[[ -n "${TAU_SANDBOX_MAIN_PROJECT:-}" ]] && add_project "$TAU_SANDBOX_MAIN_PROJECT"
+add_project "${TAU_SANDBOX_PROJECT:-$PWD}"
 
 # Later mounts cover earlier ones, so bind parents before their children.
 args=(--unshare-user --unshare-pid --unshare-uts --unshare-ipc

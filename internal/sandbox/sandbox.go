@@ -22,6 +22,10 @@ const Env = "TAU_SANDBOXED"
 // ProjectEnv tells the launcher which project directory tau is working in.
 const ProjectEnv = "TAU_SANDBOX_PROJECT"
 
+// MainProjectEnv names the main work tree, or bare repository, of a linked
+// worktree, so the launcher can apply that project's binds too.
+const MainProjectEnv = "TAU_SANDBOX_MAIN_PROJECT"
+
 const (
 	defaultName  = "tau-sandbox.default.sh"
 	overrideName = "tau-sandbox.sh"

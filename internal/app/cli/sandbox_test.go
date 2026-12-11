@@ -21,6 +21,7 @@ func TestProjectRoot(t *testing.T) {
 		name        string
 		setup       func(t *testing.T, base string) (cwd string)
 		wantRoot    string
+		wantMain    string
 		wantGitDirs []string
 	}{
 		{name: "outside a repository", setup: func(t *testing.T, base string) string { return base }, wantRoot: "."},
@@ -36,7 +37,22 @@ func TestProjectRoot(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Join(base, "wt"), 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(base, "wt", ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
 			return filepath.Join(base, "wt")
-		}, wantRoot: "wt", wantGitDirs: []string{filepath.Join("main", ".git", "worktrees", "wt"), filepath.Join("main", ".git")}},
+		}, wantRoot: "wt", wantMain: "main", wantGitDirs: []string{filepath.Join("main", ".git", "worktrees", "wt"), filepath.Join("main", ".git")}},
+		{name: "worktree of a bare repository", setup: func(t *testing.T, base string) string {
+			gitDir := filepath.Join(base, "app.git", "worktrees", "wt")
+			require.NoError(t, os.MkdirAll(gitDir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o600))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "wt"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(base, "wt", ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
+			return filepath.Join(base, "wt")
+		}, wantRoot: "wt", wantMain: "app.git", wantGitDirs: []string{filepath.Join("app.git", "worktrees", "wt"), "app.git"}},
+		{name: "submodule has no main work tree", setup: func(t *testing.T, base string) string {
+			gitDir := filepath.Join(base, ".git", "modules", "sub")
+			require.NoError(t, os.MkdirAll(gitDir, 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "sub"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(base, "sub", ".git"), []byte("gitdir: ../.git/modules/sub\n"), 0o600))
+			return filepath.Join(base, "sub")
+		}, wantRoot: "sub", wantGitDirs: []string{filepath.Join(".git", "modules", "sub")}},
 		{name: "repository at home is not the project", setup: func(t *testing.T, base string) string {
 			require.NoError(t, os.MkdirAll(filepath.Join(base, "home", ".git"), 0o700))
 			require.NoError(t, os.MkdirAll(filepath.Join(base, "home", "notes"), 0o700))
@@ -49,14 +65,19 @@ func TestProjectRoot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
-			root, gitDirs, err := projectRoot(tc.setup(t, base), filepath.Join(base, "home"))
+			got, err := projectRoot(tc.setup(t, base), filepath.Join(base, "home"))
 			require.NoError(t, err)
-			assert.Equal(t, filepath.Join(base, tc.wantRoot), root)
+			assert.Equal(t, filepath.Join(base, tc.wantRoot), got.root)
+			var wantMain string
+			if tc.wantMain != "" {
+				wantMain = filepath.Join(base, tc.wantMain)
+			}
+			assert.Equal(t, wantMain, got.main)
 			var want []string
 			for _, dir := range tc.wantGitDirs {
 				want = append(want, filepath.Join(base, dir))
 			}
-			assert.Equal(t, want, gitDirs)
+			assert.Equal(t, want, got.gitDirs)
 		})
 	}
 }
@@ -97,7 +118,7 @@ func TestSandboxMounts(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Equal(t, project, gotProject)
+	assert.Equal(t, project, gotProject.root)
 	assert.ElementsMatch(t, []string{project, filepath.Join(project, ".git"), cfg, sessions}, mounts.ReadWrite)
 	assert.Contains(t, mounts.ReadOnly, filepath.Dir(workerSocket))
 
@@ -165,6 +186,17 @@ func TestSandboxedCommand(t *testing.T) {
 	assert.FileExists(t, argv[0])
 	assert.Equal(t, []string{"--", executable, "worker"}, argv[len(argv)-3:])
 	assert.NotContains(t, argv, "/", "project settings widened the sandbox")
+
+	gitDir := filepath.Join(cwd, ".git", "worktrees", "wt")
+	require.NoError(t, os.MkdirAll(gitDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o600))
+	worktree := filepath.Join(base, "wt")
+	require.NoError(t, os.MkdirAll(worktree, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(worktree, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
+	_, env, err = sandboxedCommand(cfg, "", worktree, "", []string{executable, "worker"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + worktree, sandbox.MainProjectEnv + "=" + cwd}, env,
+		"a worktree's launcher doesn't learn its main project")
 }
 
 func TestEnterSandboxStaysPut(t *testing.T) {
