@@ -2,14 +2,18 @@ package ai
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -265,6 +269,48 @@ func TestRetryAssistantCallCancellationBoundaries(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRetryAssistantCallCodexWebSocketAbnormalClosure(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() {
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Error(err)
+			return
+		}
+		if requests.Add(1) == 1 {
+			return // Drop the connection without sending a close frame.
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"status":"completed"}}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"account"}}`))
+	model := &Model{ID: "codex", BaseURL: server.URL}
+	var retryMessages []string
+	message, err := RetryAssistantCall(ctx, func(ctx context.Context) (*AssistantMessage, error) {
+		return (&codexClient{}).Complete(ctx, model, &Context{}, WithAPIKey("header."+claims+".signature"), WithTransport(TransportWS))
+	}, RetryPolicy{MaxRetries: 1}, func(_ int, _ time.Duration, message string) {
+		retryMessages = append(retryMessages, message)
+	})
+	require.NoError(t, err)
+	require.Equal(t, StopReasonStop, message.StopReason, message.ErrorMessage)
+	require.Equal(t, int32(2), requests.Load())
+	require.Equal(t, []string{"openai codex: websocket read: websocket: close 1006 (abnormal closure): unexpected EOF"}, retryMessages)
 }
 
 func TestRetryAssistantCallConnectionFailures(t *testing.T) {
