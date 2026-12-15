@@ -793,6 +793,74 @@ func TestEditQueuedTextPublishesQueueToOtherClients(t *testing.T) {
 	}
 }
 
+func TestRemoveQueuedMessage(t *testing.T) {
+	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	cwd := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.RuntimeOptions{SessionsDir: t.TempDir(), Settings: &ai.Settings{}, IgnoreEnv: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Close(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	})
+	sess, err := rt.NewSession(t.Context(), sdk.SessionOptions{CWD: cwd, NoSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queues := sess.(sdk.QueueController)
+	if err := queues.PauseQueue(sdk.QueueFollowUp); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.(sdk.Steerer).Steer(sdk.Message{Text: "keep steering"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"keep first", "remove me", "keep last"} {
+		if err := sess.(sdk.FollowUpper).FollowUp(sdk.Message{Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editor := sess.(sdk.QueueEditor)
+	before := editor.QueuedPrompts()
+	var out bytes.Buffer
+	s := &Server{writer: &out, session: sess}
+	const command = "remove_queued_message"
+	args := func(session, id string) string {
+		return fmt.Sprintf(`{"expected_session_id":%q,"id":%q}`, session, id)
+	}
+	id := before[2].ID
+	wantErrorCode(t, runCommand(t, s, &out, command, args("", id)), "invalid_args")
+	wantErrorCode(t, runCommand(t, s, &out, command, args("previous", id)), "session_changed")
+	if !slices.Equal(editor.QueuedPrompts(), before) {
+		t.Fatal("an unguarded or stale request changed the queue")
+	}
+	if !editor.EditQueuedText(id, "updated") {
+		t.Fatal("could not edit the pending message")
+	}
+	wantErrorCode(t, runCommand(t, s, &out, command, args(sess.ID(), id)), "queue_changed")
+	id = editor.QueuedPrompts()[2].ID
+	wantResult(t, runCommand(t, s, &out, command, args(sess.ID(), id)), `{"ok":true}`)
+	want := []sdk.QueuedPrompt{before[0], before[1], before[3]}
+	if got := editor.QueuedPrompts(); !slices.Equal(got, want) {
+		t.Fatalf("queue = %+v, want %+v", got, want)
+	}
+	line, _, _ := bytes.Cut(out.Bytes(), []byte("\n"))
+	var event struct {
+		Type           string
+		Items          []sdk.QueuedPrompt
+		CanRemove      bool `json:"can_remove"`
+		FollowUpPaused bool `json:"follow_up_paused"`
+	}
+	if err := json.Unmarshal(line, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Type != "queue_update" || !event.CanRemove || !event.FollowUpPaused || !slices.Equal(event.Items, want) {
+		t.Fatalf("wrong queue update: %s", line)
+	}
+	wantErrorCode(t, runCommand(t, s, &out, command, args(sess.ID(), id)), "queue_changed")
+}
+
 func TestRunPublishesQueueWhenAgentTakesMessage(t *testing.T) {
 	run := make(chan sdk.Event, 4)
 	sess := newMockSession("s", "/")

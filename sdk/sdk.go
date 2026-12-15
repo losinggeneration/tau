@@ -375,6 +375,11 @@ type QueueEditor interface {
 	EditQueuedText(id, text string) bool
 }
 
+// QueueMessageRemover removes one message that has not been taken by the agent.
+type QueueMessageRemover interface {
+	RemoveQueuedMessage(id string) bool
+}
+
 // QueueClearer removes every queued steering and follow-up message and
 // returns them, so a frontend can hand them back to the user for editing.
 type QueueClearer interface {
@@ -3752,6 +3757,14 @@ func (s *agentSession) QueuedPrompts() []QueuedPrompt {
 
 func (s *agentSession) EditQueuedText(id, text string) bool {
 	return s.agent.EditQueuedText(id, text)
+}
+
+func (s *agentSession) RemoveQueuedMessage(id string) bool {
+	if !s.agent.RemoveQueuedMessage(id) {
+		return false
+	}
+	s.recordQueueUpdate()
+	return true
 }
 
 func (s *agentSession) GetAvailableModels(ctx context.Context) ([]*ai.Model, error) {

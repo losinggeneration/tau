@@ -477,7 +477,8 @@ func snapshotQueue(sess sdk.Session) map[string]any {
 		remaining -= len(data) + 1
 		visible = append(visible, item)
 	}
-	return map[string]any{"steering": steer, "follow_up": len(items) - steer, "steering_paused": steerPaused, "follow_up_paused": followPaused, "items": visible}
+	_, canRemove := sess.(sdk.QueueMessageRemover)
+	return map[string]any{"steering": steer, "follow_up": len(items) - steer, "steering_paused": steerPaused, "follow_up_paused": followPaused, "items": visible, "can_remove": canRemove}
 }
 
 func (w *workerWriter) getSnapshot(cmd *Command) error {

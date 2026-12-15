@@ -144,6 +144,8 @@ func (s *Server) handleCommand(ctx context.Context, cmd *Command) error {
 		return s.handleFollowUp(ctx, cmd)
 	case "edit_queued_text":
 		return s.handleEditQueuedText(ctx, cmd)
+	case "remove_queued_message":
+		return s.handleRemoveQueuedMessage(ctx, cmd)
 	case "pause_queue":
 		return s.handlePauseQueue(ctx, cmd)
 	case "resume_queue":
@@ -1340,6 +1342,30 @@ func (s *Server) handleEditQueuedText(ctx context.Context, cmd *Command) error {
 	}
 	if !queue.EditQueuedText(args.ID, args.Text) {
 		return s.sendError(cmd.ID, "queue_changed", "That message has already left the queue or changed. Your edit was not sent.")
+	}
+	if err := s.emitQueueUpdate(sess); err != nil {
+		return fmt.Errorf("emit queue update: %w", err)
+	}
+	return s.sendResult(cmd.ID, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRemoveQueuedMessage(ctx context.Context, cmd *Command) error {
+	var args struct {
+		Session string `json:"expected_session_id"`
+		ID      string `json:"id"`
+	}
+	if err := unmarshalArgs(cmd.Args, &args); err != nil {
+		return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("read removal arguments: %v", err))
+	}
+	if strings.TrimSpace(args.Session) == "" || strings.TrimSpace(args.ID) == "" {
+		return s.sendError(cmd.ID, "invalid_args", "Choose a queued message to remove.")
+	}
+	sess, queue, err := sessionAs[sdk.QueueMessageRemover](ctx, s, args.Session, "removing individual queued messages")
+	if err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	if !queue.RemoveQueuedMessage(args.ID) {
+		return s.sendError(cmd.ID, "queue_changed", "That message has already left the queue or changed. Nothing was removed.")
 	}
 	if err := s.emitQueueUpdate(sess); err != nil {
 		return fmt.Errorf("emit queue update: %w", err)

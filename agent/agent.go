@@ -625,6 +625,22 @@ func (a *Agent) EditQueuedText(id, text string) bool {
 	return false
 }
 
+// RemoveQueuedMessage removes a pending message by ID. It returns false if
+// the message has already been taken or changed.
+func (a *Agent) RemoveQueuedMessage(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, queue := range []*[]QueuedMessage{&a.steeringQueue, &a.followUpQueue} {
+		for i, item := range *queue {
+			if item.ID == id {
+				*queue = slices.Delete(*queue, i, i+1)
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // CanEditText reports whether the first content block is a user prompt.
 func (item QueuedMessage) CanEditText() bool {
 	msg := item.Message
