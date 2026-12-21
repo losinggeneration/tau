@@ -53,6 +53,7 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 	s.ui.EnableSharedRequests()
 	if s.pluginManager != nil {
 		s.pluginManager.SetUI(s.ui)
+		s.pluginManager.SetPendingTurnListener(output.pendingTurnChanged)
 	}
 	var admission, reads sync.WaitGroup
 	cleaned := false
@@ -676,14 +677,36 @@ func (w *workerWriter) setRunLocked(state string, detail coord.StateDetail) {
 	w.syncStateLocked()
 }
 
+// pendingTurnChanged publishes a finished run as working while a plugin still
+// expects to resume it.
+func (w *workerWriter) pendingTurnChanged() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	previous := w.instance
+	w.syncStateLocked()
+	if w.link == nil || w.instance == previous {
+		return
+	}
+	if err := w.sendSummaryLocked(); err != nil {
+		w.disconnect(err)
+	}
+}
+
 // syncStateLocked lets a pending dialog outrank the run state, which returns
-// once the dialog is answered. Caller holds mu.
+// once the dialog is answered. A finished run isn't the user's turn while a
+// plugin expects to start the next one. Caller holds mu.
 func (w *workerWriter) syncStateLocked() {
 	if w.instance.PendingInputs > 0 {
 		w.instance.State, w.instance.StateDetail = coord.StateNeedsInput, coord.StateDetail{}
 		return
 	}
 	w.instance.State, w.instance.StateDetail = cmp.Or(w.run, coord.StateAwaitingUser), w.runDetail
+	if w.instance.State != coord.StateAwaitingUser || w.server == nil || w.server.pluginManager == nil {
+		return
+	}
+	if reason := w.server.pluginManager.PendingTurn(w.instance.SessionID); reason != "" {
+		w.instance.State, w.instance.StateDetail = coord.StateWorking, coord.StateDetail{Message: instancePromptPreview(reason)}
+	}
 }
 
 func (w *workerWriter) sendSummaryLocked() error {

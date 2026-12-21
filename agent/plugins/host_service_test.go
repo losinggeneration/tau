@@ -212,3 +212,34 @@ func TestScopedCustomMessageFailsClosed(t *testing.T) {
 	assert.Equal(t, 1, calls)
 	assert.Zero(t, unscoped)
 }
+
+func TestSessionSetPendingTurn(t *testing.T) {
+	manager := NewManager(t.TempDir(), nil, nil)
+	host := NewHostService(manager)
+	var changes int
+	manager.SetPendingTurnListener(func() { changes++ })
+	set := func(plugin, session, key, reason string) {
+		t.Helper()
+		ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("tau-plugin-name", plugin))
+		_, err := host.SessionSetPendingTurn(ctx, &proto.SessionSetPendingTurnRequest{SessionId: session, Key: key, Reason: reason})
+		require.NoError(t, err)
+	}
+	set("ci", "one", "build", "CI run")
+	set("ci", "one", "build", "CI rerun")
+	set("ci", "two", "build", "other session")
+	set("timer", "one", "build", "timer")
+	assert.Equal(t, "CI rerun, timer", manager.PendingTurn("one"))
+	assert.Equal(t, "other session", manager.PendingTurn("two"))
+	set("timer", "one", "build", "")
+	set("timer", "one", "missing", "")
+	assert.Equal(t, "CI rerun", manager.PendingTurn("one"))
+	assert.Equal(t, 6, changes)
+
+	manager.plugins["ci"] = &PluginInfo{Name: "ci"}
+	require.NoError(t, manager.ShutdownPlugin(t.Context(), "ci", 0))
+	assert.Empty(t, manager.PendingTurn("one"))
+	assert.Empty(t, manager.PendingTurn("two"))
+
+	_, err := host.SessionSetPendingTurn(t.Context(), &proto.SessionSetPendingTurnRequest{SessionId: "one", Reason: "anonymous"})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+}

@@ -78,6 +78,11 @@ service Host {
     rpc SessionSendCustomMessage(SessionSendCustomMessageRequest) returns (SessionSendUserMessageResponse);
     // Explicitly addressed delivery; older hosts return Unimplemented.
     rpc SessionSendCustomMessageToSession(SessionSendCustomMessageRequest) returns (SessionSendUserMessageResponse);
+    // Declares that this plugin will start a turn in the session later, so the
+    // session isn't waiting on the user. An empty reason clears the key.
+    // Clear it only after the turn's message is delivered. Tau drops every key
+    // when the plugin unloads; older hosts return Unimplemented.
+    rpc SessionSetPendingTurn(SessionSetPendingTurnRequest) returns (SessionSetPendingTurnResponse);
     // Compact the active session (same path as auto-compaction and /compact).
     rpc SessionCompact(SessionCompactRequest) returns (SessionCompactResponse);
 
@@ -471,6 +476,16 @@ message SessionSendCustomMessageRequest {
     optional bool trigger_turn = 2;
     string deliver_as = 3;
 }
+
+message SessionSetPendingTurnRequest {
+    string session_id = 1;
+    // Distinguishes several pending turns from one plugin.
+    string key = 2;
+    // Short text for people, such as "CI run".
+    string reason = 3;
+}
+
+message SessionSetPendingTurnResponse {}
 
 message SessionCompactRequest {
     // Optional focus for the summarization prompt.

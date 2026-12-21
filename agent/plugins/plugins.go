@@ -186,6 +186,12 @@ type Manager struct {
 	uiStatus  []keyedStatus
 	uiWidgets []keyedWidget
 
+	// pendingTurns are the turns plugins said they will start. pendingMu is
+	// separate from mu, which is held while a plugin drains on shutdown.
+	pendingMu          sync.Mutex
+	pendingTurns       []pendingTurn
+	pendingTurnChanged func()
+
 	// failureConfig holds retry configuration per plugin path.
 	failureConfig map[string]FailureConfig
 
@@ -1665,6 +1671,7 @@ func (m *Manager) unregisterPluginLocked(info *PluginInfo) {
 
 	// Remove CLI flags.
 	delete(m.cliFlags, info.Name)
+	m.dropPendingTurns(info.Name)
 }
 
 // Reload re-hashes all plugins and restarts those whose hash changed,

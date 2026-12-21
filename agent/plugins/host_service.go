@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/losinggeneration/tau/agent/plugins/proto"
@@ -707,6 +708,80 @@ func (h *HostService) SessionSendCustomMessage(ctx context.Context, req *proto.S
 		return &proto.SessionSendUserMessageResponse{Error: err.Error()}, status.Errorf(codes.Internal, "send custom message: %v", err)
 	}
 	return &proto.SessionSendUserMessageResponse{Ok: true}, nil
+}
+
+type pendingTurn struct {
+	plugin, session, key, reason string
+}
+
+// SetPendingTurnListener calls changed after any pending turn changes. The
+// listener can run while the manager is locked, so it may only call back into
+// PendingTurn.
+func (m *Manager) SetPendingTurnListener(changed func()) {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	m.pendingTurnChanged = changed
+}
+
+// PendingTurn returns why plugins expect to start a turn in the session, or an
+// empty string when none do.
+func (m *Manager) PendingTurn(session string) string {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	var reasons []string
+	for _, p := range m.pendingTurns {
+		if p.session == session {
+			reasons = append(reasons, p.reason)
+		}
+	}
+	return strings.Join(reasons, ", ")
+}
+
+func (m *Manager) setPendingTurn(turn pendingTurn) {
+	m.updatePendingTurns(func(turns []pendingTurn) []pendingTurn {
+		at := slices.IndexFunc(turns, func(p pendingTurn) bool {
+			return p.plugin == turn.plugin && p.session == turn.session && p.key == turn.key
+		})
+		switch {
+		case turn.reason == "" && at >= 0:
+			return slices.Delete(turns, at, at+1)
+		case turn.reason == "":
+			return turns
+		case at >= 0:
+			turns[at] = turn
+			return turns
+		}
+		return append(turns, turn)
+	})
+}
+
+func (m *Manager) dropPendingTurns(plugin string) {
+	m.updatePendingTurns(func(turns []pendingTurn) []pendingTurn {
+		return slices.DeleteFunc(turns, func(p pendingTurn) bool { return p.plugin == plugin })
+	})
+}
+
+func (m *Manager) updatePendingTurns(update func([]pendingTurn) []pendingTurn) {
+	m.pendingMu.Lock()
+	m.pendingTurns = update(m.pendingTurns)
+	changed := m.pendingTurnChanged
+	m.pendingMu.Unlock()
+	if changed != nil {
+		changed()
+	}
+}
+
+// SessionSetPendingTurn implements Host.SessionSetPendingTurn.
+func (h *HostService) SessionSetPendingTurn(ctx context.Context, req *proto.SessionSetPendingTurnRequest) (*proto.SessionSetPendingTurnResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	plugin := getPluginName(ctx)
+	if plugin == "" || req.SessionId == "" {
+		return nil, status.Error(codes.InvalidArgument, "pending turn needs a plugin identity and session ID")
+	}
+	h.manager.setPendingTurn(pendingTurn{plugin: plugin, session: req.SessionId, key: req.Key, reason: req.Reason})
+	return &proto.SessionSetPendingTurnResponse{}, nil
 }
 
 // SetToolDiscovery connects plugin discovery to the active session.

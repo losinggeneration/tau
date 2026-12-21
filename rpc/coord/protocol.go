@@ -87,7 +87,9 @@ const (
 const (
 	// StateAwaitingUser means the run finished and it's the user's turn.
 	StateAwaitingUser = "awaiting_user"
-	StateWorking      = "working"
+	// StateWorking means a run is active, or a plugin expects to start the next
+	// one. StateDetail.Message then says what it's waiting for.
+	StateWorking = "working"
 	// StateNeedsInput means a run is blocked on a dialog answer.
 	StateNeedsInput = "needs_input"
 	// StateUsageLimited means a run is asleep until a provider quota resets.
@@ -295,6 +297,10 @@ func (i *Instance) StatusText() string {
 	switch i.State {
 	case StateAwaitingUser:
 		return "awaiting user"
+	case StateWorking:
+		if d.Message != "" {
+			return "working: " + d.Message
+		}
 	case StateNeedsInput:
 		return "needs input"
 	case StateUsageLimited:

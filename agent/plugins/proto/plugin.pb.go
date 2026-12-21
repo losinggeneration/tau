@@ -3672,6 +3672,104 @@ func (x *SessionSendCustomMessageRequest) GetDeliverAs() string {
 	return ""
 }
 
+type SessionSetPendingTurnRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Distinguishes several pending turns from one plugin.
+	Key string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	// Short text for people, such as "CI run".
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionSetPendingTurnRequest) Reset() {
+	*x = SessionSetPendingTurnRequest{}
+	mi := &file_plugin_proto_msgTypes[66]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionSetPendingTurnRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionSetPendingTurnRequest) ProtoMessage() {}
+
+func (x *SessionSetPendingTurnRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_proto_msgTypes[66]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionSetPendingTurnRequest.ProtoReflect.Descriptor instead.
+func (*SessionSetPendingTurnRequest) Descriptor() ([]byte, []int) {
+	return file_plugin_proto_rawDescGZIP(), []int{66}
+}
+
+func (x *SessionSetPendingTurnRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SessionSetPendingTurnRequest) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *SessionSetPendingTurnRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type SessionSetPendingTurnResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionSetPendingTurnResponse) Reset() {
+	*x = SessionSetPendingTurnResponse{}
+	mi := &file_plugin_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionSetPendingTurnResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionSetPendingTurnResponse) ProtoMessage() {}
+
+func (x *SessionSetPendingTurnResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionSetPendingTurnResponse.ProtoReflect.Descriptor instead.
+func (*SessionSetPendingTurnResponse) Descriptor() ([]byte, []int) {
+	return file_plugin_proto_rawDescGZIP(), []int{67}
+}
+
 type SessionCompactRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Optional focus for the summarization prompt.
@@ -3682,7 +3780,7 @@ type SessionCompactRequest struct {
 
 func (x *SessionCompactRequest) Reset() {
 	*x = SessionCompactRequest{}
-	mi := &file_plugin_proto_msgTypes[66]
+	mi := &file_plugin_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3694,7 +3792,7 @@ func (x *SessionCompactRequest) String() string {
 func (*SessionCompactRequest) ProtoMessage() {}
 
 func (x *SessionCompactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_proto_msgTypes[66]
+	mi := &file_plugin_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3707,7 +3805,7 @@ func (x *SessionCompactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionCompactRequest.ProtoReflect.Descriptor instead.
 func (*SessionCompactRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_proto_rawDescGZIP(), []int{66}
+	return file_plugin_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *SessionCompactRequest) GetInstructions() string {
@@ -3727,7 +3825,7 @@ type SessionCompactResponse struct {
 
 func (x *SessionCompactResponse) Reset() {
 	*x = SessionCompactResponse{}
-	mi := &file_plugin_proto_msgTypes[67]
+	mi := &file_plugin_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3739,7 +3837,7 @@ func (x *SessionCompactResponse) String() string {
 func (*SessionCompactResponse) ProtoMessage() {}
 
 func (x *SessionCompactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_proto_msgTypes[67]
+	mi := &file_plugin_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3752,7 +3850,7 @@ func (x *SessionCompactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionCompactResponse.ProtoReflect.Descriptor instead.
 func (*SessionCompactResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_proto_rawDescGZIP(), []int{67}
+	return file_plugin_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *SessionCompactResponse) GetOk() bool {
@@ -3783,7 +3881,7 @@ type ToolDiscoveryRequest struct {
 
 func (x *ToolDiscoveryRequest) Reset() {
 	*x = ToolDiscoveryRequest{}
-	mi := &file_plugin_proto_msgTypes[68]
+	mi := &file_plugin_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3795,7 +3893,7 @@ func (x *ToolDiscoveryRequest) String() string {
 func (*ToolDiscoveryRequest) ProtoMessage() {}
 
 func (x *ToolDiscoveryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_proto_msgTypes[68]
+	mi := &file_plugin_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3808,7 +3906,7 @@ func (x *ToolDiscoveryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolDiscoveryRequest.ProtoReflect.Descriptor instead.
 func (*ToolDiscoveryRequest) Descriptor() ([]byte, []int) {
-	return file_plugin_proto_rawDescGZIP(), []int{68}
+	return file_plugin_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *ToolDiscoveryRequest) GetOperation() string {
@@ -3855,7 +3953,7 @@ type ToolDiscoveryResponse struct {
 
 func (x *ToolDiscoveryResponse) Reset() {
 	*x = ToolDiscoveryResponse{}
-	mi := &file_plugin_proto_msgTypes[69]
+	mi := &file_plugin_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3867,7 +3965,7 @@ func (x *ToolDiscoveryResponse) String() string {
 func (*ToolDiscoveryResponse) ProtoMessage() {}
 
 func (x *ToolDiscoveryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_proto_msgTypes[69]
+	mi := &file_plugin_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3880,7 +3978,7 @@ func (x *ToolDiscoveryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolDiscoveryResponse.ProtoReflect.Descriptor instead.
 func (*ToolDiscoveryResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_proto_rawDescGZIP(), []int{69}
+	return file_plugin_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *ToolDiscoveryResponse) GetResultJson() string {
@@ -3900,7 +3998,7 @@ type ReachToolsResponse struct {
 
 func (x *ReachToolsResponse) Reset() {
 	*x = ReachToolsResponse{}
-	mi := &file_plugin_proto_msgTypes[70]
+	mi := &file_plugin_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3912,7 +4010,7 @@ func (x *ReachToolsResponse) String() string {
 func (*ReachToolsResponse) ProtoMessage() {}
 
 func (x *ReachToolsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_proto_msgTypes[70]
+	mi := &file_plugin_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3925,7 +4023,7 @@ func (x *ReachToolsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReachToolsResponse.ProtoReflect.Descriptor instead.
 func (*ReachToolsResponse) Descriptor() ([]byte, []int) {
-	return file_plugin_proto_rawDescGZIP(), []int{70}
+	return file_plugin_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *ReachToolsResponse) GetNames() []string {
@@ -4189,7 +4287,13 @@ const file_plugin_proto_rawDesc = "" +
 	"\ftrigger_turn\x18\x02 \x01(\bH\x00R\vtriggerTurn\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"deliver_as\x18\x03 \x01(\tR\tdeliverAsB\x0f\n" +
-	"\r_trigger_turn\";\n" +
+	"\r_trigger_turn\"g\n" +
+	"\x1cSessionSetPendingTurnRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x1f\n" +
+	"\x1dSessionSetPendingTurnResponse\";\n" +
 	"\x15SessionCompactRequest\x12\"\n" +
 	"\finstructions\x18\x01 \x01(\tR\finstructions\">\n" +
 	"\x16SessionCompactResponse\x12\x0e\n" +
@@ -4218,7 +4322,7 @@ const file_plugin_proto_rawDesc = "" +
 	"\n" +
 	"RouteModel\x12\x1a.plugins.ModelRouteRequest\x1a\x1b.plugins.ModelRouteResponse\x12<\n" +
 	"\n" +
-	"ReachTools\x12\x11.plugins.ToolCall\x1a\x1b.plugins.ReachToolsResponse2\xac\x0f\n" +
+	"ReachTools\x12\x11.plugins.ToolCall\x1a\x1b.plugins.ReachToolsResponse2\x94\x10\n" +
 	"\x04Host\x12B\n" +
 	"\tUIConfirm\x12\x19.plugins.UIConfirmRequest\x1a\x1a.plugins.UIConfirmResponse\x12?\n" +
 	"\bUISelect\x12\x18.plugins.UISelectRequest\x1a\x19.plugins.UISelectResponse\x12<\n" +
@@ -4243,7 +4347,8 @@ const file_plugin_proto_rawDesc = "" +
 	"\x0fSessionGetLabel\x12\x1f.plugins.SessionGetLabelRequest\x1a .plugins.SessionGetLabelResponse\x12i\n" +
 	"\x16SessionSendUserMessage\x12&.plugins.SessionSendUserMessageRequest\x1a'.plugins.SessionSendUserMessageResponse\x12m\n" +
 	"\x18SessionSendCustomMessage\x12(.plugins.SessionSendCustomMessageRequest\x1a'.plugins.SessionSendUserMessageResponse\x12v\n" +
-	"!SessionSendCustomMessageToSession\x12(.plugins.SessionSendCustomMessageRequest\x1a'.plugins.SessionSendUserMessageResponse\x12Q\n" +
+	"!SessionSendCustomMessageToSession\x12(.plugins.SessionSendCustomMessageRequest\x1a'.plugins.SessionSendUserMessageResponse\x12f\n" +
+	"\x15SessionSetPendingTurn\x12%.plugins.SessionSetPendingTurnRequest\x1a&.plugins.SessionSetPendingTurnResponse\x12Q\n" +
 	"\x0eSessionCompact\x12\x1e.plugins.SessionCompactRequest\x1a\x1f.plugins.SessionCompactResponse\x12N\n" +
 	"\rToolDiscovery\x12\x1d.plugins.ToolDiscoveryRequest\x1a\x1e.plugins.ToolDiscoveryResponseB5Z3github.com/losinggeneration/tau/agent/plugins/protob\x06proto3"
 
@@ -4259,7 +4364,7 @@ func file_plugin_proto_rawDescGZIP() []byte {
 	return file_plugin_proto_rawDescData
 }
 
-var file_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 72)
+var file_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_plugin_proto_goTypes = []any{
 	(*InitRequest)(nil),                     // 0: plugins.InitRequest
 	(*InitResponse)(nil),                    // 1: plugins.InitResponse
@@ -4327,19 +4432,21 @@ var file_plugin_proto_goTypes = []any{
 	(*SessionSendUserMessageRequest)(nil),   // 63: plugins.SessionSendUserMessageRequest
 	(*SessionSendUserMessageResponse)(nil),  // 64: plugins.SessionSendUserMessageResponse
 	(*SessionSendCustomMessageRequest)(nil), // 65: plugins.SessionSendCustomMessageRequest
-	(*SessionCompactRequest)(nil),           // 66: plugins.SessionCompactRequest
-	(*SessionCompactResponse)(nil),          // 67: plugins.SessionCompactResponse
-	(*ToolDiscoveryRequest)(nil),            // 68: plugins.ToolDiscoveryRequest
-	(*ToolDiscoveryResponse)(nil),           // 69: plugins.ToolDiscoveryResponse
-	(*ReachToolsResponse)(nil),              // 70: plugins.ReachToolsResponse
-	nil,                                     // 71: plugins.ToolRegistration.ParametersEntry
+	(*SessionSetPendingTurnRequest)(nil),    // 66: plugins.SessionSetPendingTurnRequest
+	(*SessionSetPendingTurnResponse)(nil),   // 67: plugins.SessionSetPendingTurnResponse
+	(*SessionCompactRequest)(nil),           // 68: plugins.SessionCompactRequest
+	(*SessionCompactResponse)(nil),          // 69: plugins.SessionCompactResponse
+	(*ToolDiscoveryRequest)(nil),            // 70: plugins.ToolDiscoveryRequest
+	(*ToolDiscoveryResponse)(nil),           // 71: plugins.ToolDiscoveryResponse
+	(*ReachToolsResponse)(nil),              // 72: plugins.ReachToolsResponse
+	nil,                                     // 73: plugins.ToolRegistration.ParametersEntry
 }
 var file_plugin_proto_depIdxs = []int32{
 	7,  // 0: plugins.Registrations.tools:type_name -> plugins.ToolRegistration
 	8,  // 1: plugins.Registrations.commands:type_name -> plugins.CommandRegistration
 	9,  // 2: plugins.Registrations.cli_flags:type_name -> plugins.CLIFlag
 	4,  // 3: plugins.Registrations.virtual_models:type_name -> plugins.VirtualModelRegistration
-	71, // 4: plugins.ToolRegistration.parameters:type_name -> plugins.ToolRegistration.ParametersEntry
+	73, // 4: plugins.ToolRegistration.parameters:type_name -> plugins.ToolRegistration.ParametersEntry
 	13, // 5: plugins.EventResponse.compaction:type_name -> plugins.CompactionResponse
 	58, // 6: plugins.SessionScanResponse.entries:type_name -> plugins.SessionEntry
 	0,  // 7: plugins.Plugin.Initialize:input_type -> plugins.InitRequest
@@ -4374,44 +4481,46 @@ var file_plugin_proto_depIdxs = []int32{
 	63, // 36: plugins.Host.SessionSendUserMessage:input_type -> plugins.SessionSendUserMessageRequest
 	65, // 37: plugins.Host.SessionSendCustomMessage:input_type -> plugins.SessionSendCustomMessageRequest
 	65, // 38: plugins.Host.SessionSendCustomMessageToSession:input_type -> plugins.SessionSendCustomMessageRequest
-	66, // 39: plugins.Host.SessionCompact:input_type -> plugins.SessionCompactRequest
-	68, // 40: plugins.Host.ToolDiscovery:input_type -> plugins.ToolDiscoveryRequest
-	1,  // 41: plugins.Plugin.Initialize:output_type -> plugins.InitResponse
-	3,  // 42: plugins.Plugin.ListRegistrations:output_type -> plugins.Registrations
-	11, // 43: plugins.Plugin.OnEvent:output_type -> plugins.EventResponse
-	15, // 44: plugins.Plugin.ExecuteTool:output_type -> plugins.ToolResult
-	17, // 45: plugins.Plugin.ExecuteCommand:output_type -> plugins.CommandResult
-	19, // 46: plugins.Plugin.OnTerminalInput:output_type -> plugins.TerminalInputResponse
-	21, // 47: plugins.Plugin.Shutdown:output_type -> plugins.ShutdownResponse
-	6,  // 48: plugins.Plugin.RouteModel:output_type -> plugins.ModelRouteResponse
-	70, // 49: plugins.Plugin.ReachTools:output_type -> plugins.ReachToolsResponse
-	23, // 50: plugins.Host.UIConfirm:output_type -> plugins.UIConfirmResponse
-	25, // 51: plugins.Host.UISelect:output_type -> plugins.UISelectResponse
-	27, // 52: plugins.Host.UIInput:output_type -> plugins.UIInputResponse
-	29, // 53: plugins.Host.UINotify:output_type -> plugins.UINotifyResponse
-	31, // 54: plugins.Host.UISetStatus:output_type -> plugins.UISetStatusResponse
-	33, // 55: plugins.Host.UISetWidget:output_type -> plugins.UISetWidgetResponse
-	35, // 56: plugins.Host.UISetTitle:output_type -> plugins.UISetTitleResponse
-	37, // 57: plugins.Host.UISetEditorText:output_type -> plugins.UISetEditorTextResponse
-	39, // 58: plugins.Host.UISetToolsExpanded:output_type -> plugins.UISetToolsExpandedResponse
-	41, // 59: plugins.Host.Log:output_type -> plugins.LogResponse
-	43, // 60: plugins.Host.GetConfig:output_type -> plugins.GetConfigResponse
-	45, // 61: plugins.Host.ToolProgress:output_type -> plugins.ToolProgressResponse
-	47, // 62: plugins.Host.StateGet:output_type -> plugins.StateGetResponse
-	49, // 63: plugins.Host.StateSet:output_type -> plugins.StateSetResponse
-	51, // 64: plugins.Host.StateAppend:output_type -> plugins.StateAppendResponse
-	53, // 65: plugins.Host.StateDelete:output_type -> plugins.StateDeleteResponse
-	55, // 66: plugins.Host.SessionAppend:output_type -> plugins.SessionAppendResponse
-	57, // 67: plugins.Host.SessionScan:output_type -> plugins.SessionScanResponse
-	60, // 68: plugins.Host.SessionSetLabel:output_type -> plugins.SessionSetLabelResponse
-	62, // 69: plugins.Host.SessionGetLabel:output_type -> plugins.SessionGetLabelResponse
-	64, // 70: plugins.Host.SessionSendUserMessage:output_type -> plugins.SessionSendUserMessageResponse
-	64, // 71: plugins.Host.SessionSendCustomMessage:output_type -> plugins.SessionSendUserMessageResponse
-	64, // 72: plugins.Host.SessionSendCustomMessageToSession:output_type -> plugins.SessionSendUserMessageResponse
-	67, // 73: plugins.Host.SessionCompact:output_type -> plugins.SessionCompactResponse
-	69, // 74: plugins.Host.ToolDiscovery:output_type -> plugins.ToolDiscoveryResponse
-	41, // [41:75] is the sub-list for method output_type
-	7,  // [7:41] is the sub-list for method input_type
+	66, // 39: plugins.Host.SessionSetPendingTurn:input_type -> plugins.SessionSetPendingTurnRequest
+	68, // 40: plugins.Host.SessionCompact:input_type -> plugins.SessionCompactRequest
+	70, // 41: plugins.Host.ToolDiscovery:input_type -> plugins.ToolDiscoveryRequest
+	1,  // 42: plugins.Plugin.Initialize:output_type -> plugins.InitResponse
+	3,  // 43: plugins.Plugin.ListRegistrations:output_type -> plugins.Registrations
+	11, // 44: plugins.Plugin.OnEvent:output_type -> plugins.EventResponse
+	15, // 45: plugins.Plugin.ExecuteTool:output_type -> plugins.ToolResult
+	17, // 46: plugins.Plugin.ExecuteCommand:output_type -> plugins.CommandResult
+	19, // 47: plugins.Plugin.OnTerminalInput:output_type -> plugins.TerminalInputResponse
+	21, // 48: plugins.Plugin.Shutdown:output_type -> plugins.ShutdownResponse
+	6,  // 49: plugins.Plugin.RouteModel:output_type -> plugins.ModelRouteResponse
+	72, // 50: plugins.Plugin.ReachTools:output_type -> plugins.ReachToolsResponse
+	23, // 51: plugins.Host.UIConfirm:output_type -> plugins.UIConfirmResponse
+	25, // 52: plugins.Host.UISelect:output_type -> plugins.UISelectResponse
+	27, // 53: plugins.Host.UIInput:output_type -> plugins.UIInputResponse
+	29, // 54: plugins.Host.UINotify:output_type -> plugins.UINotifyResponse
+	31, // 55: plugins.Host.UISetStatus:output_type -> plugins.UISetStatusResponse
+	33, // 56: plugins.Host.UISetWidget:output_type -> plugins.UISetWidgetResponse
+	35, // 57: plugins.Host.UISetTitle:output_type -> plugins.UISetTitleResponse
+	37, // 58: plugins.Host.UISetEditorText:output_type -> plugins.UISetEditorTextResponse
+	39, // 59: plugins.Host.UISetToolsExpanded:output_type -> plugins.UISetToolsExpandedResponse
+	41, // 60: plugins.Host.Log:output_type -> plugins.LogResponse
+	43, // 61: plugins.Host.GetConfig:output_type -> plugins.GetConfigResponse
+	45, // 62: plugins.Host.ToolProgress:output_type -> plugins.ToolProgressResponse
+	47, // 63: plugins.Host.StateGet:output_type -> plugins.StateGetResponse
+	49, // 64: plugins.Host.StateSet:output_type -> plugins.StateSetResponse
+	51, // 65: plugins.Host.StateAppend:output_type -> plugins.StateAppendResponse
+	53, // 66: plugins.Host.StateDelete:output_type -> plugins.StateDeleteResponse
+	55, // 67: plugins.Host.SessionAppend:output_type -> plugins.SessionAppendResponse
+	57, // 68: plugins.Host.SessionScan:output_type -> plugins.SessionScanResponse
+	60, // 69: plugins.Host.SessionSetLabel:output_type -> plugins.SessionSetLabelResponse
+	62, // 70: plugins.Host.SessionGetLabel:output_type -> plugins.SessionGetLabelResponse
+	64, // 71: plugins.Host.SessionSendUserMessage:output_type -> plugins.SessionSendUserMessageResponse
+	64, // 72: plugins.Host.SessionSendCustomMessage:output_type -> plugins.SessionSendUserMessageResponse
+	64, // 73: plugins.Host.SessionSendCustomMessageToSession:output_type -> plugins.SessionSendUserMessageResponse
+	67, // 74: plugins.Host.SessionSetPendingTurn:output_type -> plugins.SessionSetPendingTurnResponse
+	69, // 75: plugins.Host.SessionCompact:output_type -> plugins.SessionCompactResponse
+	71, // 76: plugins.Host.ToolDiscovery:output_type -> plugins.ToolDiscoveryResponse
+	42, // [42:77] is the sub-list for method output_type
+	7,  // [7:42] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
 	7,  // [7:7] is the sub-list for extension extendee
 	0,  // [0:7] is the sub-list for field type_name
@@ -4430,7 +4539,7 @@ func file_plugin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_proto_rawDesc), len(file_plugin_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   72,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

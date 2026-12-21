@@ -474,6 +474,7 @@ const (
 	Host_SessionSendUserMessage_FullMethodName            = "/plugins.Host/SessionSendUserMessage"
 	Host_SessionSendCustomMessage_FullMethodName          = "/plugins.Host/SessionSendCustomMessage"
 	Host_SessionSendCustomMessageToSession_FullMethodName = "/plugins.Host/SessionSendCustomMessageToSession"
+	Host_SessionSetPendingTurn_FullMethodName             = "/plugins.Host/SessionSetPendingTurn"
 	Host_SessionCompact_FullMethodName                    = "/plugins.Host/SessionCompact"
 	Host_ToolDiscovery_FullMethodName                     = "/plugins.Host/ToolDiscovery"
 )
@@ -521,6 +522,11 @@ type HostClient interface {
 	SessionSendCustomMessage(ctx context.Context, in *SessionSendCustomMessageRequest, opts ...grpc.CallOption) (*SessionSendUserMessageResponse, error)
 	// Explicitly addressed delivery; older hosts return Unimplemented.
 	SessionSendCustomMessageToSession(ctx context.Context, in *SessionSendCustomMessageRequest, opts ...grpc.CallOption) (*SessionSendUserMessageResponse, error)
+	// Declares that this plugin will start a turn in the session later, so the
+	// session isn't waiting on the user. An empty reason clears the key.
+	// Clear it only after the turn's message is delivered. Tau drops every key
+	// when the plugin unloads; older hosts return Unimplemented.
+	SessionSetPendingTurn(ctx context.Context, in *SessionSetPendingTurnRequest, opts ...grpc.CallOption) (*SessionSetPendingTurnResponse, error)
 	// Compact the active session (same path as auto-compaction and /compact).
 	SessionCompact(ctx context.Context, in *SessionCompactRequest, opts ...grpc.CallOption) (*SessionCompactResponse, error)
 	// Searches, describes, or activates tools in the active session's registry.
@@ -765,6 +771,16 @@ func (c *hostClient) SessionSendCustomMessageToSession(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *hostClient) SessionSetPendingTurn(ctx context.Context, in *SessionSetPendingTurnRequest, opts ...grpc.CallOption) (*SessionSetPendingTurnResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SessionSetPendingTurnResponse)
+	err := c.cc.Invoke(ctx, Host_SessionSetPendingTurn_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *hostClient) SessionCompact(ctx context.Context, in *SessionCompactRequest, opts ...grpc.CallOption) (*SessionCompactResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SessionCompactResponse)
@@ -828,6 +844,11 @@ type HostServer interface {
 	SessionSendCustomMessage(context.Context, *SessionSendCustomMessageRequest) (*SessionSendUserMessageResponse, error)
 	// Explicitly addressed delivery; older hosts return Unimplemented.
 	SessionSendCustomMessageToSession(context.Context, *SessionSendCustomMessageRequest) (*SessionSendUserMessageResponse, error)
+	// Declares that this plugin will start a turn in the session later, so the
+	// session isn't waiting on the user. An empty reason clears the key.
+	// Clear it only after the turn's message is delivered. Tau drops every key
+	// when the plugin unloads; older hosts return Unimplemented.
+	SessionSetPendingTurn(context.Context, *SessionSetPendingTurnRequest) (*SessionSetPendingTurnResponse, error)
 	// Compact the active session (same path as auto-compaction and /compact).
 	SessionCompact(context.Context, *SessionCompactRequest) (*SessionCompactResponse, error)
 	// Searches, describes, or activates tools in the active session's registry.
@@ -910,6 +931,9 @@ func (UnimplementedHostServer) SessionSendCustomMessage(context.Context, *Sessio
 }
 func (UnimplementedHostServer) SessionSendCustomMessageToSession(context.Context, *SessionSendCustomMessageRequest) (*SessionSendUserMessageResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SessionSendCustomMessageToSession not implemented")
+}
+func (UnimplementedHostServer) SessionSetPendingTurn(context.Context, *SessionSetPendingTurnRequest) (*SessionSetPendingTurnResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SessionSetPendingTurn not implemented")
 }
 func (UnimplementedHostServer) SessionCompact(context.Context, *SessionCompactRequest) (*SessionCompactResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SessionCompact not implemented")
@@ -1352,6 +1376,24 @@ func _Host_SessionSendCustomMessageToSession_Handler(srv interface{}, ctx contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Host_SessionSetPendingTurn_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SessionSetPendingTurnRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostServer).SessionSetPendingTurn(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Host_SessionSetPendingTurn_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostServer).SessionSetPendingTurn(ctx, req.(*SessionSetPendingTurnRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Host_SessionCompact_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SessionCompactRequest)
 	if err := dec(in); err != nil {
@@ -1486,6 +1528,10 @@ var Host_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SessionSendCustomMessageToSession",
 			Handler:    _Host_SessionSendCustomMessageToSession_Handler,
+		},
+		{
+			MethodName: "SessionSetPendingTurn",
+			Handler:    _Host_SessionSetPendingTurn_Handler,
 		},
 		{
 			MethodName: "SessionCompact",

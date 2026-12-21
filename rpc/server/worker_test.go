@@ -17,11 +17,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/losinggeneration/tau/agent/plugins"
+	"github.com/losinggeneration/tau/agent/plugins/proto"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/commands"
 	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/sdk"
 	"github.com/losinggeneration/tau/ui"
+	"google.golang.org/grpc/metadata"
 )
 
 type workerSession struct {
@@ -120,6 +123,11 @@ func startWorker(t *testing.T, rt *workerRuntime, reg commands.Registry) *worker
 
 func startWorkerInstance(t *testing.T, rt sdk.Runtime, reg commands.Registry, instance coord.Instance) *workerHarness {
 	t.Helper()
+	return startWorkerPlugins(t, rt, reg, instance, nil)
+}
+
+func startWorkerPlugins(t *testing.T, rt sdk.Runtime, reg commands.Registry, instance coord.Instance, manager *plugins.Manager) *workerHarness {
+	t.Helper()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "w"))
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +140,7 @@ func startWorkerInstance(t *testing.T, rt sdk.Runtime, reg commands.Registry, in
 	ctx, cancel := context.WithCancel(t.Context())
 	h := &workerHarness{done: make(chan error, 1), frames: make(chan coord.Frame, 256)}
 	go func() {
-		h.done <- NewWorker(rt, reg, nil).Run(ctx, listener.Addr().String(), instance, "secret")
+		h.done <- NewWorker(rt, reg, manager).Run(ctx, listener.Addr().String(), instance, "secret")
 	}()
 	conn, err := listener.Accept()
 	if err != nil {
@@ -368,6 +376,60 @@ func TestWorkerReportsRunStateTransitions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkerStaysWorkingWhilePluginOwesTurn(t *testing.T) {
+	rt := newWorkerRuntime()
+	storage, err := sessionpkg.NewStorageAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.storage = storage
+	manager := plugins.NewManager(t.TempDir(), nil, nil)
+	host := plugins.NewHostService(manager)
+	h := startWorkerPlugins(t, rt, nil, coord.Instance{ID: "instance", CWD: "/project"}, manager)
+	observe := <-rt.sess.observerReady
+	h.send(t, "ready", `{"type":"get_state"}`)
+	if r := h.response(t, "ready"); !r.OK {
+		t.Fatalf("ready probe: %+v", r)
+	}
+	pending := func(session, reason string) {
+		t.Helper()
+		ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("tau-plugin-name", "watcher"))
+		if _, err := host.SessionSetPendingTurn(ctx, &proto.SessionSetPendingTurnRequest{SessionId: session, Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := func(kind string, payload map[string]any) {
+		t.Helper()
+		observe(sdk.Event{Type: kind, SessionID: "session", Payload: payload})
+		if f := h.next(t); f.Type != coord.TypeEvent {
+			t.Fatalf("%s event = %+v", kind, f)
+		}
+	}
+	want := func(state, message string) {
+		t.Helper()
+		f := h.next(t)
+		if f.Type != coord.TypeRegister || f.Instance == nil || f.Instance.State != state || f.Instance.StateDetail.Message != message {
+			t.Fatalf("summary = %+v, want %s %q", f.Instance, state, message)
+		}
+	}
+	event("agent_start", nil)
+	want(coord.StateWorking, "")
+	pending("other", "elsewhere")
+	pending("session", "CI run")
+	event("agent_end", nil)
+	want(coord.StateWorking, "CI run")
+	pending("session", "CI rerun")
+	want(coord.StateWorking, "CI rerun")
+	event("error", map[string]any{"code": "agent_error", "message": "boom"})
+	want(coord.StateError, "boom")
+	event("agent_start", nil)
+	want(coord.StateWorking, "")
+	event("agent_end", nil)
+	want(coord.StateWorking, "CI rerun")
+	pending("session", "")
+	want(coord.StateAwaitingUser, "")
 }
 
 func TestWorkerReportsOnlyFirstTextPromptPerSession(t *testing.T) {

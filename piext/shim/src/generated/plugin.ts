@@ -45,6 +45,8 @@ export interface ProtoGrpcType {
     SessionSendUserMessageResponse: MessageTypeDefinition
     SessionSetLabelRequest: MessageTypeDefinition
     SessionSetLabelResponse: MessageTypeDefinition
+    SessionSetPendingTurnRequest: MessageTypeDefinition
+    SessionSetPendingTurnResponse: MessageTypeDefinition
     ShutdownRequest: MessageTypeDefinition
     ShutdownResponse: MessageTypeDefinition
     StateAppendRequest: MessageTypeDefinition

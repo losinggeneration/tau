@@ -1661,6 +1661,7 @@ func TestInstanceStatus(t *testing.T) {
 		{Instance{}, "unknown", false},
 		{Instance{State: StateAwaitingUser}, "awaiting user", false},
 		{Instance{State: StateWorking}, "working", true},
+		{Instance{State: StateWorking, StateDetail: StateDetail{Message: "CI run"}}, "working: CI run", true},
 		{Instance{State: StateNeedsInput, PendingInputs: 2}, "needs input (2)", true},
 		{Instance{State: StateUsageLimited, StateDetail: StateDetail{Provider: "codex", ResetsAt: resets}}, "usage limit: codex, resets " + resets.Local().Format("Mon Jan 2 15:04"), true},
 		{Instance{State: StateRetrying, StateDetail: StateDetail{Attempt: 2, MaxAttempts: 5}}, "retrying (2/5)", true},
