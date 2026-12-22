@@ -214,6 +214,8 @@ func (s *Server) handleCommand(ctx context.Context, cmd *Command) error {
 		return s.handleMCPSignOut(ctx, cmd)
 	case "get_last_assistant_text":
 		return s.handleGetLastAssistantText(ctx, cmd)
+	case "suggest_next_prompt":
+		return s.handleSuggestNextPrompt(ctx, cmd)
 	case "set_session_name":
 		return s.handleSetSessionName(ctx, cmd)
 	case "attach_file":
@@ -2232,6 +2234,29 @@ func (s *Server) handleGetLastAssistantText(ctx context.Context, cmd *Command) e
 		return s.sendResult(cmd.ID, map[string]any{"text": t.GetLastAssistantText()})
 	}
 	return s.sendErrorResult(cmd.ID, fmt.Errorf("session does not support GetLastAssistantText"))
+}
+
+// handleSuggestNextPrompt guesses what the user will type next. The worker
+// runs it on its own lane, and real commands cancel it.
+func (s *Server) handleSuggestNextPrompt(ctx context.Context, cmd *Command) error {
+	s.sessionMu.Lock()
+	current := s.session
+	s.sessionMu.Unlock()
+	if current == nil {
+		return s.sendResult(cmd.ID, map[string]any{"text": ""})
+	}
+	suggester, ok := current.(sdk.NextPromptSuggester)
+	if !ok {
+		return s.sendError(cmd.ID, "not_supported", "this session can't suggest prompts")
+	}
+	text, err := suggester.SuggestNextPrompt(ctx)
+	if errors.Is(err, sdk.ErrSessionBusy) {
+		return s.sendError(cmd.ID, "busy", err.Error())
+	}
+	if err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	return s.sendResult(cmd.ID, map[string]any{"text": text})
 }
 
 // handleSetSessionName updates the active session's display name by

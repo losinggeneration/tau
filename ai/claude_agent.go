@@ -32,6 +32,10 @@ type ClaudeAgentSessionState struct {
 	LastMessageCount    int
 	CompactionSignature string
 	ModelID             string
+	// SystemPrompt and Tools are what the last turn sent. A side query that
+	// forks the session sends them again so its prompt cache matches.
+	SystemPrompt string
+	Tools        []Tool
 }
 
 var defaultClaudeAgentState = &claudeAgentState{sessions: make(map[string]*ClaudeAgentSessionState)}
@@ -64,6 +68,64 @@ func (c *claudeAgentClient) Stream(ctx context.Context, model *Model, prompt *Co
 
 	o := applyOptions(opts)
 	sdkPrompt, sdkOptions, requestState := c.buildRequest(model, prompt, o)
+	return c.run(ctx, model, sdkPrompt, sdkOptions, requestState, handler)
+}
+
+// SideQuery forks the Claude Code session mapped to q.SessionID, so the
+// question reuses its prompt cache without the transcript. Without a session
+// for this model it asks over the transcript instead. Either way the CLI
+// writes nothing to disk and the mapping is left alone.
+func (c *claudeAgentClient) SideQuery(ctx context.Context, model *Model, q SideQuery, opts ...Option) (*AssistantMessage, error) {
+	if model == nil {
+		return nil, fmt.Errorf("claude agent side query: model is nil")
+	}
+	resolved, err := resolveRequestOptions(ctx, model, opts)
+	if err != nil {
+		return nil, err
+	}
+	prompt := &Context{Messages: []Message{{Role: "user", Content: q.Transcript + "\n\n" + q.Question}}}
+	mapped, ok := c.mappedSession(q.SessionID, model.ID)
+	if ok {
+		prompt = &Context{SystemPrompt: mapped.SystemPrompt, Tools: mapped.Tools, Messages: []Message{{Role: "user", Content: q.Question}}}
+	}
+	sdkOptions := claudeAgentBuildOptions(model, prompt, applyOptions(resolved))
+	sdkOptions.ExtraArgs = map[string]*string{"no-session-persistence": nil}
+	if ok {
+		sdkOptions.Resume = mapped.SessionID
+		sdkOptions.ForkSession = true
+	}
+	return completeViaStream(ctx, claudeAgentSideStream{c, claudeAgentPromptContent(prompt.Messages), sdkOptions}, model, nil)
+}
+
+// claudeAgentSideStream runs a prepared side query without a session key, so
+// nothing it returns is stored.
+type claudeAgentSideStream struct {
+	client  *claudeAgentClient
+	prompt  any
+	options claude.Options
+}
+
+func (s claudeAgentSideStream) Stream(ctx context.Context, model *Model, _ *Context, handler EventHandler, _ ...Option) error {
+	return s.client.run(ctx, model, s.prompt, s.options, claudeAgentRequestState{}, handler)
+}
+
+// mappedSession copies the Claude Code session tau's session maps to, if it
+// exists and was made by the same model.
+func (c *claudeAgentClient) mappedSession(key, modelID string) (ClaudeAgentSessionState, bool) {
+	state := c.state
+	if state == nil {
+		state = defaultClaudeAgentState
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	session := state.sessions[key]
+	if key == "" || session == nil || session.SessionID == "" || (session.ModelID != "" && session.ModelID != modelID) {
+		return ClaudeAgentSessionState{}, false
+	}
+	return *session, true
+}
+
+func (c *claudeAgentClient) run(ctx context.Context, model *Model, sdkPrompt any, sdkOptions claude.Options, requestState claudeAgentRequestState, handler EventHandler) error {
 	output := AssistantMessage{
 		Role:       "assistant",
 		API:        model.API,
@@ -127,6 +189,8 @@ type claudeAgentRequestState struct {
 	key                 string
 	messageCount        int
 	compactionSignature string
+	systemPrompt        string
+	tools               []Tool
 }
 
 func (c *claudeAgentClient) handleMessage(ctx context.Context, msg claude.Message, requestState claudeAgentRequestState, output *AssistantMessage, handler EventHandler) bool {
@@ -215,6 +279,9 @@ func (c *claudeAgentClient) buildRequest(model *Model, prompt *Context, opts *op
 	sdkOptions := claudeAgentBuildOptions(model, prompt, opts)
 	sessionState := c.sessionState(opts, prompt, model)
 	requestState := claudeAgentRequestState{messageCount: len(claudeAgentMessages(prompt)), compactionSignature: claudeAgentCompactionSignature(prompt)}
+	if prompt != nil {
+		requestState.systemPrompt, requestState.tools = prompt.SystemPrompt, prompt.Tools
+	}
 	if opts == nil || opts.sessionID == "" || sessionState == nil {
 		return claudeAgentPromptContent(claudeAgentMessages(prompt)), sdkOptions, requestState
 	}
@@ -289,6 +356,8 @@ func (c *claudeAgentClient) storeReturnedSession(requestState claudeAgentRequest
 	session.SessionID = sessionID
 	session.LastMessageCount = requestState.messageCount
 	session.CompactionSignature = requestState.compactionSignature
+	session.SystemPrompt = requestState.systemPrompt
+	session.Tools = requestState.tools
 }
 
 func claudeAgentMessages(prompt *Context) []Message {

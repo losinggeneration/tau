@@ -1569,6 +1569,7 @@ func (s *agentSession) resolveArtifactCommand(msg Message) (bool, Message) {
 		// /skill: handler output.
 		msg.Text = artifacts.FormatSkillInvocation(skill, args)
 		msg.SystemAddendum = ""
+		msg.Details = map[string]any{sessionpkg.SlashCommandDetail: name}
 		return true, msg
 	}
 
@@ -1581,6 +1582,8 @@ func (s *agentSession) resolveArtifactCommand(msg Message) (bool, Message) {
 		return false, msg
 	}
 	msg.Text = expanded
+	// Tagged so next-prompt suggestions don't take it as typed.
+	msg.Details = map[string]any{sessionpkg.SlashCommandDetail: name}
 	return true, msg
 }
 
@@ -4994,19 +4997,24 @@ func slugFromMessageContent(content string) string {
 
 // logUsage logs a usage entry to the cumulative usage log.
 func (s *agentSession) logUsage(usage ai.Usage, model string) {
-	if s.usageLogger == nil {
-		logger, err := sessionpkg.GetUsageLogger()
-		if err != nil {
-			s.logger.Warn("usage logger init failed", "error", err)
-			return
-		}
-		s.usageLogger = logger
-	}
-
-	// Extract provider from the model spec if available
+	// Next-prompt suggestions log from their own goroutine, so read shared
+	// fields under the lock.
+	s.mu.Lock()
+	logger := s.usageLogger
 	provider := ""
 	if s.model != nil {
 		provider = s.model.Provider
+	}
+	s.mu.Unlock()
+	if logger == nil {
+		var err error
+		if logger, err = sessionpkg.GetUsageLogger(); err != nil {
+			s.logger.Warn("usage logger init failed", "error", err)
+			return
+		}
+		s.mu.Lock()
+		s.usageLogger = logger
+		s.mu.Unlock()
 	}
 
 	entry := sessionpkg.UsageEntry{
@@ -5019,7 +5027,7 @@ func (s *agentSession) logUsage(usage ai.Usage, model string) {
 		CostUSD:      usage.Cost.Total,
 	}
 
-	if err := s.usageLogger.Log(entry); err != nil {
+	if err := logger.Log(entry); err != nil {
 		s.logger.Warn("usage log write failed", "error", err)
 	}
 }

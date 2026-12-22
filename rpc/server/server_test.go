@@ -17,6 +17,7 @@ import (
 	"github.com/losinggeneration/tau/agent/artifacts"
 	"github.com/losinggeneration/tau/agent/plugins"
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/sdk"
 	"github.com/losinggeneration/tau/ui"
 )
@@ -911,5 +912,58 @@ func TestTakeQueuedTextReportsKeptMessages(t *testing.T) {
 	result, _ := parseResp(t, lines[len(lines)-1])["result"].(map[string]any)
 	if fmt.Sprint(result["steering"]) != "[steer]" || fmt.Sprint(result["follow_up"]) != "[follow]" || result["kept"] != float64(2) {
 		t.Fatalf("take result = %v", result)
+	}
+}
+
+type suggestingSession struct {
+	*mockSession
+	suggest func(context.Context) (string, error)
+}
+
+func (s *suggestingSession) SuggestNextPrompt(ctx context.Context) (string, error) {
+	return s.suggest(ctx)
+}
+
+func TestRPCSuggestNextPrompt(t *testing.T) {
+	suggesting := func(text string, err error) sdk.Session {
+		return &suggestingSession{mockSession: newMockSession("s", "/"), suggest: func(context.Context) (string, error) { return text, err }}
+	}
+	tests := []struct {
+		name     string
+		session  sdk.Session
+		wantText string
+		wantCode string
+	}{
+		{name: "no session has nothing to suggest"},
+		{name: "session without suggestions", session: newMockSession("s", "/"), wantCode: "not_supported"},
+		{name: "suggestion", session: suggesting("run them", nil), wantText: "run them"},
+		{name: "busy", session: suggesting("", sdk.ErrSessionBusy), wantCode: coord.CodeBusy},
+		{name: "failure", session: suggesting("", io.ErrUnexpectedEOF), wantCode: "error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			server := &Server{writer: &output, session: tt.session}
+			if err := server.handleSuggestNextPrompt(t.Context(), &Command{ID: "suggest"}); err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				OK     bool              `json:"ok"`
+				Result map[string]string `json:"result"`
+				Error  *ErrorInfo        `json:"error"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantCode != "" {
+				if response.OK || response.Error == nil || response.Error.Code != tt.wantCode {
+					t.Fatalf("response = %+v, want code %q", response, tt.wantCode)
+				}
+				return
+			}
+			if !response.OK || response.Result["text"] != tt.wantText {
+				t.Fatalf("response = %+v, want text %q", response, tt.wantText)
+			}
+		})
 	}
 }

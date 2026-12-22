@@ -38,6 +38,14 @@ type workerSession struct {
 	messages       []sdk.Message
 	historyFn      func() ([]sdk.HistoryEntry, string, error)
 	entryFn        func(string) (sdk.HistoryEntry, error)
+	suggestFn      func(context.Context) (string, error)
+}
+
+func (s *workerSession) SuggestNextPrompt(ctx context.Context) (string, error) {
+	if s.suggestFn == nil {
+		return "", nil
+	}
+	return s.suggestFn(ctx)
 }
 
 func (s *workerSession) Send(ctx context.Context, msg sdk.Message) (<-chan sdk.Event, error) {
@@ -1572,5 +1580,48 @@ func TestWorkerRedialsWithPendingInputAndSameEpoch(t *testing.T) {
 	}
 	if snap.Result.Position != *event.Position || len(snap.Result.UIRequests) != 1 {
 		t.Fatalf("snapshot after redial lost cursor or dialog: %+v", snap.Result)
+	}
+}
+
+func TestWorkerSendCancelsSuggestion(t *testing.T) {
+	rt := newWorkerRuntime()
+	started := make(chan struct{})
+	rt.sess.suggestFn = func(ctx context.Context) (string, error) {
+		close(started)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	rt.sess.sendFn = func(context.Context, sdk.Message) (<-chan sdk.Event, error) {
+		events := make(chan sdk.Event)
+		close(events)
+		return events, nil
+	}
+	h := startWorker(t, rt, nil)
+	h.send(t, "suggest", `{"type":"suggest_next_prompt"}`)
+	<-started
+	h.send(t, "again", `{"type":"suggest_next_prompt"}`)
+	if r := h.response(t, "again"); r.OK || r.Error == nil || r.Error.Code != coord.CodeBusy {
+		t.Fatalf("second suggestion: %+v", r)
+	}
+	h.send(t, "send", `{"type":"send_message","args":{"text":"go"}}`)
+	// The send can't wait on the suggestion: it answers, and the suggestion
+	// ends cancelled instead of finishing. Either reply can come first.
+	replies := map[string]Response{}
+	for len(replies) < 2 {
+		f := h.next(t)
+		if f.Type != coord.TypeResponse {
+			continue
+		}
+		var r Response
+		if err := json.Unmarshal(f.Result, &r); err != nil {
+			t.Fatal(err)
+		}
+		replies[f.ID] = r
+	}
+	if r := replies["send"]; !r.OK {
+		t.Fatalf("send: %+v", r)
+	}
+	if r, ok := replies["suggest"]; !ok || r.OK {
+		t.Fatalf("suggestion wasn't cancelled: %+v", replies)
 	}
 }

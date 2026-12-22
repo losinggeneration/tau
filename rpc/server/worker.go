@@ -162,6 +162,39 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 			}
 		}
 	})
+	// Suggestions run one at a time beside the command lane. The channel is
+	// unbuffered so a request only gets in while none is running, and any
+	// command that changes the conversation cancels the one in flight.
+	suggestions := make(chan *Command)
+	var (
+		suggestMu     sync.Mutex
+		cancelSuggest context.CancelFunc
+	)
+	stopSuggestion := func() {
+		suggestMu.Lock()
+		if cancelSuggest != nil {
+			cancelSuggest()
+		}
+		suggestMu.Unlock()
+	}
+	admission.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case cmd := <-suggestions:
+				suggestCtx, stop := context.WithCancel(ctx)
+				suggestMu.Lock()
+				cancelSuggest = stop
+				suggestMu.Unlock()
+				w.dispatch(suggestCtx, cmd)
+				suggestMu.Lock()
+				cancelSuggest = nil
+				suggestMu.Unlock()
+				stop()
+			}
+		}
+	})
 	reads.Go(func() {
 		for {
 			select {
@@ -254,6 +287,12 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 				return s.sendResult(cmd.ID, map[string]any{"ok": true})
 			}
 			switch cmd.Type {
+			case "send_message", "prompt", "steer", "follow_up", "slash_command", "compact",
+				"new_session", "create_session", "resume_session", "fork", "bash", "execute_bash",
+				"interrupt", "abort":
+				stopSuggestion()
+			}
+			switch cmd.Type {
 			case "set_instance_name":
 				var args struct {
 					Name string `json:"name"`
@@ -298,6 +337,14 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 				}
 			case "ui_response", "get_ui_requests", "abort_bash":
 				w.dispatch(ctx, &cmd)
+			case "suggest_next_prompt":
+				select {
+				case suggestions <- &cmd:
+				default:
+					if err := s.sendError(cmd.ID, coord.CodeBusy, "a suggestion is already running"); err != nil {
+						return err
+					}
+				}
 			default:
 				select {
 				case pending <- &cmd:

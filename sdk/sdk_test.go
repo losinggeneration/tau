@@ -1418,6 +1418,8 @@ func TestSession_SlashPromptExpandsAndContinues(t *testing.T) {
 	assert.NotContains(t, eventTypes, "tool_result")
 
 	assert.Equal(t, "Expanded prompt for failing test", promptText(t, provider.LastPrompt()))
+	assert.Equal(t, map[string]any{sessionpkg.SlashCommandDetail: "review"}, sess.(*agentSession).GetMessages()[0].Details,
+		"an expanded template shouldn't look like a typed prompt")
 }
 
 func TestSessionSlashPromptsUseSharedExpansion(t *testing.T) {
@@ -1505,6 +1507,7 @@ func TestSession_SlashSkillSendsXMLUserMessage(t *testing.T) {
 	// Skill body must NOT leak into the system prompt at invocation time.
 	// The description appears in the catalog, but the body content should not.
 	assert.NotContains(t, lastPrompt.SystemPrompt, "References are relative to")
+	assert.Equal(t, map[string]any{sessionpkg.SlashCommandDetail: "skill:debugger"}, sess.(*agentSession).GetMessages()[0].Details)
 }
 
 // TestSession_UsageEventCarriesSessionTotal verifies that the `usage` event

@@ -1091,6 +1091,7 @@ func TestHandleCommandNewSessionFacingHandlers(t *testing.T) {
 		{"get_available_models", "get_available_models", `{}`},
 		{"get_last_assistant_text", "get_last_assistant_text", `{}`},
 		{"set_session_name", "set_session_name", `{"name":"test"}`},
+		{"suggest_next_prompt", "suggest_next_prompt", `{}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

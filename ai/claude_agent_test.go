@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -432,7 +433,8 @@ func TestClaudeAgentSessionStoresReturnedSessionID(t *testing.T) {
 			return messages, errs
 		},
 	}
-	prompt := &Context{Messages: []Message{{Role: "user", Content: "one"}, {Role: "user", Content: "two"}}}
+	tools := []Tool{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}}
+	prompt := &Context{SystemPrompt: "sys", Tools: tools, Messages: []Message{{Role: "user", Content: "one"}, {Role: "user", Content: "two"}}}
 
 	_, err := client.Complete(context.Background(), &Model{ID: "sonnet", API: APIClaudeAgent, Provider: ProviderClaudeAgent}, prompt, WithSessionID("tau-1"))
 	if err != nil {
@@ -441,6 +443,10 @@ func TestClaudeAgentSessionStoresReturnedSessionID(t *testing.T) {
 	got := state.sessions["tau-1"]
 	if got == nil || got.SessionID != "claude-returned" {
 		t.Fatalf("stored session = %#v", got)
+	}
+	// A side query forks the session with these, so its prompt cache matches.
+	if got.SystemPrompt != "sys" || !reflect.DeepEqual(got.Tools, tools) {
+		t.Errorf("stored system prompt %q tools %+v", got.SystemPrompt, got.Tools)
 	}
 	if got.LastMessageCount != 2 {
 		t.Fatalf("last message count = %d", got.LastMessageCount)
@@ -867,6 +873,89 @@ func TestClaudeAgentErrorDiagnostic(t *testing.T) {
 			}
 			if got.StopReason != StopReasonError || got.ErrorMessage != tt.want {
 				t.Fatalf("complete = %#v, want error with diagnostic %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClaudeAgentSideQuery(t *testing.T) {
+	tool := Tool{Name: "lookup", Description: "look", Parameters: json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)}
+	q := SideQuery{SessionID: "tau-1", Transcript: "User: fix it\nAssistant: fixed", Question: "What next?"}
+	tests := []struct {
+		name       string
+		mapped     *ClaudeAgentSessionState
+		wantResume string
+		wantPrompt string
+		wantSystem string
+		wantTools  bool
+	}{
+		{
+			name:       "forks the mapped session with its system prompt and tools",
+			mapped:     &ClaudeAgentSessionState{SessionID: "claude-1", ModelID: "sonnet", SystemPrompt: "sys", Tools: []Tool{tool}},
+			wantResume: "claude-1",
+			wantPrompt: "User: What next?",
+			wantSystem: "sys",
+			wantTools:  true,
+		},
+		{
+			name:       "without a mapped session asks over the transcript",
+			wantPrompt: "User: " + q.Transcript + "\n\n" + q.Question,
+		},
+		{
+			name:       "a session for another model is not reused",
+			mapped:     &ClaudeAgentSessionState{SessionID: "claude-1", ModelID: "opus", SystemPrompt: "sys"},
+			wantPrompt: "User: " + q.Transcript + "\n\n" + q.Question,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &claudeAgentState{sessions: map[string]*ClaudeAgentSessionState{}}
+			var before ClaudeAgentSessionState
+			if tt.mapped != nil {
+				state.sessions["tau-1"] = tt.mapped
+				before = *tt.mapped
+			}
+			var gotPrompt any
+			var gotOpts claude.Options
+			client := &claudeAgentClient{state: state, runner: func(_ context.Context, prompt any, opts claude.Options) (<-chan claude.Message, <-chan error) {
+				gotPrompt, gotOpts = prompt, opts
+				messages := make(chan claude.Message, 2)
+				errs := make(chan error)
+				messages <- claude.AssistantMessage{Content: []claude.ContentBlock{claude.TextBlock{Text: "run the tests"}}}
+				messages <- claude.ResultMessage{SessionID: "fork-1", StopReason: "end_turn"}
+				close(messages)
+				close(errs)
+				return messages, errs
+			}}
+
+			got, err := client.SideQuery(context.Background(), &Model{ID: "sonnet", API: APIClaudeAgent, Provider: ProviderClaudeAgent}, q)
+			if err != nil {
+				t.Fatalf("side query: %v", err)
+			}
+			if len(got.Content) != 1 || got.Content[0].Text != "run the tests" {
+				t.Errorf("answer = %+v", got.Content)
+			}
+			if p := claudeAgentPromptString(t, gotPrompt); p != tt.wantPrompt {
+				t.Errorf("prompt = %q, want %q", p, tt.wantPrompt)
+			}
+			if gotOpts.Resume != tt.wantResume || gotOpts.ForkSession != (tt.wantResume != "") {
+				t.Errorf("resume = %q fork = %v, want %q", gotOpts.Resume, gotOpts.ForkSession, tt.wantResume)
+			}
+			if v, ok := gotOpts.ExtraArgs["no-session-persistence"]; !ok || v != nil {
+				t.Errorf("extra args = %v, want the query kept off disk", gotOpts.ExtraArgs)
+			}
+			if gotOpts.SystemPrompt != tt.wantSystem {
+				t.Errorf("system prompt = %q, want %q", gotOpts.SystemPrompt, tt.wantSystem)
+			}
+			if hasTool := slices.Contains(gotOpts.AllowedTools, "mcp__tau__lookup"); hasTool != tt.wantTools {
+				t.Errorf("allowed tools = %v, want lookup: %v", gotOpts.AllowedTools, tt.wantTools)
+			}
+			if tt.mapped == nil {
+				if len(state.sessions) != 0 {
+					t.Errorf("sessions = %v, want none created", state.sessions)
+				}
+			} else if !reflect.DeepEqual(*state.sessions["tau-1"], before) {
+				t.Errorf("mapped session changed to %+v", state.sessions["tau-1"])
 			}
 		})
 	}
