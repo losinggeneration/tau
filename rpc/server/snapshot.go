@@ -478,7 +478,8 @@ func snapshotQueue(sess sdk.Session) map[string]any {
 		visible = append(visible, item)
 	}
 	_, canRemove := sess.(sdk.QueueMessageRemover)
-	return map[string]any{"steering": steer, "follow_up": len(items) - steer, "steering_paused": steerPaused, "follow_up_paused": followPaused, "items": visible, "can_remove": canRemove}
+	_, canSendNow := sess.(sdk.SteerNower)
+	return map[string]any{"steering": steer, "follow_up": len(items) - steer, "steering_paused": steerPaused, "follow_up_paused": followPaused, "items": visible, "can_remove": canRemove, "can_send_now": canSendNow}
 }
 
 func (w *workerWriter) getSnapshot(cmd *Command) error {

@@ -991,3 +991,49 @@ func TestWakeUsageLimitWakesTheSessionOnThatProvider(t *testing.T) {
 	plain := &Server{writer: &out, session: newMockSession("s", "/")}
 	wantResult(t, runCommand(t, plain, &out, "wake_usage_limit", `{"provider":"codex"}`), `{"ok":true,"woken":false}`)
 }
+
+type steerNowSession struct {
+	*mockSession
+	running bool
+	now     []string
+}
+
+func (s *steerNowSession) SteerNow(msg sdk.Message) (bool, error) {
+	s.now = append(s.now, msg.Text)
+	return s.running, nil
+}
+
+func (s *steerNowSession) SteerQueuedNow(_ context.Context, id string) (<-chan sdk.Event, bool, error) {
+	s.now = append(s.now, "queued:"+id)
+	return nil, id != "gone", nil
+}
+
+func TestSteerNowSendsRightAwayOrAsAPrompt(t *testing.T) {
+	var out bytes.Buffer
+	sess := &steerNowSession{mockSession: newMockSession("s", "/"), running: true}
+	s := &Server{writer: &out, session: sess}
+	wantResult(t, runCommand(t, s, &out, "send_message", `{"text":"now","streaming_behavior":"steer_now"}`), `{"disposition":"delivered","ok":true}`)
+	if len(sess.sent) != 0 {
+		t.Fatalf("a delivered message was also sent as a prompt: %v", sess.sent)
+	}
+	prompt := func(args string) {
+		t.Helper()
+		if err := s.handleCommand(t.Context(), &Command{ID: "p", Type: "send_message", Args: json.RawMessage(args)}); err != nil {
+			t.Fatal(err)
+		}
+		s.promptWG.Wait()
+	}
+	prompt(`{"text":"/retry","streaming_behavior":"steer_now"}`)
+	sess.running = false
+	prompt(`{"text":"idle","streaming_behavior":"steer_now"}`)
+	if !slices.Equal(sess.now, []string{"now", "idle"}) || len(sess.sent) != 2 || sess.sent[0].Text != "/retry" || sess.sent[1].Text != "idle" {
+		t.Fatalf("send now = %v, prompts = %v", sess.now, sess.sent)
+	}
+
+	wantResult(t, runCommand(t, s, &out, "send_queued_now", `{"expected_session_id":"s","id":"q"}`), `{"disposition":"delivered","ok":true}`)
+	wantErrorCode(t, runCommand(t, s, &out, "send_queued_now", `{"expected_session_id":"s","id":"gone"}`), "queue_changed")
+	wantErrorCode(t, runCommand(t, s, &out, "send_queued_now", `{"expected_session_id":"s"}`), "invalid_args")
+
+	plain := &Server{writer: &out, session: newMockSession("s", "/")}
+	wantErrorCode(t, runCommand(t, plain, &out, "send_message", `{"text":"now","streaming_behavior":"steer_now"}`), "invalid_args")
+}

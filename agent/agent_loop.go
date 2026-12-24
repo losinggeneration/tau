@@ -607,6 +607,25 @@ func runLoop(
 	var explicitContinuation bool
 	var lastTurn AgentTurnContext
 
+	injectMessages := func(messages []*Message) {
+		for _, msg := range messages {
+			emit(MessageStart{Message: msg})
+			emit(MessageEnd{Message: msg})
+			currentCtx.Messages = append(currentCtx.Messages, msg)
+			newMessages = append(newMessages, msg)
+
+			// Dispatch message events
+			switch msg.Role {
+			case RoleUser:
+				dispatchEvent("message_user", eventPayloadMessage(msg))
+			case RoleAssistant:
+				dispatchEvent("message_assistant", eventPayloadMessage(msg))
+			case RoleSystem:
+				dispatchEvent("message_system", eventPayloadMessage(msg))
+			}
+		}
+	}
+
 	// Get pending messages from steering at start
 	pendingMessages, err := getSteeringMessages(ctx, config)
 	if err != nil {
@@ -670,24 +689,7 @@ func runLoop(
 			}
 
 			// Process pending messages (inject before next assistant response)
-			if len(pendingMessages) > 0 {
-				for _, msg := range pendingMessages {
-					emit(MessageStart{Message: msg})
-					emit(MessageEnd{Message: msg})
-					currentCtx.Messages = append(currentCtx.Messages, msg)
-					newMessages = append(newMessages, msg)
-
-					// Dispatch message events
-					switch msg.Role {
-					case RoleUser:
-						dispatchEvent("message_user", eventPayloadMessage(msg))
-					case RoleAssistant:
-						dispatchEvent("message_assistant", eventPayloadMessage(msg))
-					case RoleSystem:
-						dispatchEvent("message_system", eventPayloadMessage(msg))
-					}
-				}
-			}
+			injectMessages(pendingMessages)
 
 			if err := ctx.Err(); err != nil {
 				return newMessages, err
@@ -760,8 +762,36 @@ func runLoop(
 			if config.modelSelection != nil {
 				selectedModel, _ = config.modelSelection()
 			}
-			message, err := streamAssistantResponse(ctx, currentCtx, config, client, model, systemPrompt, opts, emit)
-			for err != nil {
+			// SteerNow can stop a request with errSteerNow without ending the run.
+			streamOnce := func(sink EventSink) (message *Message, steered bool, err error) {
+				if config.interruptible == nil {
+					message, err = streamAssistantResponse(ctx, currentCtx, config, client, model, systemPrompt, opts, sink)
+					return message, false, err
+				}
+				streamCtx, stop := context.WithCancelCause(ctx)
+				defer stop(nil)
+				defer config.interruptible(stop)()
+				// A stop that lands after the reply finished doesn't count.
+				var finished bool
+				message, err = streamAssistantResponse(streamCtx, currentCtx, config, client, model, systemPrompt, opts, func(event Event) {
+					if end, ok := event.(MessageEnd); ok && end.Message != nil && end.Message.Role == RoleAssistant && !end.Message.IsError {
+						finished = true
+					}
+					sink(event)
+				})
+				return message, !finished && ctx.Err() == nil && errors.Is(context.Cause(streamCtx), errSteerNow), err
+			}
+			message, steered, err := streamOnce(emit)
+			for err != nil || steered {
+				if steered {
+					if message != nil {
+						break
+					}
+					// Stopped before a reply started, such as in a pause, so ask again with the message.
+					injectMessages(config.takeSteerNowMessages())
+					message, steered, err = streamOnce(emit)
+					continue
+				}
 				resetAt, ok := ai.UsageLimitResetAt(err)
 				if !ok {
 					break
@@ -808,11 +838,32 @@ func runLoop(
 					clientModel = model
 				}
 
+				// A message sent now during the wait goes with the retry.
+				injectMessages(config.takeSteerNowMessages())
 				retryEmit := emit
 				if model.Provider == limited {
 					retryEmit = usageLimitClearedEmit(emit, limited)
 				}
-				message, err = streamAssistantResponse(ctx, currentCtx, config, client, model, systemPrompt, opts, retryEmit)
+				message, steered, err = streamOnce(retryEmit)
+			}
+			if steered {
+				// SteerNow stopped the reply. Keep it as aborted and start the next
+				// turn with the message.
+				newMessages = append(newMessages, message)
+				lastTurn = AgentTurnContext{Message: message, Context: currentCtx, NewMessages: newMessages}
+				if config.FinishTurn != nil {
+					if _, err := config.FinishTurn(ctx, lastTurn); err != nil {
+						return newMessages, fmt.Errorf("finish turn: %w", err)
+					}
+				}
+				emit(TurnEnd{Message: message})
+				dispatchEvent("turn_end", nil)
+				if config.FlushContextMessages != nil {
+					config.FlushContextMessages()
+				}
+				pendingMessages = config.takeSteerNowMessages()
+				hasMoreToolCalls, explicitContinuation = false, false
+				continue
 			}
 			if err != nil {
 				if message != nil {
@@ -965,7 +1016,7 @@ func runLoop(
 			if config.FlushContextMessages != nil {
 				config.FlushContextMessages()
 			}
-			if decision == TurnEndRun {
+			if decision == TurnEndRun && !config.hasSteerNow() {
 				return newMessages, nil
 			}
 			explicitContinuation = decision == TurnContinue
@@ -980,6 +1031,14 @@ func runLoop(
 			if hasMoreToolCalls || len(pendingMessages) > 0 {
 				explicitContinuation = false
 			}
+		}
+
+		// A message sent now after the last steering poll still goes out in
+		// this run, ahead of follow-ups.
+		if config.hasSteerNow() {
+			explicitContinuation = false
+			pendingMessages = config.takeSteerNowMessages()
+			continue
 		}
 
 		// Agent would stop here. Check for follow-up messages.
@@ -1029,6 +1088,19 @@ func runLoop(
 	}
 
 	return newMessages, nil
+}
+
+var errSteerNow = errors.New("interrupted by a message sent now")
+
+func (config AgentLoopConfig) takeSteerNowMessages() []*Message {
+	if config.takeSteerNow == nil {
+		return nil
+	}
+	return config.takeSteerNow()
+}
+
+func (config AgentLoopConfig) hasSteerNow() bool {
+	return config.steerNowPending != nil && config.steerNowPending()
 }
 
 // getSteeringMessages gets steering messages if configured.
@@ -1496,6 +1568,9 @@ func streamAssistantResponse(
 			if e.Msg.ErrorMessage == "" && e.Err != nil {
 				e.Msg.ErrorMessage = e.Err.Error()
 			}
+			if e.Msg.StopReason == ai.StopReasonAborted && errors.Is(context.Cause(ctx), errSteerNow) {
+				e.Msg.ErrorMessage = errSteerNow.Error()
+			}
 			msg := messageFromAI(&e.Msg)
 			recordResponseModel(msg, model)
 			msg.ThinkingLevel = config.ThinkingLevel
@@ -1765,10 +1840,10 @@ func executeSequential(
 			Args:       rawArgs,
 		})
 
-		prepared := prepareToolCall(ctx, agentCtx, assistantMsg, tc, config)
-
 		var result *ToolResult
-		if prepared.immediate != nil {
+		if config.hasSteerNow() {
+			result = skippedForSteerNow()
+		} else if prepared := prepareToolCall(ctx, agentCtx, assistantMsg, tc, config); prepared.immediate != nil {
 			result = prepared.immediate
 		} else {
 			result = executePreparedTool(ctx, agentCtx, assistantMsg, prepared, config, emit)
@@ -1813,14 +1888,29 @@ func executeParallel(
 			}
 		}
 		emit(ToolStart{ToolCallID: call.ID, Name: call.Name, Args: rawArgs})
-		prepared := prepareToolCall(ctx, agentCtx, assistantMsg, call, config)
-		entry := pendingResult{prepared: prepared, result: prepared.immediate}
+		var entry pendingResult
+		if config.hasSteerNow() {
+			entry = pendingResult{prepared: preparedToolCall{toolCall: call}, result: skippedForSteerNow()}
+		} else {
+			prepared := prepareToolCall(ctx, agentCtx, assistantMsg, call, config)
+			entry = pendingResult{prepared: prepared, result: prepared.immediate}
+		}
 		if entry.result != nil {
 			emit(ToolEnd{ToolCallID: call.ID, Name: call.Name, Result: entry.result, IsError: entry.result.IsError})
 		}
 		pending = append(pending, entry)
 		if ctx.Err() != nil {
 			break
+		}
+	}
+	// Nothing has started yet, so a message sent now skips every call.
+	if config.hasSteerNow() {
+		for i := range pending {
+			if pending[i].result == nil {
+				pending[i].result = skippedForSteerNow()
+				call := pending[i].prepared.toolCall
+				emit(ToolEnd{ToolCallID: call.ID, Name: call.Name, Result: pending[i].result, IsError: true})
+			}
 		}
 	}
 	var wg sync.WaitGroup
@@ -1842,6 +1932,10 @@ func executeParallel(
 		results = append(results, finalizeToolResultMessage(entry.prepared.toolCall, entry.result, emit))
 	}
 	return results
+}
+
+func skippedForSteerNow() *ToolResult {
+	return &ToolResult{Content: "Skipped: the user sent a new message before this tool ran.", IsError: true}
 }
 
 func parseArguments(args json.RawMessage) (map[string]any, error) {

@@ -287,7 +287,7 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 				return s.sendResult(cmd.ID, map[string]any{"ok": true})
 			}
 			switch cmd.Type {
-			case "send_message", "prompt", "steer", "follow_up", "slash_command", "compact",
+			case "send_message", "prompt", "steer", "follow_up", "send_queued_now", "slash_command", "compact",
 				"new_session", "create_session", "resume_session", "fork", "bash", "execute_bash",
 				"interrupt", "abort":
 				stopSuggestion()

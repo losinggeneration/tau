@@ -44,6 +44,10 @@ type Agent struct {
 	steeringPaused        bool
 	followUpPaused        bool
 	pendingCustomMessages []*Message
+	// steerNow goes out ahead of both queues, paused or not.
+	steerNow []*Message
+	// streamStop ends the provider request in flight for SteerNow.
+	streamStop *streamStopper
 
 	// Control
 	modelChanged chan struct{}
@@ -361,6 +365,82 @@ func (a *Agent) Steer(msg *Message) {
 	a.steeringQueue = append(a.steeringQueue, QueuedMessage{ID: rand.Text(), Message: msg})
 }
 
+// SteerNow sends msg into the current run ahead of every queued message,
+// whether or not steering is paused. A streaming reply stops and is kept as
+// aborted, tool calls that haven't started are skipped, and a usage-limit wait
+// retries now. With no run active, msg goes out with the next one.
+func (a *Agent) SteerNow(msg *Message) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.steerNow = append(a.steerNow, msg)
+	if a.streamStop != nil {
+		a.streamStop.stop(errSteerNow)
+	}
+	if a.limitWake != nil {
+		close(a.limitWake)
+		a.limitWake, a.limitProvider = nil, ""
+	}
+}
+
+// HasSteerNow reports whether a SteerNow message is still waiting.
+func (a *Agent) HasSteerNow() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.steerNow) > 0
+}
+
+// RequeueSteerNow moves SteerNow messages a run ended without to the front of
+// the steering queue. It reports whether there were any.
+func (a *Agent) RequeueSteerNow() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.steerNow) == 0 {
+		return false
+	}
+	queued := make([]QueuedMessage, 0, len(a.steerNow))
+	for _, msg := range a.steerNow {
+		queued = append(queued, QueuedMessage{ID: rand.Text(), Message: msg})
+	}
+	a.steeringQueue = append(queued, a.steeringQueue...)
+	a.steerNow = nil
+	return true
+}
+
+func (a *Agent) takeSteerNow() []*Message {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.takeSteerNowLocked()
+}
+
+func (a *Agent) takeSteerNowLocked() []*Message {
+	messages := a.steerNow
+	a.steerNow = nil
+	return messages
+}
+
+func (a *Agent) steerNowPending() bool { return a.HasSteerNow() }
+
+type streamStopper struct{ stop context.CancelCauseFunc }
+
+// interruptible lets SteerNow stop the provider request stop belongs to,
+// right away if a message is already waiting.
+func (a *Agent) interruptible(stop context.CancelCauseFunc) (release func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	stopper := &streamStopper{stop: stop}
+	a.streamStop = stopper
+	if len(a.steerNow) > 0 {
+		stop(errSteerNow)
+	}
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.streamStop == stopper {
+			a.streamStop = nil
+		}
+	}
+}
+
 // followUp queues a message to run only after the agent would otherwise stop.
 func (a *Agent) FollowUp(msg *Message) {
 	a.mu.Lock()
@@ -631,17 +711,24 @@ func (a *Agent) EditQueuedText(id, text string) bool {
 // RemoveQueuedMessage removes a pending message by ID. It returns false if
 // the message has already been taken or changed.
 func (a *Agent) RemoveQueuedMessage(id string) bool {
+	_, ok := a.TakeQueuedMessage(id)
+	return ok
+}
+
+// TakeQueuedMessage removes a pending message by ID and returns it. It
+// returns false if the message has already been taken or changed.
+func (a *Agent) TakeQueuedMessage(id string) (*Message, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, queue := range []*[]QueuedMessage{&a.steeringQueue, &a.followUpQueue} {
 		for i, item := range *queue {
 			if item.ID == id {
 				*queue = slices.Delete(*queue, i, i+1)
-				return true
+				return item.Message, true
 			}
 		}
 	}
-	return false
+	return nil, false
 }
 
 // CanEditText reports whether the first content block is a user prompt.
@@ -734,6 +821,7 @@ func (a *Agent) Reset() error {
 	a.state.ErrorMessage = ""
 	a.steeringQueue = nil
 	a.followUpQueue = nil
+	a.steerNow = nil
 	a.steeringPaused, a.followUpPaused = false, false
 	a.pendingCustomMessages = nil
 	return nil
@@ -787,6 +875,9 @@ func (a *Agent) FollowUpMode() QueueMode {
 // drainNext takes from the steering queue, then the follow-up queue, and
 // reports whether the messages came from steering.
 func (a *Agent) drainNext() (messages []*Message, steering bool) {
+	if messages = a.takeSteerNowLocked(); len(messages) > 0 {
+		return messages, true
+	}
 	if messages = a.drainSteering(); len(messages) > 0 {
 		return messages, true
 	}
@@ -1018,6 +1109,9 @@ func (a *Agent) createLoopConfig(skipInitialSteeringPoll bool, transform Transfo
 		Model:                 a.state.Model,
 		modelSelection:        a.modelSelection,
 		usageLimitWake:        a.usageLimitWake,
+		takeSteerNow:          a.takeSteerNow,
+		steerNowPending:       a.steerNowPending,
+		interruptible:         a.interruptible,
 		ClientFactory:         a.config.ClientFactory,
 		StreamFn:              a.config.StreamFn,
 		ConvertToLlm:          a.convertToLlm,
@@ -1048,14 +1142,19 @@ func (a *Agent) createLoopConfig(skipInitialSteeringPoll bool, transform Transfo
 		APIKey:          "",
 		MaxRetryDelayMs: a.config.MaxRetryDelayMs,
 		GetSteeringMessages: func(ctx context.Context) ([]*Message, error) {
-			if skipInitial {
-				skipInitial = false
-				return nil, nil
-			}
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			skip := skipInitial
+			skipInitial = false
+			// The regular queue waits for the next boundary so its timing doesn't change.
+			if messages := a.takeSteerNowLocked(); len(messages) > 0 {
+				return messages, nil
+			}
+			if skip {
+				return nil, nil
 			}
 			return a.drainSteering(), nil
 		},

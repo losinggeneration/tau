@@ -144,6 +144,8 @@ func (s *Server) handleCommand(ctx context.Context, cmd *Command) error {
 		return s.handleFollowUp(ctx, cmd)
 	case "edit_queued_text":
 		return s.handleEditQueuedText(ctx, cmd)
+	case "send_queued_now":
+		return s.handleSendQueuedNow(ctx, cmd)
 	case "remove_queued_message":
 		return s.handleRemoveQueuedMessage(ctx, cmd)
 	case "pause_queue":
@@ -307,9 +309,9 @@ func (s *Server) handleSendMessage(ctx context.Context, cmd *Command) error {
 		behavior = "steer"
 	}
 	switch behavior {
-	case "", "steer", "follow_up", "followUp":
+	case "", "steer", "follow_up", "followUp", "steer_now":
 	default:
-		return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("invalid streaming_behavior %q: use steer or follow_up", behavior))
+		return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("invalid streaming_behavior %q: use steer, steer_now or follow_up", behavior))
 	}
 
 	sess, err := s.draftSession(ctx, args.ExpectedSessionID)
@@ -327,6 +329,24 @@ func (s *Server) handleSendMessage(ctx context.Context, cmd *Command) error {
 		Text:          text,
 		Images:        content,
 		AttachmentIDs: attachmentIDs,
+	}
+
+	// A slash command still runs as one. With no run going, sending now is a prompt.
+	if behavior == "steer_now" {
+		behavior = "steer"
+		now, ok := sess.(sdk.SteerNower)
+		if !ok {
+			return s.sendError(cmd.ID, "invalid_args", "This session can't send a message right away.")
+		}
+		if !strings.HasPrefix(strings.TrimSpace(text), "/") {
+			delivered, err := now.SteerNow(msg)
+			if err != nil {
+				return s.sendErrorResult(cmd.ID, err)
+			}
+			if delivered {
+				return s.sendResult(cmd.ID, map[string]any{"ok": true, "disposition": "delivered"})
+			}
+		}
 	}
 
 	events, err := sess.Send(ctx, msg)
@@ -392,7 +412,8 @@ func (s *Server) streamPrompt(id string, sess sdk.Session, events <-chan sdk.Eve
 				event = withSessionStats(sess, event)
 			}
 		}
-		if event.Type == "message_start" || event.Type == "agent_end" {
+		// A message sent now that the run didn't take is back in the queue by session_end.
+		if event.Type == "message_start" || event.Type == "agent_end" || event.Type == "session_end" {
 			if err := s.publishQueueIfChanged(sess); err != nil {
 				return fmt.Errorf("emit queue update: %w", err)
 			}
@@ -1398,6 +1419,49 @@ func (s *Server) handleRemoveQueuedMessage(ctx context.Context, cmd *Command) er
 		return fmt.Errorf("emit queue update: %w", err)
 	}
 	return s.sendResult(cmd.ID, map[string]any{"ok": true})
+}
+
+// handleSendQueuedNow sends one queued message right away, or starts a run
+// with it when none is going.
+func (s *Server) handleSendQueuedNow(ctx context.Context, cmd *Command) error {
+	var args struct {
+		Session string `json:"expected_session_id"`
+		ID      string `json:"id"`
+	}
+	if err := unmarshalArgs(cmd.Args, &args); err != nil {
+		return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("read send-now arguments: %v", err))
+	}
+	if strings.TrimSpace(args.Session) == "" || strings.TrimSpace(args.ID) == "" {
+		return s.sendError(cmd.ID, "invalid_args", "Choose a queued message to send.")
+	}
+	sess, now, err := sessionAs[sdk.SteerNower](ctx, s, args.Session, "sending queued messages right away")
+	if err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	events, ok, err := now.SteerQueuedNow(ctx, args.ID)
+	if errors.Is(err, sdk.ErrSessionBusy) {
+		return s.sendError(cmd.ID, "busy", "Tau is compacting or settling the session. Try again in a moment.")
+	}
+	if err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	if !ok {
+		return s.sendError(cmd.ID, "queue_changed", "That message has already left the queue or changed. Nothing was sent.")
+	}
+	if err := s.emitQueueUpdate(sess); err != nil {
+		return fmt.Errorf("emit queue update: %w", err)
+	}
+	if events == nil {
+		return s.sendResult(cmd.ID, map[string]any{"ok": true, "disposition": "delivered"})
+	}
+	s.promptWG.Go(func() {
+		if err := s.streamPrompt(cmd.ID, sess, events); err != nil {
+			if sendErr := s.sendError(cmd.ID, "handler_error", fmt.Sprintf("handle command: %v", err)); sendErr != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "warning: send prompt error: %v\n", errors.Join(err, sendErr))
+			}
+		}
+	})
+	return nil
 }
 
 // queueCommand resolves the session and queue a queue-control command targets.

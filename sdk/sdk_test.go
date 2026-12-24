@@ -6791,6 +6791,72 @@ func TestRetryWakesRunAsleepOnUsageLimit(t *testing.T) {
 	collectSessionEvents(t, again)
 }
 
+func TestSteerNowInterruptsTheRunAndStartsIdleOnes(t *testing.T) {
+	_, spec := registerRecordingProvider(t, "reply")
+	rt, err := NewRuntime(RuntimeOptions{SessionsDir: t.TempDir(), CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: spec})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+	sess, err := rt.NewSession(testContext(t), SessionOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sess.Close(testContext(t))) })
+	var calls atomic.Int32
+	a, err := agent.New(agent.NewConfig(agent.WithModel(sess.(*agentSession).model), agent.WithClientFactory(func(*ai.Model) (ai.Client, error) {
+		return &mockClient{streamFn: func(ctx context.Context, _ *ai.Model, _ *ai.Context, handler ai.EventHandler, _ ...ai.Option) error {
+			if calls.Add(1) == 1 {
+				partial := ai.AssistantMessage{Role: "assistant", Content: []ai.ContentBlock{{Type: ai.ContentBlockText, Text: "half"}}}
+				handler(ctx, ai.Start{Partial: partial})
+				<-ctx.Done()
+				handler(ctx, ai.StreamError{Err: ctx.Err(), Msg: partial})
+				return nil
+			}
+			handler(ctx, ai.Done{Reason: ai.StopReasonStop, Message: ai.AssistantMessage{Role: "assistant", StopReason: ai.StopReasonStop, Content: []ai.ContentBlock{{Type: ai.ContentBlockText, Text: "after"}}}})
+			return nil
+		}}, nil
+	})))
+	require.NoError(t, err)
+	sess.(*agentSession).agent = a
+	now := sess.(SteerNower)
+
+	delivered, err := now.SteerNow(Message{Text: "idle"})
+	require.NoError(t, err)
+	require.False(t, delivered, "an idle session takes a prompt instead")
+
+	events, err := sess.Send(testContext(t), Message{Text: "hi"})
+	require.NoError(t, err)
+	for e := range events {
+		if e.Type == "message_start" && e.Payload.(map[string]any)["role"] == "assistant" {
+			break
+		}
+	}
+	delivered, err = now.SteerNow(Message{Text: "now"})
+	require.NoError(t, err)
+	require.True(t, delivered)
+	collectSessionEvents(t, events)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, "after", sess.(*agentSession).GetLastAssistantText())
+
+	require.NoError(t, sess.(FollowUpper).FollowUp(Message{Text: "later"}))
+	queued := sess.(QueueEditor).QueuedPrompts()
+	require.Len(t, queued, 1)
+	_, ok, err := now.SteerQueuedNow(testContext(t), "gone")
+	require.NoError(t, err)
+	require.False(t, ok)
+	events, ok, err = now.SteerQueuedNow(testContext(t), queued[0].ID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, events, "an idle session starts a run with the message")
+	collectSessionEvents(t, events)
+	assert.Equal(t, int32(3), calls.Load())
+	assert.Empty(t, sess.(QueueEditor).QueuedPrompts())
+	var users []string
+	for _, m := range sess.(FullMessageLister).GetAllMessages() {
+		if m.Role == "user" {
+			users = append(users, m.Text)
+		}
+	}
+	assert.Equal(t, []string{"hi", "now", "later"}, users)
+}
+
 func TestReloadSettingsUpdatesPoliciesWithExplicitToolSelection(t *testing.T) {
 	_, model := registerRecordingProvider(t, "reply")
 	rt, err := NewRuntime(RuntimeOptions{CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: model})

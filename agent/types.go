@@ -675,6 +675,9 @@ type AgentLoopConfig struct {
 	deferFailureEnd    bool
 	modelSelection     func() (*ai.Model, <-chan struct{})
 	usageLimitWake     func(provider string) (wake <-chan struct{}, done func())
+	takeSteerNow       func() []*Message
+	steerNowPending    func() bool
+	interruptible      func(stop context.CancelCauseFunc) (release func())
 	GetStartupMessages MessageSupplierFunc
 	// FlushContextMessages admits context-only messages after turn-end handlers.
 	FlushContextMessages  func()

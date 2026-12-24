@@ -375,6 +375,19 @@ type QueueEditor interface {
 	EditQueuedText(id, text string) bool
 }
 
+// SteerNower sends a message into the active run right away instead of at
+// the next turn boundary: a streaming reply stops and tools that haven't
+// started are skipped.
+type SteerNower interface {
+	// SteerNow reports false and sends nothing when no run is active; send
+	// msg as a prompt instead.
+	SteerNow(msg Message) (bool, error)
+	// SteerQueuedNow sends queued message id, steering or follow-up, right
+	// away. With no run active it starts one and returns its events. It
+	// reports false when the message has already left the queue.
+	SteerQueuedNow(ctx context.Context, id string) (<-chan Event, bool, error)
+}
+
 // QueueMessageRemover removes one message that has not been taken by the agent.
 type QueueMessageRemover interface {
 	RemoveQueuedMessage(id string) bool
@@ -992,6 +1005,8 @@ type agentSession struct {
 	pendingStartupCustom []*agent.Message
 	emittingSettled      bool
 	idleCustomDelivery   bool
+	// runFinishing marks a run past its last chance to take a message sent now.
+	runFinishing bool
 	// manualHistoryOperation marks admission held by Compact or Forget.
 	manualHistoryOperation bool
 	toolCompacting         bool
@@ -1920,6 +1935,12 @@ func (s *agentSession) runLocked(ctx context.Context, run func(context.Context) 
 				currentEvents = events
 			}
 			s.mu.Lock()
+			// A message sent now as the run ended goes out in a run of its own.
+			if runErr == nil && ctx.Err() == nil && !s.closed && s.agent.HasSteerNow() {
+				s.mu.Unlock()
+				run = s.agent.RunQueued
+				continue
+			}
 			if runErr != nil || len(s.deferredRuns) == 0 || s.closed || ctx.Err() != nil {
 				for _, pending := range s.deferredRuns {
 					if pending.events != nil {
@@ -1927,6 +1948,7 @@ func (s *agentSession) runLocked(ctx context.Context, run func(context.Context) 
 					}
 				}
 				s.deferredRuns = nil
+				s.runFinishing = true
 				s.mu.Unlock()
 				break
 			}
@@ -1938,6 +1960,10 @@ func (s *agentSession) runLocked(ctx context.Context, run func(context.Context) 
 				currentEvents = next.events
 			}
 			run = func(ctx context.Context) error { return s.runPreparedMessage(ctx, next.message) }
+		}
+		// After a failed or aborted run it waits at the front of the steering queue.
+		if s.agent.RequeueSteerNow() {
+			s.recordQueueUpdate()
 		}
 
 		s.emit(events, Event{
@@ -1960,6 +1986,7 @@ func (s *agentSession) runLocked(ctx context.Context, run func(context.Context) 
 			unsubscribe()
 			s.cancelFn = nil
 			s.runDone = nil
+			s.runFinishing = false
 			s.mu.Unlock()
 			break
 		}
@@ -1975,11 +2002,16 @@ func (s *agentSession) SendText(ctx context.Context, text string) (<-chan Event,
 
 func (s *agentSession) Interrupt() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cancelFn != nil {
 		s.cancelFn()
 	}
 	s.agent.Abort()
+	// The run won't take it now, so show it in the queue before the run ends.
+	requeued := s.agent.RequeueSteerNow()
+	s.mu.Unlock()
+	if requeued {
+		s.recordQueueUpdate()
+	}
 	return nil
 }
 
@@ -3632,6 +3664,55 @@ func (s *agentSession) Steer(msg Message) error {
 	}
 	s.recordQueueUpdate()
 	return nil
+}
+
+func (s *agentSession) SteerNow(msg Message) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.runTakesSteerNowLocked() {
+		return false, nil
+	}
+	prepared, err := s.prepareMessageLocked(msg)
+	if err != nil {
+		return false, err
+	}
+	s.agent.SteerNow(agentMessageFromSDK(prepared))
+	return true, nil
+}
+
+// runTakesSteerNowLocked reports whether an agent run will still take a
+// message sent now. Caller holds mu.
+func (s *agentSession) runTakesSteerNowLocked() bool {
+	return s.cancelFn != nil && !s.manualHistoryOperation && !s.idleCustomDelivery && !s.runFinishing
+}
+
+func (s *agentSession) SteerQueuedNow(ctx context.Context, id string) (<-chan Event, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, fmt.Errorf("send queued message now: %w", err)
+	}
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		s.mu.Unlock()
+		return nil, false, errors.New("send queued message now: session closed")
+	case s.cancelFn != nil && !s.runTakesSteerNowLocked(), s.cancelFn == nil && s.emittingSettled:
+		s.mu.Unlock()
+		return nil, false, ErrSessionBusy
+	}
+	msg, ok := s.agent.TakeQueuedMessage(id)
+	if !ok {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	s.agent.SteerNow(msg)
+	if s.cancelFn != nil {
+		s.mu.Unlock()
+		s.recordQueueUpdate()
+		return nil, true, nil
+	}
+	events := s.runLocked(ctx, s.agent.RunQueued)
+	s.recordQueueUpdate()
+	return events, true, nil
 }
 
 func (s *agentSession) FollowUp(msg Message) error {
