@@ -581,6 +581,14 @@ type UsageLimitWait struct {
 
 func (UsageLimitWait) isEvent() {}
 
+// UsageLimitCleared indicates Provider started a reply after a usage-limit
+// wait, so its limit has reset and other runs asleep on it can retry.
+type UsageLimitCleared struct {
+	Provider string
+}
+
+func (UsageLimitCleared) isEvent() {}
+
 // Paused indicates provider requests are held by the pause flag named Target
 // until it is removed.
 type Paused struct {
@@ -666,6 +674,7 @@ type AgentLoopConfig struct {
 	// Stateful Agent publishes the failure lifecycle after the loop returns.
 	deferFailureEnd    bool
 	modelSelection     func() (*ai.Model, <-chan struct{})
+	usageLimitWake     func(provider string) (wake <-chan struct{}, done func())
 	GetStartupMessages MessageSupplierFunc
 	// FlushContextMessages admits context-only messages after turn-end handlers.
 	FlushContextMessages  func()

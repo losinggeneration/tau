@@ -168,6 +168,8 @@ func (s *Server) handleCommand(ctx context.Context, cmd *Command) error {
 		return s.handleSetAutoRetry(ctx, cmd)
 	case "abort_retry":
 		return s.handleAbortRetry(ctx, cmd)
+	case "wake_usage_limit":
+		return s.handleWakeUsageLimit(ctx, cmd)
 	case "edit_context":
 		return s.handleEditContext(ctx, cmd)
 	case "get_messages":
@@ -438,6 +440,29 @@ func (s *Server) handleInterrupt(ctx context.Context, cmd *Command) error {
 	}
 
 	return s.sendResult(cmd.ID, map[string]any{"ok": true})
+}
+
+// handleWakeUsageLimit retries a run asleep on a provider's usage limit now.
+// The coordinator sends it when another instance got a reply from that
+// provider, so the limit has reset.
+func (s *Server) handleWakeUsageLimit(_ context.Context, cmd *Command) error {
+	var args struct {
+		Provider string `json:"provider"`
+	}
+	if err := json.Unmarshal(cmd.Args, &args); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	if args.Provider == "" {
+		return s.sendError(cmd.ID, "invalid_args", "provider required")
+	}
+	s.sessionMu.Lock()
+	current := s.session
+	s.sessionMu.Unlock()
+	var woken bool
+	if limited, ok := current.(interface{ WakeUsageLimit(string) bool }); ok {
+		woken = limited.WakeUsageLimit(args.Provider)
+	}
+	return s.sendResult(cmd.ID, map[string]any{"ok": true, "woken": woken})
 }
 
 // handleSlashCommand invokes a slash command through the command registry.

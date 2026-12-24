@@ -783,9 +783,16 @@ func runLoop(
 				emit(MessageEnd{Message: errMsg})
 				newMessages = append(newMessages, errMsg)
 
-				emit(UsageLimitWait{Provider: model.Provider, ResetsAt: resetAt})
-
-				nextModel, waitErr := waitUsageLimit(ctx, resetAt.Add(usageLimitRetryBuffer), selectedModel, config.modelSelection)
+				// Register the wake first so a retry prompted by the wait event finds it.
+				limited := model.Provider
+				var wake <-chan struct{}
+				done := func() {}
+				if config.usageLimitWake != nil {
+					wake, done = config.usageLimitWake(limited)
+				}
+				emit(UsageLimitWait{Provider: limited, ResetsAt: resetAt})
+				nextModel, waitErr := waitUsageLimit(ctx, resetAt.Add(usageLimitRetryBuffer), selectedModel, config.modelSelection, wake)
+				done()
 				if waitErr != nil {
 					return newMessages, waitErr
 				}
@@ -801,7 +808,11 @@ func runLoop(
 					clientModel = model
 				}
 
-				message, err = streamAssistantResponse(ctx, currentCtx, config, client, model, systemPrompt, opts, emit)
+				retryEmit := emit
+				if model.Provider == limited {
+					retryEmit = usageLimitClearedEmit(emit, limited)
+				}
+				message, err = streamAssistantResponse(ctx, currentCtx, config, client, model, systemPrompt, opts, retryEmit)
 			}
 			if err != nil {
 				if message != nil {
@@ -1098,7 +1109,22 @@ func sameModelSelection(a, b *ai.Model) bool {
 	return a.ID == b.ID && a.Provider == b.Provider
 }
 
-func waitUsageLimit(ctx context.Context, until time.Time, selected *ai.Model, selection func() (*ai.Model, <-chan struct{})) (*ai.Model, error) {
+// usageLimitClearedEmit reports provider's limit over when the retry starts
+// its reply, before the reply streams, so other runs needn't wait for it.
+func usageLimitClearedEmit(emit EventSink, provider string) EventSink {
+	var cleared bool
+	return func(event Event) {
+		if start, ok := event.(MessageStart); ok && !cleared && start.Message != nil && start.Message.Role == RoleAssistant && !start.Message.IsError {
+			cleared = true
+			emit(UsageLimitCleared{Provider: provider})
+		}
+		emit(event)
+	}
+}
+
+// waitUsageLimit sleeps until the limit resets, the selected model changes,
+// or wake closes.
+func waitUsageLimit(ctx context.Context, until time.Time, selected *ai.Model, selection func() (*ai.Model, <-chan struct{}), wake <-chan struct{}) (*ai.Model, error) {
 	timer := time.NewTimer(time.Until(until))
 	defer timer.Stop()
 
@@ -1118,6 +1144,17 @@ func waitUsageLimit(ctx context.Context, until time.Time, selected *ai.Model, se
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
+			return nil, nil
+		case <-wake:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// A model picked at the same moment still wins.
+			if selection != nil {
+				if current, _ := selection(); current != nil && !sameModelSelection(current, selected) {
+					return current, nil
+				}
+			}
 			return nil, nil
 		case <-changed:
 		}

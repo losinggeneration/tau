@@ -335,7 +335,7 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 						return err
 					}
 				}
-			case "ui_response", "get_ui_requests", "abort_bash":
+			case "ui_response", "get_ui_requests", "abort_bash", "wake_usage_limit":
 				w.dispatch(ctx, &cmd)
 			case "suggest_next_prompt":
 				select {
@@ -646,7 +646,7 @@ func (w *workerWriter) publishSummaryLocked(kind string, data []byte) error {
 		w.setRunLocked(coord.StateWorking, coord.StateDetail{})
 	case "session_shutdown":
 		w.setRunLocked(coord.StateAwaitingUser, coord.StateDetail{})
-	case "agent_end", "usage_limit_wait", "auto_retry_start", "paused", "message_start", "error":
+	case "agent_end", "usage_limit_wait", "usage_limit_cleared", "auto_retry_start", "paused", "message_start", "error":
 		if err := w.applyRunEventLocked(kind, data); err != nil {
 			workerLog("decode %s: %v", kind, err)
 		}
@@ -699,6 +699,8 @@ func (w *workerWriter) applyRunEventLocked(kind string, data []byte) error {
 		}
 	case "usage_limit_wait":
 		w.setRunLocked(coord.StateUsageLimited, coord.StateDetail{Provider: e.Provider, ResetsAt: e.ResetsAt})
+	case "usage_limit_cleared":
+		w.setRunLocked(coord.StateWorking, coord.StateDetail{})
 	case "auto_retry_start":
 		w.setRunLocked(coord.StateRetrying, coord.StateDetail{Attempt: e.Attempt, MaxAttempts: e.MaxAttempts})
 	case "paused":

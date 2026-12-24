@@ -967,3 +967,27 @@ func TestRPCSuggestNextPrompt(t *testing.T) {
 		})
 	}
 }
+
+type limitedSession struct {
+	*mockSession
+	woken []string
+}
+
+func (s *limitedSession) WakeUsageLimit(provider string) bool {
+	s.woken = append(s.woken, provider)
+	return provider == "codex"
+}
+
+func TestWakeUsageLimitWakesTheSessionOnThatProvider(t *testing.T) {
+	var out bytes.Buffer
+	sess := &limitedSession{mockSession: newMockSession("s", "/")}
+	s := &Server{writer: &out, session: sess}
+	wantErrorCode(t, runCommand(t, s, &out, "wake_usage_limit", `{}`), "invalid_args")
+	wantResult(t, runCommand(t, s, &out, "wake_usage_limit", `{"provider":"zai"}`), `{"ok":true,"woken":false}`)
+	wantResult(t, runCommand(t, s, &out, "wake_usage_limit", `{"provider":"codex"}`), `{"ok":true,"woken":true}`)
+	if !slices.Equal(sess.woken, []string{"zai", "codex"}) {
+		t.Fatalf("woken = %v", sess.woken)
+	}
+	plain := &Server{writer: &out, session: newMockSession("s", "/")}
+	wantResult(t, runCommand(t, plain, &out, "wake_usage_limit", `{"provider":"codex"}`), `{"ok":true,"woken":false}`)
+}

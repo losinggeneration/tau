@@ -1135,7 +1135,14 @@ func (s *agentSession) Send(ctx context.Context, msg Message) (<-chan Event, err
 	if strings.TrimSpace(msg.Text) == "/retry" {
 		if s.cancelFn != nil {
 			s.mu.Unlock()
-			return nil, ErrSessionBusy
+			// A run asleep on a usage limit retries now: the user may have
+			// reset the limit early. Its events go to the run's own stream.
+			if !s.agent.WakeUsageLimit("") {
+				return nil, ErrSessionBusy
+			}
+			events := make(chan Event)
+			close(events)
+			return events, nil
 		}
 		return s.runLocked(ctx, s.agent.Continue), nil
 	}
@@ -1169,6 +1176,12 @@ func (s *agentSession) Send(ctx context.Context, msg Message) (<-chan Event, err
 		return nil, err
 	}
 	return s.sendPreparedMessageLocked(ctx, prepared)
+}
+
+// WakeUsageLimit retries a run asleep on provider's usage limit now, or one
+// asleep on any limit when provider is empty. It reports whether one was.
+func (s *agentSession) WakeUsageLimit(provider string) bool {
+	return s.agent.WakeUsageLimit(provider)
 }
 
 // ErrSessionBusy reports a prompt sent while the session is processing.
@@ -5124,6 +5137,12 @@ func (s *agentSession) handleAgentEvent(ch chan<- Event, event agent.Event) {
 				"provider":  e.Provider,
 				"resets_at": e.ResetsAt.Format(time.RFC3339),
 			},
+		})
+	case agent.UsageLimitCleared:
+		s.emit(ch, Event{
+			Type:      "usage_limit_cleared",
+			SessionID: s.id,
+			Payload:   map[string]any{"provider": e.Provider},
 		})
 	case agent.Paused:
 		s.emit(ch, Event{

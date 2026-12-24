@@ -335,6 +335,12 @@ func TestWorkerReportsRunStateTransitions(t *testing.T) {
 			{kind: "message_start", payload: map[string]any{"role": "assistant", "message_id": "m"}, state: coord.StateWorking},
 			{kind: "agent_end", state: coord.StateAwaitingUser},
 		},
+		"a cleared usage limit is working before the reply starts": {
+			start,
+			{kind: "usage_limit_wait", payload: map[string]any{"provider": "codex", "resets_at": resets.Format(time.RFC3339)}, state: coord.StateUsageLimited, detail: coord.StateDetail{Provider: "codex", ResetsAt: resets}},
+			{kind: "usage_limit_cleared", payload: map[string]any{"provider": "codex"}, state: coord.StateWorking},
+			{kind: "message_start", payload: map[string]any{"role": "assistant", "message_id": "m"}},
+		},
 		"retry never passes through awaiting user": {
 			start, failedEnd,
 			{kind: "auto_retry_start", payload: map[string]any{"attempt": 2, "maxAttempts": 5}, state: coord.StateRetrying, detail: coord.StateDetail{Attempt: 2, MaxAttempts: 5}},

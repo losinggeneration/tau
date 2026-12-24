@@ -1481,6 +1481,58 @@ func TestSetModelWakesUsageLimitRetry(t *testing.T) {
 	}
 }
 
+func TestWakeUsageLimitRetriesNow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		a, err := New(NewConfig(WithModel(&ai.Model{ID: "m", Provider: ai.ProviderOpenAI}), WithClientFactory(func(*ai.Model) (ai.Client, error) {
+			return stubClient{stream: func(ctx context.Context, model *ai.Model, prompt *ai.Context, handler ai.EventHandler, opts ...ai.Option) error {
+				calls++
+				if calls < 3 {
+					return &ai.CodexUsageLimitError{StatusCode: 429, ResetsAt: time.Now().Add(time.Hour)}
+				}
+				reply := ai.AssistantMessage{Role: "assistant", Content: []ai.ContentBlock{{Type: ai.ContentBlockText, Text: "ok"}}}
+				handler(ctx, ai.Start{Partial: reply})
+				reply.StopReason = ai.StopReasonStop
+				handler(ctx, ai.Done{Reason: ai.StopReasonStop, Message: reply})
+				return nil
+			}}, nil
+		})))
+		require.NoError(t, err)
+		var events []string
+		a.Subscribe(func(event Event, _ <-chan struct{}) {
+			switch e := event.(type) {
+			case UsageLimitCleared:
+				events = append(events, "cleared:"+e.Provider)
+			case UsageLimitWait:
+				events = append(events, "wait")
+			case MessageStart:
+				if e.Message.Role == RoleAssistant && !e.Message.IsError {
+					events = append(events, "reply")
+				}
+			}
+		})
+		require.False(t, a.WakeUsageLimit(""), "no run is waiting")
+		done := make(chan error, 1)
+		go func() { done <- a.Prompt(t.Context(), NewUserMessage("hi")) }()
+		synctest.Wait()
+		require.False(t, a.WakeUsageLimit(ai.ProviderAnthropic), "another provider's reset must not wake it")
+		synctest.Wait()
+		require.Equal(t, 1, calls)
+
+		require.True(t, a.WakeUsageLimit(ai.ProviderOpenAI))
+		require.False(t, a.WakeUsageLimit(ai.ProviderOpenAI), "the wake is spent")
+		synctest.Wait()
+		require.Equal(t, 2, calls)
+		require.Equal(t, []string{"wait", "wait"}, events, "a retry that hits the limit again must not report it cleared")
+
+		require.True(t, a.WakeUsageLimit(""))
+		synctest.Wait()
+		require.NoError(t, <-done)
+		require.Equal(t, 3, calls)
+		require.Equal(t, []string{"wait", "wait", "cleared:" + ai.ProviderOpenAI, "reply"}, events)
+	})
+}
+
 func TestWithStreamFnOverridesClientCreation(t *testing.T) {
 	var sawStreamFn bool
 

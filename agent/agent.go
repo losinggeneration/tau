@@ -47,10 +47,13 @@ type Agent struct {
 
 	// Control
 	modelChanged chan struct{}
-	activeRun    *activeRun
-	settlingRuns map[*activeRun]struct{}
-	steeringMode QueueMode
-	followUpMode QueueMode
+	// limitWake ends the current usage-limit wait on limitProvider early.
+	limitWake     chan struct{}
+	limitProvider string
+	activeRun     *activeRun
+	settlingRuns  map[*activeRun]struct{}
+	steeringMode  QueueMode
+	followUpMode  QueueMode
 }
 
 // activeRun represents an ongoing agent run.
@@ -1014,6 +1017,7 @@ func (a *Agent) createLoopConfig(skipInitialSteeringPoll bool, transform Transfo
 		PrepareRequest:        a.prepareRequest,
 		Model:                 a.state.Model,
 		modelSelection:        a.modelSelection,
+		usageLimitWake:        a.usageLimitWake,
 		ClientFactory:         a.config.ClientFactory,
 		StreamFn:              a.config.StreamFn,
 		ConvertToLlm:          a.convertToLlm,
@@ -1205,6 +1209,36 @@ func (a *Agent) modelSelection() (*ai.Model, <-chan struct{}) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.state.Model, a.modelChanged
+}
+
+// WakeUsageLimit retries a run asleep on provider's usage limit now instead of
+// at the reported reset, for a limit reset early. An empty provider matches
+// any. It reports whether a run was asleep.
+func (a *Agent) WakeUsageLimit(provider string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.limitWake == nil || provider != "" && provider != a.limitProvider {
+		return false
+	}
+	close(a.limitWake)
+	a.limitWake, a.limitProvider = nil, ""
+	return true
+}
+
+// usageLimitWake registers a usage-limit wait on provider for WakeUsageLimit.
+// Call done when the wait is over.
+func (a *Agent) usageLimitWake(provider string) (wake <-chan struct{}, done func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ch := make(chan struct{})
+	a.limitWake, a.limitProvider = ch, provider
+	return ch, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.limitWake == ch {
+			a.limitWake, a.limitProvider = nil, ""
+		}
+	}
 }
 
 // SetTools replaces the tool list for future turns.

@@ -1756,3 +1756,58 @@ func TestUnsandboxedCoordinatorMarksEveryLaunchUnsafe(t *testing.T) {
 		t.Fatal("launch request is not marked unsafe")
 	}
 }
+
+func TestUsageLimitClearedWakesInstancesOnTheSameLimit(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	limited := func(id, state, provider string) (Instance, *fakeWorker) {
+		inst, w := h.start(c, id)
+		inst.State, inst.StateDetail = state, StateDetail{Provider: provider}
+		mustSend(t, w.link, Frame{Type: TypeRegister, ID: "register-" + id, Instance: &inst})
+		if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "register-"+id {
+			t.Fatalf("register reply = %+v", f)
+		}
+		return inst, w
+	}
+	_, source := limited("source", StateUsageLimited, "codex")
+	asleep, sleeper := limited("asleep", StateUsageLimited, "codex")
+	other, otherProvider := limited("other", StateUsageLimited, "zai")
+	idle, awake := limited("idle", StateAwaitingUser, "")
+
+	mustSend(t, source.link, Frame{Type: TypeEvent, Event: json.RawMessage(`{"provider":"codex","type":"usage_limit_cleared"}`)})
+	f := nextCommand(t, sleeper)
+	var cmd struct {
+		Type string            `json:"type"`
+		Args map[string]string `json:"args"`
+	}
+	if err := json.Unmarshal(f.Command, &cmd); err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != TypeCommand || f.InstanceID != asleep.ID || cmd.Type != "wake_usage_limit" || cmd.Args["provider"] != "codex" {
+		t.Fatalf("wake = %+v (command %s)", f, f.Command)
+	}
+	// Anything queued for the others arrives before the reply to this probe.
+	for _, w := range []struct {
+		inst Instance
+		w    *fakeWorker
+	}{{other, otherProvider}, {idle, awake}} {
+		mustSend(t, w.w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &w.inst})
+		if f := nextCommand(t, w.w); f.Type != TypeResponse || f.ID != "probe" {
+			t.Fatalf("%s got %+v, want no wake", w.inst.ID, f)
+		}
+	}
+	mustSend(t, source.link, Frame{Type: TypeRegister, ID: "probe", Instance: &Instance{ID: source.req.InstanceID, State: StateWorking}})
+	if f := nextCommand(t, source); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("source got %+v, want no wake", f)
+	}
+}
+
+// nextCommand skips heartbeats.
+func nextCommand(t *testing.T, w *fakeWorker) Frame {
+	t.Helper()
+	for {
+		if f := w.next(t); f.Type != TypePing {
+			return f
+		}
+	}
+}

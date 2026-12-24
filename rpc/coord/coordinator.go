@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -1380,6 +1381,9 @@ func (co *coordinator) handleWorker(w *worker, f Frame) {
 		// register update arrives, so its own session ID wins.
 		session := cmp.Or(f.SessionID, w.instance.SessionID)
 		co.broadcast(Frame{Type: TypeEvent, InstanceID: id, SessionID: session, Position: f.Position, Event: f.Event})
+		if provider := clearedUsageLimit(f.Event); provider != "" {
+			co.wakeUsageLimited(w, provider)
+		}
 	case TypeRegister:
 		if f.Instance == nil || f.Instance.ID != id {
 			send(w.link, Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: CodeConflict, Message: "instance mismatch"}})
@@ -1409,6 +1413,48 @@ func (co *coordinator) handleWorker(w *worker, f Frame) {
 		co.broadcast(Frame{Type: TypeEvent, InstanceID: id, SessionID: inst.SessionID, Instance: &inst})
 	default:
 		send(w.link, Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: CodeInvalidFrame, Message: "unexpected frame type"}})
+	}
+}
+
+var usageLimitClearedType = []byte(`"usage_limit_cleared"`)
+
+// clearedUsageLimit returns the provider a usage_limit_cleared event names.
+// The byte check skips decoding every other event.
+func clearedUsageLimit(event json.RawMessage) string {
+	if !bytes.Contains(event, usageLimitClearedType) {
+		return ""
+	}
+	var e struct {
+		Type     string `json:"type"`
+		Provider string `json:"provider"`
+	}
+	if err := json.Unmarshal(event, &e); err != nil || e.Type != "usage_limit_cleared" {
+		return ""
+	}
+	return e.Provider
+}
+
+// wakeUsageLimited retries the other runs asleep on provider's usage limit
+// now that from got a reply from it. A user who resets a limit early then
+// only has to retry one instance. Caller holds co.mu.
+func (co *coordinator) wakeUsageLimited(from *worker, provider string) {
+	var cmd json.RawMessage
+	for _, w := range co.workers {
+		if w == from || w.link == nil || w.instance.State != StateUsageLimited || w.instance.StateDetail.Provider != provider {
+			continue
+		}
+		if cmd == nil {
+			var err error
+			cmd, err = json.Marshal(map[string]any{"type": "wake_usage_limit", "args": map[string]string{"provider": provider}})
+			if err != nil {
+				logf("encode usage limit wake: %v", err)
+				return
+			}
+		}
+		// Nothing routes the reply, so the worker's response is dropped.
+		if err := w.link.Send(Frame{Type: TypeCommand, ID: uuid.NewString(), InstanceID: w.instance.ID, SessionID: w.instance.SessionID, Command: cmd}); err != nil {
+			logf("wake %s after %s usage limit reset: %v", w.instance.ID, provider, err)
+		}
 	}
 }
 

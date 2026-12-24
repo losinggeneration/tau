@@ -6748,6 +6748,49 @@ func TestSendRetriesTransientAssistantFailure(t *testing.T) {
 	assert.Equal(t, "recovered", resumed.(*agentSession).GetLastAssistantText())
 }
 
+func TestRetryWakesRunAsleepOnUsageLimit(t *testing.T) {
+	_, spec := registerRecordingProvider(t, "reply")
+	rt, err := NewRuntime(RuntimeOptions{SessionsDir: t.TempDir(), CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: spec})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+	sess, err := rt.NewSession(testContext(t), SessionOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sess.Close(testContext(t))) })
+	model := sess.(*agentSession).model
+	var calls atomic.Int32
+	a, err := agent.New(agent.NewConfig(agent.WithModel(model), agent.WithClientFactory(func(*ai.Model) (ai.Client, error) {
+		return &mockClient{streamFn: func(ctx context.Context, _ *ai.Model, prompt *ai.Context, handler ai.EventHandler, _ ...ai.Option) error {
+			if calls.Add(1) == 1 {
+				return &ai.CodexUsageLimitError{StatusCode: 429, ResetsAt: time.Now().Add(time.Hour)}
+			}
+			handler(ctx, ai.Done{Reason: ai.StopReasonStop, Message: ai.AssistantMessage{Role: "assistant", StopReason: ai.StopReasonStop, Content: []ai.ContentBlock{{Type: ai.ContentBlockText, Text: "recovered"}}}})
+			return nil
+		}}, nil
+	})))
+	require.NoError(t, err)
+	sess.(*agentSession).agent = a
+	events, err := sess.Send(testContext(t), Message{Text: "hi"})
+	require.NoError(t, err)
+	for e := range events {
+		if e.Type == "usage_limit_wait" {
+			break
+		}
+	}
+	retry, err := sess.Send(testContext(t), Message{Text: "/retry"})
+	require.NoError(t, err, "a retry during a usage-limit wait isn't busy")
+	_, open := <-retry
+	assert.False(t, open, "the woken run reports on its own stream")
+	rest := collectSessionEvents(t, events)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, "recovered", sess.(*agentSession).GetLastAssistantText())
+	cleared := slices.IndexFunc(rest, func(e Event) bool { return e.Type == "usage_limit_cleared" })
+	require.NotEqual(t, -1, cleared)
+	assert.Equal(t, model.Provider, rest[cleared].Payload.(map[string]any)["provider"])
+	again, err := sess.Send(testContext(t), Message{Text: "/retry"})
+	require.NoError(t, err, "an idle session still takes a retry")
+	collectSessionEvents(t, again)
+}
+
 func TestReloadSettingsUpdatesPoliciesWithExplicitToolSelection(t *testing.T) {
 	_, model := registerRecordingProvider(t, "reply")
 	rt, err := NewRuntime(RuntimeOptions{CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: model})
