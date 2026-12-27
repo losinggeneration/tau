@@ -224,14 +224,21 @@ func TestApp_BracketedPasteLifecycleRespectsDisabledOption(t *testing.T) {
 func TestApp_RawModeRestoresAfterPostEnableStartupError(t *testing.T) {
 	be := &flushFailingBackend{
 		Backend: testbackend.New(geom.Size{W: 20, H: 4}, nil),
-		failAt:  2,
+		failOn:  "\x1b]0;fail during startup\x07",
 	}
 	app, err := NewWithBackend(Opts{Root: NewText("hello"), Title: "fail during startup"}, be, nil)
 	if err != nil {
 		t.Fatalf("NewWithBackend: %v", err)
 	}
 
-	err = app.Run()
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		app.Quit()
+		t.Fatal("Run kept going; the title flush never failed startup")
+	}
 	if !errors.Is(err, errForcedFlush) {
 		t.Fatalf("Run error = %v, want %v", err, errForcedFlush)
 	}
@@ -868,10 +875,13 @@ type actionRecordingView struct {
 	called     bool
 }
 
+// flushFailingBackend fails the first flush that carries failOn. Matching
+// output rather than counting flushes keeps the target fixed when the
+// renderer adds or drops frames during Enable.
 type flushFailingBackend struct {
 	*testbackend.Backend
-	failAt  int64
-	flushes atomic.Int64
+	failOn string
+	failed atomic.Bool
 }
 
 var (
@@ -880,7 +890,7 @@ var (
 )
 
 func (b *flushFailingBackend) Flush() error {
-	if b.flushes.Add(1) == b.failAt {
+	if strings.Contains(string(b.Output()), b.failOn) && b.failed.CompareAndSwap(false, true) {
 		return errForcedFlush
 	}
 
