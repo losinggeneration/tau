@@ -33,6 +33,7 @@ import (
 	"github.com/losinggeneration/tau/ai/oauth"
 	"github.com/losinggeneration/tau/ai/store"
 	"github.com/losinggeneration/tau/commands"
+	"github.com/losinggeneration/tau/internal/testenv"
 	"github.com/losinggeneration/tau/logging"
 	"github.com/losinggeneration/tau/paths"
 	"github.com/losinggeneration/tau/ui"
@@ -45,81 +46,23 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	tmpDir, err := os.MkdirTemp("", "tau-sdk-tests-*")
+	root, err := testenv.Sandbox()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "create sdk test temp dir: %v\n", err)
+		fmt.Fprintf(os.Stderr, "sandbox sdk tests: %v\n", err)
 		os.Exit(1)
 	}
-
-	homeDir := filepath.Join(tmpDir, "home")
-	workDir := filepath.Join(tmpDir, "work")
-	sessionsDir := filepath.Join(tmpDir, "sessions")
-	if err := os.MkdirAll(homeDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "create sdk test home dir: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "create sdk test work dir: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "create sdk test sessions dir: %v\n", err)
-		os.Exit(1)
-	}
-
-	oldHome, hadHome := os.LookupEnv("HOME")
-	oldUserProfile, hadUserProfile := os.LookupEnv("USERPROFILE")
-	oldSessionDir, hadSessionDir := os.LookupEnv("TAU_SESSION_DIR")
-	oldWd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "get sdk test cwd: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := os.Setenv("HOME", homeDir); err != nil {
-		fmt.Fprintf(os.Stderr, "set sdk test HOME: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.Setenv("USERPROFILE", homeDir); err != nil {
-		fmt.Fprintf(os.Stderr, "set sdk test USERPROFILE: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.Setenv("TAU_SESSION_DIR", sessionsDir); err != nil {
+	if err := os.Setenv("TAU_SESSION_DIR", filepath.Join(root, "sessions")); err != nil {
 		fmt.Fprintf(os.Stderr, "set sdk test TAU_SESSION_DIR: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.Chdir(workDir); err != nil {
-		fmt.Fprintf(os.Stderr, "chdir sdk test work dir: %v\n", err)
 		os.Exit(1)
 	}
 
 	code := m.Run()
 
-	if err := os.Chdir(oldWd); err != nil {
-		fmt.Fprintf(os.Stderr, "restore sdk test cwd: %v\n", err)
+	if err := os.RemoveAll(root); err != nil {
+		fmt.Fprintf(os.Stderr, "remove sdk test sandbox: %v\n", err)
 		code = 1
 	}
-	restoreEnv("HOME", oldHome, hadHome)
-	restoreEnv("USERPROFILE", oldUserProfile, hadUserProfile)
-	restoreEnv("TAU_SESSION_DIR", oldSessionDir, hadSessionDir)
-	if err := os.RemoveAll(tmpDir); err != nil {
-		fmt.Fprintf(os.Stderr, "remove sdk test temp dir: %v\n", err)
-		code = 1
-	}
-
 	os.Exit(code)
-}
-
-func restoreEnv(key, value string, ok bool) {
-	var err error
-	if ok {
-		err = os.Setenv(key, value)
-	} else {
-		err = os.Unsetenv(key)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "restore %s: %v\n", key, err)
-	}
 }
 
 // resetEnvOverrideLoggedOnce resets the env-override notice gate so

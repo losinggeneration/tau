@@ -10,6 +10,7 @@ import (
 
 	"github.com/losinggeneration/tau/ai"
 	"github.com/losinggeneration/tau/ai/store"
+	"github.com/losinggeneration/tau/internal/testenv"
 	sdkpkg "github.com/losinggeneration/tau/sdk"
 	tauui "github.com/losinggeneration/tau/tui"
 )
@@ -203,7 +204,7 @@ func (f *fakeSession) Steer(msg sdkpkg.Message) error {
 var testDataRoot string
 
 func TestMain(m *testing.M) {
-	root, err := os.MkdirTemp("", "tau-tui-test-*")
+	root, err := testenv.Sandbox()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
