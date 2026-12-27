@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -596,4 +598,55 @@ func TestBashOutputStreamsBeforeResult(t *testing.T) {
 	if strings.Join(updates, "") != "\x1b[31mred\n" || len(updates) != 3 || result.Content != "red\n" {
 		t.Fatalf("updates=%q result=%q", updates, result.Content)
 	}
+}
+
+func TestDefaultShellPrefersBashThenCompatibleThenSh(t *testing.T) {
+	fakeShell := func(t *testing.T, dir, name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("TAU_SHELL wins", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeShell(t, dir, "bash")
+		t.Setenv("PATH", dir)
+		t.Setenv("TAU_SHELL", "/custom/shell")
+		if got := DefaultShell(); got != "/custom/shell" {
+			t.Fatalf("DefaultShell() = %q, want /custom/shell", got)
+		}
+	})
+
+	t.Run("bash before zsh", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeShell(t, dir, "zsh")
+		bash := fakeShell(t, dir, "bash")
+		t.Setenv("PATH", dir)
+		t.Setenv("TAU_SHELL", "")
+		if got := NewDefaultBashOps().Shell; got != bash {
+			t.Fatalf("Shell = %q, want %q", got, bash)
+		}
+	})
+
+	t.Run("zsh without bash", func(t *testing.T) {
+		dir := t.TempDir()
+		zsh := fakeShell(t, dir, "zsh")
+		fakeShell(t, dir, "ksh")
+		t.Setenv("PATH", dir)
+		t.Setenv("TAU_SHELL", "")
+		if got := DefaultShell(); got != zsh {
+			t.Fatalf("DefaultShell() = %q, want %q", got, zsh)
+		}
+	})
+
+	t.Run("sh fallback", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("TAU_SHELL", "")
+		if got := DefaultShell(); got != "/bin/sh" {
+			t.Fatalf("DefaultShell() = %q, want /bin/sh", got)
+		}
+	})
 }

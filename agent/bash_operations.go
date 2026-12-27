@@ -105,14 +105,27 @@ type DefaultBashOps struct {
 	MaxBytes int
 }
 
+// bashCompatibleShells are searched on PATH in order of preference.
+var bashCompatibleShells = []string{"bash", "zsh", "ksh"}
+
+// DefaultShell returns TAU_SHELL when set, otherwise the first of bash, zsh,
+// or ksh found on PATH, falling back to /bin/sh.
+func DefaultShell() string {
+	if s := os.Getenv("TAU_SHELL"); s != "" {
+		return s
+	}
+	for _, name := range bashCompatibleShells {
+		if path, err := exec.LookPath(name); err == nil {
+			return path
+		}
+	}
+	return "/bin/sh"
+}
+
 // NewDefaultBashOps returns a DefaultBashOps with sensible defaults.
 func NewDefaultBashOps() *DefaultBashOps {
-	shell := "/bin/sh"
-	if s := os.Getenv("TAU_SHELL"); s != "" {
-		shell = s
-	}
 	return &DefaultBashOps{
-		Shell:        shell,
+		Shell:        DefaultShell(),
 		OutputCap:    100 * 1024, // 100 KiB
 		KillGrace:    2 * time.Second,
 		StreamWindow: 100 * time.Millisecond,

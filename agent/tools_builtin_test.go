@@ -2702,3 +2702,30 @@ func TestGrepPureGoReportsInvalidRegexAndMissingRoot(t *testing.T) {
 		t.Errorf("literal grep = %+v, %v", result, err)
 	}
 }
+
+func TestBashToolDescriptionNamesShell(t *testing.T) {
+	tests := []struct {
+		shell   string
+		want    string
+		notWant string
+	}{
+		{shell: "/usr/bin/bash", want: "bash (/usr/bin/bash)", notWant: "not bash"},
+		{shell: "/usr/bin/zsh", want: "zsh (/usr/bin/zsh)", notWant: "POSIX"},
+		{shell: "/bin/sh", want: "likely POSIX compatible, but not bash compatible", notWant: "bash ("},
+	}
+	for _, tt := range tests {
+		t.Run(tt.shell, func(t *testing.T) {
+			desc := BashTool(ToolConfig{BashShell: tt.shell}).Description
+			if !strings.Contains(desc, tt.want) {
+				t.Fatalf("description %q missing %q", desc, tt.want)
+			}
+			if strings.Contains(desc, tt.notWant) {
+				t.Fatalf("description %q should not contain %q", desc, tt.notWant)
+			}
+		})
+	}
+
+	if desc := BashTool(ToolConfig{BashOps: &captureBashOps{}}).Description; desc != "Execute a shell command in the terminal" {
+		t.Fatalf("custom ops description = %q", desc)
+	}
+}

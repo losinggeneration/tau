@@ -1442,13 +1442,30 @@ func bashResultIsError(res BashResult) bool {
 	return res.ExitCode != 0 || (res.CancelReason != "" && res.CancelReason != BashCancelNone)
 }
 
+// bashToolDescription tells the model which shell runs its commands so it
+// doesn't assume bash syntax when the tool falls back to a POSIX sh.
+func bashToolDescription(shell string) string {
+	switch name := filepath.Base(shell); name {
+	case "bash":
+		return fmt.Sprintf("Execute a shell command in the terminal using bash (%s)", shell)
+	case "zsh", "ksh":
+		return fmt.Sprintf("Execute a shell command in the terminal using %s (%s). This is not bash: common bash syntax usually works, but bash-specific behavior may differ.", name, shell)
+	default:
+		return fmt.Sprintf("Execute a shell command in the terminal using %s. This shell is likely POSIX compatible, but not bash compatible: write POSIX sh and avoid bash-only syntax such as [[ ]], arrays, `source`, `function`, brace expansion, `<<<`, and `set -o pipefail`.", shell)
+	}
+}
+
 // BashTool returns a tool for executing shell commands.
 func BashTool(cfg ToolConfig) Tool {
 	ops := cfg.BashOperations()
 	_ = cfg.bashTempFile() // ensure config is consulted
+	description := "Execute a shell command in the terminal"
+	if defaultOps, ok := ops.(*DefaultBashOps); ok {
+		description = bashToolDescription(defaultOps.Shell)
+	}
 	return Tool{
 		Name:        "bash",
-		Description: "Execute a shell command in the terminal",
+		Description: description,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -2607,84 +2624,6 @@ func grepPureGo(ctx context.Context, pattern, searchPath, globPattern string, ca
 		result = result[:defaultGrepOutputCap] + fmt.Sprintf("\n... [truncated, %d bytes total]", len(result))
 	}
 	return &ToolResult{Content: result}, nil
-}
-
-// ============================================================================
-// Shell Configuration (getShellConfig equivalent)
-// ============================================================================
-
-// cachedShellConfig holds the cached shell configuration.
-var cachedShellConfig *shellConfigCache
-
-// shellConfigCache holds the cached shell and arguments.
-type shellConfigCache struct {
-	shell string
-	args  []string
-}
-
-// GetShellConfig returns the shell configuration based on platform and settings.
-// Resolution order:
-//  1. User-specified shellPath in settings (if provided)
-//  2. TAU_SHELL environment variable
-//  3. Unix: /bin/bash, then bash on PATH, then fallback to sh
-//
-// The result is cached after first call (unless settings is provided).
-func GetShellConfig(settings *ai.Settings) (shell string, args []string) {
-	// Check settings for custom shell path first
-	if settings != nil && settings.Bash.Shell != "" {
-		// Verify the shell path exists
-		if exists(settings.Bash.Shell) {
-			return settings.Bash.Shell, []string{"-c"}
-		}
-		// If shell doesn't exist, fall through to other options
-	}
-
-	// Check TAU_SHELL environment variable
-	if s := os.Getenv("TAU_SHELL"); s != "" {
-		return s, []string{"-c"}
-	}
-
-	// Check cached value (only use cache if no settings provided)
-	if cachedShellConfig != nil && settings == nil {
-		return cachedShellConfig.shell, cachedShellConfig.args
-	}
-
-	// Unix: try /bin/bash, then bash on PATH, then fallback to sh
-	if exists("/bin/bash") {
-		shell, args = "/bin/bash", []string{"-c"}
-	} else if bashOnPath := findBashOnPath(); bashOnPath != "" {
-		shell, args = bashOnPath, []string{"-c"}
-	} else {
-		shell, args = "/bin/sh", []string{"-c"}
-	}
-
-	// Cache result (only if no settings override was used)
-	if settings == nil || settings.Bash.Shell == "" {
-		cachedShellConfig = &shellConfigCache{shell: shell, args: args}
-	}
-
-	return shell, args
-}
-
-// findBashOnPath searches for bash executable on PATH using exec.LookPath.
-// Returns empty string if not found.
-func findBashOnPath() string {
-	path, err := exec.LookPath("bash")
-	if err != nil {
-		return ""
-	}
-	return path
-}
-
-// GetShellEnv returns the environment for shell commands.
-func GetShellEnv() []string {
-	return os.Environ()
-}
-
-// exists checks if a file exists at the given path.
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 // GenerateTempFilePath generates a unique temp file path for bash output.
