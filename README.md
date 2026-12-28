@@ -188,6 +188,10 @@ the extra roots synced with it, and nothing the directory's contents name.
 A `.git` file that points at another directory is ignored there, and so is
 an entry under `.tau` or `.git` that is a link out of the directory.
 
+A synced directory can't be inside another one. Sync refuses a project that
+lies inside a directory it already syncs into on the node, or that holds
+one.
+
 Each project has a sync configuration per machine,
 `sync/<slug>.<hash>` in `~/.config/tau-sandbox/`. The slug is the name of the
 project's bind list, and the hash is the first 8 hex digits of the SHA-256 of
