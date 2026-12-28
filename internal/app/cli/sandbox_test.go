@@ -296,6 +296,81 @@ func TestSandboxMountsPolicyDir(t *testing.T) {
 	}
 }
 
+func TestSandboxMountsGrantedRoots(t *testing.T) {
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Setenv("TAU_SKILLS_DIR", "")
+	t.Setenv("TAU_PROMPTS_DIR", "")
+	t.Setenv("TAU_THEMES_DIR", "")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+	cfg := filepath.Join(base, "cfg")
+	policy := filepath.Join(base, "policy")
+	project := filepath.Join(base, "app")
+	other := filepath.Join(base, "other")
+	lib := filepath.Join(base, "lib")
+	missing := filepath.Join(base, "missing")
+	nested := filepath.Join(base, "my", "app")
+	flat := filepath.Join(base, "my-app")
+	for _, dir := range []string{cfg, policy, filepath.Join(project, ".git"), filepath.Join(other, ".git"), filepath.Join(flat, ".git"), lib} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	require.NoError(t, writeGrants(policy, project, []string{lib, missing}))
+	require.NoError(t, writeGrants(policy, nested, []string{lib}))
+	mounts := func(t *testing.T, cwd, policyDir string) (sandbox.Mounts, error) {
+		t.Helper()
+		m, _, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
+			cfgDir: cfg, sessionDir: filepath.Join(base, "sessions"), cwd: cwd, home: filepath.Join(base, "home"), policyDir: policyDir,
+		})
+		return m, err
+	}
+
+	got, err := mounts(t, project, policy)
+	require.NoError(t, err)
+	assert.Contains(t, got.ReadOnly, lib, "a granted root isn't readable")
+	assert.NotContains(t, got.ReadWrite, lib, "a granted root is writable")
+	assert.NotContains(t, got.ReadOnly, missing, "a granted root that doesn't exist was mounted")
+
+	got, err = mounts(t, other, policy)
+	require.NoError(t, err)
+	assert.NotContains(t, got.ReadOnly, lib, "another project got the granted root")
+
+	got, err = mounts(t, flat, policy)
+	require.NoError(t, err)
+	assert.NotContains(t, got.ReadOnly, lib, "a project got the roots granted to another with the same key")
+
+	got, err = mounts(t, project, "")
+	require.NoError(t, err)
+	assert.NotContains(t, got.ReadOnly, lib, "grants were read without a policy directory")
+
+	require.NoError(t, os.Chmod(grantsPath(policy, project), 0o620))
+	_, err = mounts(t, project, policy)
+	require.ErrorContains(t, err, "must not be able to write", "an unsafe grants file was skipped instead of refused")
+}
+
+func TestSandboxMountsWithoutGrants(t *testing.T) {
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Setenv("TAU_SKILLS_DIR", "")
+	t.Setenv("TAU_PROMPTS_DIR", "")
+	t.Setenv("TAU_THEMES_DIR", "")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+	cfg := filepath.Join(base, "cfg")
+	policy := filepath.Join(base, "policy")
+	project := filepath.Join(base, "app")
+	for _, dir := range []string{cfg, policy, filepath.Join(project, ".git")} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	require.NoError(t, os.Chmod(policy, 0o770))
+
+	_, tree, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
+		cfgDir: cfg, sessionDir: filepath.Join(base, "sessions"), cwd: project, home: filepath.Join(base, "home"), policyDir: policy,
+	})
+	require.NoError(t, err, "a policy directory without grants stopped the launch")
+	assert.Equal(t, project, tree.root)
+}
+
 // mountIndex returns the index of flag followed by path in argv, or -1.
 func mountIndex(argv []string, flag, path string) int {
 	for i := 0; i+1 < len(argv); i++ {

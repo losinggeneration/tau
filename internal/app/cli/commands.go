@@ -408,7 +408,12 @@ var nodeCmd = &cli.Command{
 		~/.config/tau-sandbox. Agents in the sandbox can't change the list:
 		Tau keeps that directory out of the sandbox, and mounts it read-only
 		when your project directory contains it. A running daemon picks up
-		changes within a few seconds.`,
+		changes within a few seconds.
+
+		'tau node sync build' makes the project's directory on build match
+		this working tree, uncommitted work included, and 'tau node fetch
+		build' brings back what changed there as a git ref. The daemon runs
+		both over SSH. 'tau node config' shows what a sync sends.`,
 	Commands: []*cli.Command{
 		{
 			Name:      "add",
@@ -444,6 +449,68 @@ var nodeCmd = &cli.Command{
 				work there. It never starts a coordinator.`,
 			Flags:  []cli.Flag{&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"}},
 			Action: runNodeStatus,
+		},
+		{
+			Name:      "sync",
+			Usage:     "Make the project's directory on a node match this working tree",
+			ArgsUsage: "<node>",
+			Description: `Send the project's git working tree to the same path on the node:
+				committed files, uncommitted changes, and untracked files git doesn't
+				ignore, plus the included paths and extra roots from 'tau node config'.
+				The project is the git work tree containing the current directory, or
+				--project. On the node it arrives with every change unstaged.
+
+				The node's directory must be new, empty, or one Tau synced before.
+				Changes made there since the last sync are saved first; get them with
+				'tau node fetch'. A sync is refused while an instance on the node runs
+				in that directory. The local daemon runs the sync; it must be running.`,
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
+				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
+			},
+			Action: runNodeSync,
+		},
+		{
+			Name:      "fetch",
+			Usage:     "Bring a node's changes to the project back as a git ref",
+			ArgsUsage: "<node>",
+			Description: `Fetch what changed in the project's directory on the node since the
+				last sync into this repository as refs/tau/<node>/<snapshot>, and print
+				the git commands that show and apply it. It never changes the working
+				tree, the index, branches, or HEAD.`,
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
+				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
+			},
+			Action: runNodeFetch,
+		},
+		{
+			Name:  "config",
+			Usage: "Show or edit what tau node sync sends for a project",
+			Description: `Each project has a sync configuration in ~/.config/tau-sandbox/sync,
+				named like its bind list. Each line is one of:
+
+				  include PATH   also send PATH, which git ignores, relative to the project
+				  root PATH      also sync PATH, another checkout the project builds against
+
+				A root is an absolute path or starts with ~/. A root's own included
+				paths come along; its roots don't. Lines starting with # are comments.
+				Agents in the sandbox can't change the file, and nothing in a project
+				can supply it. --edit opens it in $VISUAL or $EDITOR, creating it first.`,
+			Flags: []cli.Flag{
+				&cli.BoolFlag{Name: "edit", Usage: "Open the sync configuration in $VISUAL or $EDITOR, creating it if needed"},
+				&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
+			},
+			Action: runNodeConfig,
+		},
+		{
+			Name:   "mirror",
+			Usage:  "Receive a project sync on standard input and output, for another node's daemon",
+			Hidden: true,
+			Flags: []cli.Flag{
+				&cli.BoolFlag{Name: "stdio", Usage: "Required: speak the sync protocol on standard input and output"},
+			},
+			Action: runNodeMirror,
 		},
 	},
 }

@@ -95,6 +95,16 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe")}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
 	}
+	// A daemon inside a sandbox can't run ssh for the sync or reach the
+	// projects' other checkouts, so it doesn't offer sync.
+	if !alreadySandboxed(cmd) {
+		syncer, err := newProjectSyncer(sandbox.Dir, dialMirror)
+		if err != nil {
+			slog.Warn("project sync disabled", "error", err)
+		} else {
+			opts = append(opts, coord.WithProjectSync(syncer.syncProject))
+		}
+	}
 	if !cmd.Bool("restore-instances") {
 		opts = append(opts, coord.WithoutInstanceRestore())
 	}

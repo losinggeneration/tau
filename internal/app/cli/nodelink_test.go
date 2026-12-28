@@ -338,7 +338,7 @@ func TestDaemonLinkRefusesClientHello(t *testing.T) {
 }
 
 func TestSSHArgs(t *testing.T) {
-	args := sshArgs("user@build", "")
+	args := sshArgs("user@build", remoteLinkCommand(""))
 	assert.Equal(t, []string{
 		"-T",
 		"-o", "BatchMode=yes",
@@ -371,6 +371,26 @@ func TestRemoteLinkCommand(t *testing.T) {
 		{"$(reboot); tau", `'$(reboot); tau' daemon link --peer`},
 	} {
 		assert.Equal(t, tc.want, remoteLinkCommand(tc.command), "command %q", tc.command)
+	}
+}
+
+func TestMirrorSessionSSHArgs(t *testing.T) {
+	for _, command := range []string{"", "/opt/tau/bin/tau", "~/.local/bin/tau", "/opt/my tau/it's tau"} {
+		link := sshArgs("user@build", remoteLinkCommand(command))
+		mirror := sshArgs("user@build", remoteMirrorCommand(command))
+		require.Len(t, mirror, len(link), "command %q", command)
+		last := len(link) - 1
+		assert.Equal(t, link[:last], mirror[:last], "only the remote command may differ for %q", command)
+		assert.Equal(t, remoteMirrorCommand(command), mirror[last])
+	}
+	for _, tc := range []struct{ command, want string }{
+		{"", `'tau' node mirror --stdio`},
+		{"/opt/tau/bin/tau", `'/opt/tau/bin/tau' node mirror --stdio`},
+		{"/opt/my tau/it's tau", `'/opt/my tau/it'\''s tau' node mirror --stdio`},
+		{"~/.local/bin/tau", `~/'.local/bin/tau' node mirror --stdio`},
+		{"$(reboot); tau", `'$(reboot); tau' node mirror --stdio`},
+	} {
+		assert.Equal(t, tc.want, remoteMirrorCommand(tc.command), "command %q", tc.command)
 	}
 }
 

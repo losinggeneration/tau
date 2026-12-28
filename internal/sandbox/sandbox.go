@@ -83,15 +83,21 @@ func Launcher(dir string) ([]string, error) {
 	return []string{path}, nil
 }
 
+// ProjectKey names a project directory's files in the policy directory, the
+// way the default launcher expects: the path without its leading "/", with
+// every other "/" replaced by "-".
+func ProjectKey(project string) string {
+	return strings.ReplaceAll(strings.TrimPrefix(project, "/"), "/", "-")
+}
+
 // BindsFile returns the bind list for a project directory, or the list every
-// project shares when project is empty. A project's file is named like the
-// default launcher expects: the path without its leading "/", with every
-// other "/" replaced by "-".
+// project shares when project is empty. A project's file is named by
+// ProjectKey.
 func BindsFile(dir, project string) string {
 	if project == "" {
 		return filepath.Join(dir, commonName)
 	}
-	return filepath.Join(dir, "projects", strings.ReplaceAll(strings.TrimPrefix(project, "/"), "/", "-"))
+	return filepath.Join(dir, "projects", ProjectKey(project))
 }
 
 // CreateBinds creates BindsFile(dir, project) with a short header unless it

@@ -218,19 +218,25 @@ func (s *nodeStore) stat() (os.FileInfo, bool, error) {
 // checkDir reports whether the policy directory exists. It refuses a
 // directory that a symlink or another user could redirect.
 func (s *nodeStore) checkDir() (bool, error) {
-	info, err := os.Lstat(s.dir)
+	return checkPrivateDir(s.dir, "node configuration directory")
+}
+
+// checkPrivateDir reports whether dir exists. It refuses a directory that a
+// symlink or another user could redirect. label names dir in errors.
+func checkPrivateDir(dir, label string) (bool, error) {
+	info, err := os.Lstat(dir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return false, nil
 	case err != nil:
-		return false, fmt.Errorf("inspect node configuration directory: %w", err)
+		return false, fmt.Errorf("inspect %s: %w", label, err)
 	case info.Mode()&os.ModeSymlink != 0:
-		return false, fmt.Errorf("node configuration directory %s is a symbolic link; it must be a real directory", s.dir)
+		return false, fmt.Errorf("%s %s is a symbolic link; it must be a real directory", label, dir)
 	case !info.IsDir():
-		return false, fmt.Errorf("node configuration directory %s is not a directory", s.dir)
+		return false, fmt.Errorf("%s %s is not a directory", label, dir)
 	}
-	if err := checkUserWritableOnly(s.dir, info); err != nil {
-		return false, fmt.Errorf("node configuration directory: %w", err)
+	if err := checkUserWritableOnly(dir, info); err != nil {
+		return false, fmt.Errorf("%s: %w", label, err)
 	}
 	return true, nil
 }
@@ -251,51 +257,63 @@ func checkUserWritableOnly(path string, info os.FileInfo) error {
 // read returns the stored nodes and the metadata of the file it parsed. A
 // missing file is an empty list with no metadata. The daemon acts on this
 // file, so it must be a regular file only the current user can change.
-func (s *nodeStore) read() (_ []nodeConfig, _ os.FileInfo, err error) {
+func (s *nodeStore) read() ([]nodeConfig, os.FileInfo, error) {
 	exists, err := s.checkDir()
 	if err != nil || !exists {
 		return nil, nil, err
 	}
-	// O_NONBLOCK keeps a FIFO from blocking the open. The type is checked on
-	// the opened descriptor, so nothing can be swapped in after the check.
-	file, err := os.OpenFile(s.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil, nil, nil
-	case errors.Is(err, syscall.ELOOP):
-		return nil, nil, fmt.Errorf("node configuration %s is a symbolic link; it must be a regular file", s.path)
-	case err != nil:
-		return nil, nil, fmt.Errorf("open node configuration: %w", err)
-	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close node configuration: %w", closeErr))
-		}
-	}()
-	// The path may have been replaced since the caller's stat, so the cached
-	// metadata must describe the file actually parsed.
-	info, err := file.Stat()
-	if err != nil {
-		return nil, nil, fmt.Errorf("inspect node configuration: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("node configuration %s is not a regular file", s.path)
-	}
-	if err := checkUserWritableOnly(s.path, info); err != nil {
-		return nil, nil, fmt.Errorf("node configuration: %w", err)
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxNodeFileBytes+1))
-	if err != nil {
-		return nil, nil, fmt.Errorf("read node configuration: %w", err)
-	}
-	if len(data) > maxNodeFileBytes {
-		return nil, nil, fmt.Errorf("node configuration %s is larger than %d bytes", s.path, maxNodeFileBytes)
+	data, info, err := readPrivateFile(s.path, "node configuration", maxNodeFileBytes)
+	if err != nil || info == nil {
+		return nil, nil, err
 	}
 	nodes, err := decodeNodes(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("node configuration %s: %w", s.path, err)
 	}
 	return nodes, info, nil
+}
+
+// readPrivateFile reads path, which must be a regular file of at most limit
+// bytes that only the current user can change, and returns its contents and
+// the metadata of the file it read. A missing file returns no metadata.
+// label names the file in errors.
+func readPrivateFile(path, label string, limit int64) (_ []byte, _ os.FileInfo, err error) {
+	// O_NONBLOCK keeps a FIFO from blocking the open. The type is checked on
+	// the opened descriptor, so nothing can be swapped in after the check.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, nil
+	case errors.Is(err, syscall.ELOOP):
+		return nil, nil, fmt.Errorf("%s %s is a symbolic link; it must be a regular file", label, path)
+	case err != nil:
+		return nil, nil, fmt.Errorf("open %s: %w", label, err)
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", label, closeErr))
+		}
+	}()
+	// The path may have been replaced since the caller's stat, so the
+	// returned metadata must describe the file actually read.
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, fmt.Errorf("inspect %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s %s is not a regular file", label, path)
+	}
+	if err := checkUserWritableOnly(path, info); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", label, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, nil, fmt.Errorf("%s %s is larger than %d bytes", label, path, limit)
+	}
+	return data, info, nil
 }
 
 func decodeNodes(data []byte) ([]nodeConfig, error) {
@@ -351,12 +369,19 @@ func validateNodes(nodes []nodeConfig) error {
 	return nil
 }
 
-func validateNode(n nodeConfig) error {
-	if !nodeNamePattern.MatchString(n.Name) {
-		return fmt.Errorf("node name %q must be up to 63 lowercase letters, digits, '.', '_', or '-', starting with a letter or digit", n.Name)
+func validateNodeName(name string) error {
+	if !nodeNamePattern.MatchString(name) {
+		return fmt.Errorf("node name %q must be up to 63 lowercase letters, digits, '.', '_', or '-', starting with a letter or digit", name)
 	}
-	if n.Name == "local" {
+	if name == "local" {
 		return errors.New(`node name "local" is reserved for this machine`)
+	}
+	return nil
+}
+
+func validateNode(n nodeConfig) error {
+	if err := validateNodeName(n.Name); err != nil {
+		return err
 	}
 	switch d := n.Destination; {
 	case d == "":
@@ -465,12 +490,9 @@ func runNodeStatus(ctx context.Context, cmd *cli.Command) error {
 func writeNodeStatus(ctx context.Context, w io.Writer, path string, now time.Time) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, nodeStatusTimeout)
 	defer cancel()
-	c, err := rpcclient.NewCoordinatedClient(ctx, path)
+	c, err := dialCoordinator(ctx, path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-			return cli.Exit("The coordinator isn't running. Start it with: tau daemon", ExitSubsystemError)
-		}
-		return cli.Exit(fmt.Sprintf("connect to the coordinator: %v", err), ExitSubsystemError)
+		return err
 	}
 	defer func() {
 		if closeErr := c.Close(); closeErr != nil {
@@ -486,6 +508,19 @@ func writeNodeStatus(ctx context.Context, w io.Writer, path string, now time.Tim
 	}
 	writeNodes(w, nodes, now)
 	return nil
+}
+
+// dialCoordinator connects to the coordinator's client socket at path. It
+// never starts a coordinator, and returns errors ready for the command line.
+func dialCoordinator(ctx context.Context, path string) (*rpcclient.CoordinatedClient, error) {
+	c, err := rpcclient.NewCoordinatedClient(ctx, path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, cli.Exit("The coordinator isn't running. Start it with: tau daemon", ExitSubsystemError)
+		}
+		return nil, cli.Exit(fmt.Sprintf("connect to the coordinator: %v", err), ExitSubsystemError)
+	}
+	return c, nil
 }
 
 // writeNodes prints one block per node, this machine first.

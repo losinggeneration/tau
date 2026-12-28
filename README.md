@@ -112,6 +112,60 @@ command in `~/.ssh/authorized_keys`, such as
 That key can then only connect as a peer, which lets the origin see this
 node's status and nothing else: no instances, no shell, no forwarding.
 
+## Syncing projects
+
+`tau node sync` makes the project's directory on a node match your working
+tree here, and `tau node fetch` brings back what changed there:
+
+```
+tau node sync build
+tau node fetch build
+```
+
+The project is the git work tree containing the current directory, or
+`--project`. It lands at the same path on the node. Sync sends tracked files
+with your uncommitted changes and untracked files git doesn't ignore, on top
+of the current commit and branch. It doesn't send ignored files or anything
+outside the work tree unless the project's sync configuration asks for
+them. On the node every uncommitted change arrives
+unstaged, whatever you had staged here.
+
+The local daemon runs the sync over the same SSH setup as the node link, so
+`tau daemon` has to be running on both machines. The node refuses a sync
+while one of its instances works in that directory, and refuses a target
+directory that exists, isn't empty, and wasn't created by a sync. Changes
+made on the node since the last sync are saved before they're replaced, and
+the sync tells you so.
+
+`tau node fetch` brings the node's changes back as a ref,
+`refs/tau/<node>/<snapshot>`, and prints the `git diff` that shows them and
+the `git restore` that applies them. It never touches your working tree,
+index, branches, or `HEAD`.
+
+Each project has a sync configuration per machine, `sync/<slug>` in
+`~/.config/tau-sandbox/`, named like the project's bind list. It takes two
+directives, one per line:
+
+```
+# Lines starting with # are comments.
+include .env
+include testdata/large
+root ~/src/shared-lib
+```
+
+`include` sends a path git ignores, relative to the project. `root` syncs
+another checkout the project builds against, given as an absolute path or
+one starting with `~/`. A root brings its own `include` lines but not its
+roots. On the node, agents sandboxed for the project can read its roots and
+nothing else new. `tau node config` shows the file that applies and what it
+says, and `tau node config --edit` opens it. Like the node list, agents in
+the sandbox can't change it, and nothing inside a project can supply or
+override it.
+
+Sync refuses projects it can't reproduce faithfully: submodules, files that
+use large-file storage or another git filter, shallow clones, and sparse
+checkouts.
+
 ## Packages
 
 tau can install skills, prompts, themes, and extensions:

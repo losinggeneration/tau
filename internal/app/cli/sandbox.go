@@ -127,6 +127,11 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 		}
 	}
 	if target.policyDir != "" {
+		granted, err := grantedRoots(target.policyDir, project)
+		if err != nil {
+			return mounts, tree, err
+		}
+		mounts.ReadOnly = append(mounts.ReadOnly, granted...)
 		protected, err := policyMounts(target.policyDir, mounts.ReadWrite)
 		if err != nil {
 			return mounts, tree, err
@@ -143,6 +148,22 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 	mounts.ReadOnly = slices.Compact(mounts.ReadOnly)
 	mounts.ReadWrite = slices.Compact(mounts.ReadWrite)
 	return mounts, tree, nil
+}
+
+// grantedRoots returns the extra roots a sync granted project that exist as
+// directories on this machine.
+func grantedRoots(policyDir, project string) ([]string, error) {
+	roots, err := readGrants(policyDir, project)
+	if err != nil {
+		return nil, fmt.Errorf("read the extra roots synced with %s: %w", project, err)
+	}
+	var existing []string
+	for _, root := range roots {
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			existing = append(existing, root)
+		}
+	}
+	return existing, nil
 }
 
 // policyMounts returns the read-only binds that keep policyDir unwritable

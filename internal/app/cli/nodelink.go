@@ -216,12 +216,12 @@ const (
 	msgIncompatible      = "The node's link command failed. If the node's Tau is older than this one, update it. Otherwise see this machine's daemon log."
 )
 
-// sshArgs returns the ssh arguments that run the node's link command. Host
-// key checking and authentication come from the user's OpenSSH
-// configuration; BatchMode makes any prompt fail instead. The link never
-// forwards the agent, X11 or ports, even when the user's configuration
+// sshArgs returns the ssh arguments that run remote, a command line for the
+// node's shell. Host key checking and authentication come from the user's
+// OpenSSH configuration; BatchMode makes any prompt fail instead. A session
+// never forwards the agent, X11 or ports, even when the user's configuration
 // enables them for the host.
-func sshArgs(destination, command string) []string {
+func sshArgs(destination, remote string) []string {
 	return []string{
 		"-T",
 		"-o", "BatchMode=yes",
@@ -231,13 +231,25 @@ func sshArgs(destination, command string) []string {
 		"-o", "ForwardAgent=no",
 		"-o", "ForwardX11=no",
 		"-o", "ClearAllForwardings=yes",
-		"--", destination, remoteLinkCommand(command),
+		"--", destination, remote,
 	}
 }
 
-// remoteLinkCommand is the command line the node's shell runs.
+// remoteTauCommand is the command line the node's shell runs for a Tau
+// subcommand. command is the node's configured Tau; args must be words that
+// need no quoting.
+func remoteTauCommand(command string, args ...string) string {
+	return strings.Join(append([]string{shellQuotePath(cmp.Or(command, "tau"))}, args...), " ")
+}
+
+// remoteLinkCommand runs the node's end of a peer link.
 func remoteLinkCommand(command string) string {
-	return shellQuotePath(cmp.Or(command, "tau")) + " daemon link --peer"
+	return remoteTauCommand(command, "daemon", "link", "--peer")
+}
+
+// remoteMirrorCommand runs the node's end of a project sync.
+func remoteMirrorCommand(command string) string {
+	return remoteTauCommand(command, "node", "mirror", "--stdio")
 }
 
 // sshEnvironment returns ssh's environment: env without the WebSocket
@@ -351,6 +363,27 @@ func singleLine(s string) string {
 // and output. It satisfies coord.PeerDialFunc. ssh outlives ctx, which ends
 // when the dial returns; closing the connection stops it.
 func dialNode(ctx context.Context, peer coord.Peer) (net.Conn, error) {
+	c, err := startNodeSession(ctx, peer, remoteLinkCommand(peer.Command))
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// dialMirror runs the node's end of a project sync over ssh and returns a
+// connection over its standard input and output. Closing it stops ssh.
+func dialMirror(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error) {
+	c, err := startNodeSession(ctx, peer, remoteMirrorCommand(peer.Command))
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// startNodeSession runs ssh to peer with remote as the node's command line.
+// A failure to start, or a stream that ends before the node answers, is a
+// *coord.PeerDialError whose message is safe to show any client.
+func startNodeSession(ctx context.Context, peer coord.Peer, remote string) (*sshConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -363,7 +396,7 @@ func dialNode(ctx context.Context, peer coord.Peer) (net.Conn, error) {
 		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart, fmt.Sprintf("create socket pair: %v", err))
 	}
 	stderr := &tailBuffer{}
-	child := exec.Command(sshPath, sshArgs(peer.Destination, peer.Command)...)
+	child := exec.Command(sshPath, sshArgs(peer.Destination, remote)...)
 	child.Stdin, child.Stdout, child.Stderr = childEnd, childEnd, stderr
 	child.Env = sshEnvironment(os.Environ())
 	// Its own session keeps terminal signals sent to the daemon from reaching
@@ -381,7 +414,7 @@ func dialNode(ctx context.Context, peer coord.Peer) (net.Conn, error) {
 		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart, failure.Error())
 	}
 	if closeErr != nil {
-		slog.Warn("node link: close the child's socket", "node", peer.Name, "error", closeErr)
+		slog.Warn("node session: close the child's socket", "node", peer.Name, "error", closeErr)
 	}
 	// As a session leader ssh's process group ID is its PID.
 	group := child.Process.Pid

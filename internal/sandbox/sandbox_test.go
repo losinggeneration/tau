@@ -83,6 +83,13 @@ func TestBindsFile(t *testing.T) {
 	require.Contains(t, string(defaultScript), "projects/"+filepath.Base(got), "the launcher documents a different file name")
 }
 
+func TestProjectKey(t *testing.T) {
+	require.Equal(t, "home-me-src-app", ProjectKey("/home/me/src/app"))
+	for _, project := range []string{"/home/me/src/app", "/srv/my project", "/a-b/c"} {
+		require.Equal(t, filepath.Join("/cfg", "projects", ProjectKey(project)), BindsFile("/cfg", project))
+	}
+}
+
 func TestCreateBinds(t *testing.T) {
 	for _, tc := range []struct {
 		name, project, existing, want string
