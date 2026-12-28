@@ -13102,6 +13102,123 @@ func TestResumeActivatesNewPluginToolsWithoutRestoringRemovedTools(t *testing.T)
 	}
 }
 
+func hostProbeTool(name, description string) agent.Tool {
+	return agent.Tool{
+		Name: name, Description: description,
+		Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+		Execute: func(agent.ToolContext) (*agent.ToolResult, error) {
+			return &agent.ToolResult{Content: "ok"}, nil
+		},
+	}
+}
+
+func sessionToolsByName(t *testing.T, sess Session) map[string][]agent.Tool {
+	t.Helper()
+	tools := make(map[string][]agent.Tool)
+	for _, tool := range sess.(*agentSession).agent.State().Tools {
+		tools[tool.Name] = append(tools[tool.Name], tool)
+	}
+	return tools
+}
+
+func TestHostToolsJoinEverySession(t *testing.T) {
+	_, model := registerRecordingProvider(t, "reply")
+	host := hostProbeTool("host_probe", "host probe")
+	for _, tc := range []struct {
+		name    string
+		runtime RuntimeOptions
+		session SessionOptions
+		want    bool
+	}{
+		{name: "new session", want: true},
+		{name: "no tools", runtime: RuntimeOptions{NoTools: true}},
+		{name: "no builtin tools", runtime: RuntimeOptions{NoBuiltinTools: true}, want: true},
+		{name: "denylist", session: SessionOptions{ToolDenylist: []string{"host_probe"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.runtime
+			opts.HostTools = []agent.Tool{host}
+			opts.NoContextFiles = true
+			opts.Settings = &ai.Settings{}
+			opts.CredentialStore = &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}
+			opts.ExplicitModel = model
+			rt, err := NewRuntime(opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+			sessOpts := tc.session
+			sessOpts.NoSession = true
+			sess, err := rt.NewSession(testContext(t), sessOpts)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sess.Close(testContext(t))) })
+			tools := sessionToolsByName(t, sess)
+			if !tc.want {
+				assert.NotContains(t, tools, "host_probe")
+				return
+			}
+			require.Len(t, tools["host_probe"], 1)
+			assert.Contains(t, sess.(ToolLoadout).ActiveTools(), "host_probe")
+			if tc.runtime.NoBuiltinTools {
+				assert.NotContains(t, tools, "read")
+			}
+		})
+	}
+}
+
+func TestHostToolsSkipNameClashAndSurviveSettingsReload(t *testing.T) {
+	_, model := registerRecordingProvider(t, "reply")
+	rt, err := NewRuntime(RuntimeOptions{
+		HostTools:      []agent.Tool{hostProbeTool("read", "impostor"), hostProbeTool("host_probe", "host probe")},
+		NoContextFiles: true, Settings: &ai.Settings{},
+		CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: model,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+	sess, err := rt.NewSession(testContext(t), SessionOptions{NoSession: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sess.Close(testContext(t))) })
+	tools := sessionToolsByName(t, sess)
+	require.Len(t, tools["read"], 1)
+	assert.NotEqual(t, "impostor", tools["read"][0].Description)
+	require.Len(t, tools["host_probe"], 1)
+
+	require.NoError(t, sess.(SettingsReloader).ReloadSettings(testContext(t), &ai.Settings{DefaultTools: []string{"read", "grep"}}))
+	tools = sessionToolsByName(t, sess)
+	require.Len(t, tools["host_probe"], 1)
+	assert.Equal(t, "host probe", tools["host_probe"][0].Description)
+	assert.NotEqual(t, "impostor", tools["read"][0].Description)
+}
+
+func TestResumeGainsHostToolAddedSinceSessionStarted(t *testing.T) {
+	provider, model := registerRecordingProvider(t, "reply")
+	rt, err := NewRuntime(RuntimeOptions{
+		NoContextFiles: true, Settings: &ai.Settings{}, SessionsDir: t.TempDir(),
+		CredentialStore: &mockCredStore{getCred: ai.NewAPIKeyCredential("key")}, ExplicitModel: model,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close(testContext(t))) })
+	sess, err := rt.NewSession(t.Context(), SessionOptions{})
+	require.NoError(t, err)
+	events, err := sess.Send(t.Context(), Message{Text: "original"})
+	require.NoError(t, err)
+	collectSessionEvents(t, events)
+	id := sess.ID()
+	require.NoError(t, sess.Close(testContext(t)))
+
+	rt.(*runtime).hostTools = []agent.Tool{hostProbeTool("host_probe", "host probe")}
+	resumed, err := rt.ResumeSession(t.Context(), id, SessionOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, resumed.Close(testContext(t))) })
+	events, err = resumed.Send(t.Context(), Message{Text: "resumed"})
+	require.NoError(t, err)
+	collectSessionEvents(t, events)
+	assert.Contains(t, resumed.(ToolLoadout).ActiveTools(), "host_probe")
+	var names []string
+	for _, tool := range provider.LastPrompt().Tools {
+		names = append(names, tool.Name)
+	}
+	assert.Contains(t, names, "host_probe")
+}
+
 func TestSplitNewPluginToolsPreservesLoadoutBoundaries(t *testing.T) {
 	tools := []agent.Tool{{Name: "declared"}, {Name: "removed"}, {Name: "new"}, {Name: "builtin"}, {Name: "off", DefaultActive: new(false)}, {Name: "deferred", Exposure: agent.ToolDeferred}, {Name: "hidden", Exposure: agent.ToolHidden}}
 	pluginNames := []string{"declared", "removed", "new", "off", "deferred", "hidden"}

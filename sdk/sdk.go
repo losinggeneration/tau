@@ -809,6 +809,10 @@ type RuntimeOptions struct {
 	NoTools bool
 	// NoBuiltinTools disables only built-in tools (grep, find, ls).
 	NoBuiltinTools bool
+	// HostTools are tools the embedding program adds to every session.
+	// NoTools removes them; NoBuiltinTools doesn't. A host tool named like a
+	// built-in or plugin tool in the session is skipped.
+	HostTools []agent.Tool
 
 	// NoContextFiles disables AGENTS.md/CLAUDE.md discovery.
 	NoContextFiles bool
@@ -1051,6 +1055,8 @@ type agentSession struct {
 	// toolAllowlist restricts the session's tool set (CLI --tools/-t). Empty means "no filter."
 	toolAllowlist   []string
 	pluginToolNames []string
+	// hostToolNames are the runtime's host tools this session registered.
+	hostToolNames []string
 	// pluginToggles holds session-scoped /plugins choices.
 	pluginToggles    ai.Toggles
 	defaultToolNames []string
@@ -3435,7 +3441,7 @@ func (s *agentSession) reloadSettingsLocked(settings *ai.Settings) error {
 	if !s.runtime.noTools && !s.runtime.noBuiltinTools {
 		tools := s.agent.State().Tools
 		for _, builtin := range agent.BuiltInToolsWithConfig(buildToolConfig(settings)) {
-			if slices.Contains(s.pluginToolNames, builtin.Name) {
+			if slices.Contains(s.pluginToolNames, builtin.Name) || slices.Contains(s.hostToolNames, builtin.Name) {
 				continue
 			}
 			if index := slices.IndexFunc(tools, func(tool agent.Tool) bool { return tool.Name == builtin.Name }); index >= 0 {
@@ -5687,6 +5693,8 @@ type runtime struct {
 	noTools bool
 	// noBuiltinTools disables only built-in tools (grep, find, ls, read, write, edit, bash).
 	noBuiltinTools bool
+	// hostTools are added to every session unless noTools is set.
+	hostTools []agent.Tool
 	// noContextFiles disables AGENTS.md/CLAUDE.md discovery.
 	noContextFiles  bool
 	contextFilesDir string
@@ -5854,6 +5862,7 @@ func NewRuntime(opts RuntimeOptions) (Runtime, error) {
 		telemetry:        opts.Telemetry,
 		noTools:          opts.NoTools,
 		noBuiltinTools:   opts.NoBuiltinTools,
+		hostTools:        slices.Clone(opts.HostTools),
 		noContextFiles:   opts.NoContextFiles,
 		contextFilesDir:  opts.ContextFilesDir,
 		noEnvCredentials: opts.IgnoreEnv,
@@ -6663,6 +6672,18 @@ func (r *runtime) NewSession(ctx context.Context, opts SessionOptions) (ret Sess
 		}
 	}
 
+	var hostToolNames []string
+	if !r.noTools {
+		for _, tool := range r.hostTools {
+			if slices.ContainsFunc(agentCfg.Tools, func(existing agent.Tool) bool { return existing.Name == tool.Name }) {
+				r.logger.Warn("skipping host tool that shares a name with another tool", "tool", tool.Name)
+				continue
+			}
+			agentCfg.Tools = append(agentCfg.Tools, tool)
+			hostToolNames = append(hostToolNames, tool.Name)
+		}
+	}
+
 	agentCfg.Tools = selectSessionTools(agentCfg.Tools, opts.ToolAllowlist, opts.ToolDenylist)
 
 	// Load session history if resuming or forking
@@ -6870,10 +6891,12 @@ agentCreation:
 	// Add previously unseen plugin defaults through the registry delta path so
 	// resumed declaration history keeps explicit removals and loaded tools.
 	var addedPluginTools []agent.Tool
-	if r.pluginManager != nil && !r.noTools {
-		var pluginNames []string
-		for _, tool := range r.pluginManager.Tools() {
-			pluginNames = append(pluginNames, tool.Name)
+	if !r.noTools && (r.pluginManager != nil || len(hostToolNames) > 0) {
+		pluginNames := slices.Clone(hostToolNames)
+		if r.pluginManager != nil {
+			for _, tool := range r.pluginManager.Tools() {
+				pluginNames = append(pluginNames, tool.Name)
+			}
 		}
 		agentCfg.Tools, addedPluginTools = splitNewPluginTools(agentCfg.Tools, agentCfg.InitialMessages, pluginNames)
 	}
@@ -7046,6 +7069,7 @@ agentCreation:
 		systemPromptOverride:        opts.SystemPrompt,
 		appendSystemPrompts:         slices.Clone(opts.AppendSystemPrompts),
 		toolAllowlist:               slices.Clone(opts.ToolAllowlist),
+		hostToolNames:               hostToolNames,
 		defaultToolNames:            resolveDefaultToolSelection(settings),
 		toolDenylist:                slices.Clone(opts.ToolDenylist),
 		approveProjectFiles:         opts.ApproveProjectFiles,
