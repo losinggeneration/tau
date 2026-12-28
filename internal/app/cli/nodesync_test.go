@@ -418,8 +418,10 @@ func TestWriteFetchReport(t *testing.T) {
   refs/tau/build/20261228T064512Z-576ecf0c
 See what build changed after the sync it was captured from:
   git diff refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c
-Apply those changes here; git marks conflicts with your own edits:
-  git diff refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git apply --3way
+Apply those changes to your working tree:
+  git diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git apply
+If git says the patch does not apply, your edits overlap build's. Commit yours, then merge:
+  git diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git apply --3way
 Dropped old snapshot 20261220T101500Z-0a1b2c3d
 `, out.String())
 	assert.NotContains(t, out.String(), "git restore", "the hint overwrites local edits")

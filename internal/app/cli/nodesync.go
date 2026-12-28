@@ -423,8 +423,10 @@ func writeFetchReport(w io.Writer, node, project string, report coord.SyncReport
 		writeLine(w, "  %s\n", ref)
 		writeLine(w, "See what %s changed after the sync it was captured from:\n", node)
 		writeLine(w, "  git diff %s^ %s\n", ref, ref)
-		writeLine(w, "Apply those changes here; git marks conflicts with your own edits:\n")
-		writeLine(w, "  git diff %s^ %s | git apply --3way\n", ref, ref)
+		writeLine(w, "Apply those changes to your working tree:\n")
+		writeLine(w, "  git diff --binary %s^ %s | git apply\n", ref, ref)
+		writeLine(w, "If git says the patch does not apply, your edits overlap %s's. Commit yours, then merge:\n", node)
+		writeLine(w, "  git diff --binary %s^ %s | git apply --3way\n", ref, ref)
 	}
 	writeDropped(w, "Dropped old snapshot %s\n", root.Dropped)
 }

@@ -148,12 +148,15 @@ It prints how to see and apply what the node changed:
 
 ```
 git diff R^ R
-git diff R^ R | git apply --3way
+git diff --binary R^ R | git apply
+git diff --binary R^ R | git apply --3way
 ```
 
 where `R` is the ref. The first shows what changed on the node after the sync
 the snapshot was captured from. The second applies those changes to your
-working tree, and git marks any conflicts with your own edits. Fetch never
+working tree, uncommitted edits of your own included, and changes nothing
+when an edit of yours overlaps one of the node's. For that case, commit your
+work and run the third, which merges and marks the conflicts. Fetch never
 touches your working tree, index, branches, or `HEAD`.
 
 Commits an agent makes on a node stay on the node. A fetch brings back the
