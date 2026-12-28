@@ -397,6 +397,7 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 		return cmd.waitEnded()
 	}
 	var (
+		pushed Peer
 		report *SyncReport
 		e      *Error
 	)
@@ -413,7 +414,7 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 			return cmd.waitEnded()
 		}
 	} else {
-		report, e = co.syncRemote(cmd)
+		pushed, report, e = co.syncRemote(cmd)
 	}
 	if cmd.wait.Err() != nil {
 		return cmd.waitEnded()
@@ -422,6 +423,11 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 		return cmd.failed(e), true
 	}
 	peer, e := co.remotePeer(cmd)
+	// The command runs only where the push went. A node an agent may no
+	// longer use is refused as such, so the agent learns nothing more.
+	if !cmd.run.NoSync && (e == nil || cmd.worker == nil) && !peer.sameLink(pushed) {
+		e = nodeReconfigured(cmd.node, "nothing was run")
+	}
 	if e != nil {
 		return cmd.failed(e), true
 	}
@@ -432,24 +438,25 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || len(dir) > maxTextBytes {
 		return cmd.failed(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s has no clean absolute directory for this project", cmd.node))}), true
 	}
-	link, e := co.dialRemote(cmd, peer)
+	link, transport, e := co.dialRemote(cmd, peer)
 	if cmd.wait.Err() != nil {
 		if link != nil {
-			closeRemoteLink(cmd.node, link)
+			closeRemoteLink(cmd.node, link, transport)
 		}
 		return cmd.waitEnded()
 	}
 	if e != nil {
 		return cmd.failed(e), true
 	}
-	return co.relayRemote(cmd, link, dir, report)
+	return co.relayRemote(cmd, link, transport, dir, report)
 }
 
 // syncRemote waits until nothing else runs in cmd's directory, then pushes
-// it to the node. A command that synced is counted among the directory's
-// commands before anything else can sync it. A wait that ended returns
-// neither a report nor an error.
-func (co *coordinator) syncRemote(cmd *remoteCommand) (*SyncReport, *Error) {
+// it to the node, and returns the node's configuration the push used. A
+// command that synced is counted among the directory's commands before
+// anything else can sync it. A wait that ended returns neither a report
+// nor an error.
+func (co *coordinator) syncRemote(cmd *remoteCommand) (Peer, *SyncReport, *Error) {
 	key := gateKey(cmd.node, cmd.dir)
 	var refused *Error
 	if err := co.awaitGate(cmd.wait, func() bool {
@@ -464,7 +471,7 @@ func (co *coordinator) syncRemote(cmd *remoteCommand) (*SyncReport, *Error) {
 		sendOwnLocked(cmd, CommandUpdate{Stage: CommandSyncing})
 		return true
 	}); err != nil || refused != nil {
-		return nil, refused
+		return Peer{}, nil, refused
 	}
 	peer, e := co.remotePeer(cmd)
 	var report *SyncReport
@@ -480,7 +487,7 @@ func (co *coordinator) syncRemote(cmd *remoteCommand) (*SyncReport, *Error) {
 		co.gate.enterCommand(key)
 		cmd.entered = true
 	}
-	return report, e
+	return peer, report, e
 }
 
 // remotePeer returns cmd's node as configured now, which may have changed
@@ -497,8 +504,11 @@ func (co *coordinator) remotePeer(cmd *remoteCommand) (Peer, *Error) {
 }
 
 // dialRemote opens a connection of cmd's own to the node and handshakes as
-// a peer that may run commands there.
-func (co *coordinator) dialRemote(cmd *remoteCommand, peer Peer) (*Link, *Error) {
+// a peer that may run commands there. Frames for the link are sent under
+// co.mu, and a send that fails the link closes its transport, so the
+// transport's close finishes in the background; closeRemoteLink waits for
+// it.
+func (co *coordinator) dialRemote(cmd *remoteCommand, peer Peer) (*Link, *backgroundClose, *Error) {
 	ctx, cancel := context.WithTimeout(cmd.wait, co.peerTiming.dial)
 	conn, err := co.peerDial(ctx, peer)
 	cancel()
@@ -509,9 +519,10 @@ func (co *coordinator) dialRemote(cmd *remoteCommand, peer Peer) (*Link, *Error)
 		if conn != nil {
 			err = errors.Join(err, conn.Close())
 		}
-		return nil, nodeLinkError(cmd.node, fmt.Errorf("%w: %w", errPeerDial, err))
+		return nil, nil, nodeLinkError(cmd.node, fmt.Errorf("%w: %w", errPeerDial, err))
 	}
-	link := NewLink(conn)
+	transport := newBackgroundClose(conn)
+	link := NewLink(transport)
 	ctx, cancel = context.WithTimeout(cmd.wait, co.peerTiming.handshake)
 	welcome, err := link.handshake(ctx, Frame{Role: RolePeer}, co.peerTiming.handshake)
 	cancel()
@@ -524,10 +535,10 @@ func (co *coordinator) dialRemote(cmd *remoteCommand, peer Peer) (*Link, *Error)
 			"Tau on node %s doesn't run remote commands; update it, and run its daemon with the sandbox", cmd.node))}
 	}
 	if e != nil {
-		closeRemoteLink(cmd.node, link)
-		return nil, e
+		closeRemoteLink(cmd.node, link, transport)
+		return nil, nil, e
 	}
-	return link, nil
+	return link, transport, nil
 }
 
 // nodeLinkError reports a failed connection to a node with the detail
@@ -540,16 +551,22 @@ func nodeLinkError(name string, err error) *Error {
 	return &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s is %s: %s", name, state, detail))}
 }
 
-func closeRemoteLink(name string, link *Link) {
+// closeRemoteLink closes a command's link and waits for its transport to
+// finish closing. It must run off co.mu.
+func closeRemoteLink(name string, link *Link, transport *backgroundClose) {
 	link.fail(net.ErrClosed)
 	if err := link.Close(); err != nil {
 		logf("node %.64q command link: %v", name, err)
 	}
+	if err := transport.wait(); err != nil && !errors.Is(err, net.ErrClosed) {
+		logf("node %.64q command link: close: %v", name, err)
+	}
 }
 
 // relayRemote starts cmd on the node and relays it until the node answers,
-// the connection fails, or the command must be given up. It closes link.
-func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, report *SyncReport) (Frame, bool) {
+// the connection fails, or the command must be given up. It closes link
+// and waits for transport to close.
+func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, transport *backgroundClose, dir string, report *SyncReport) (Frame, bool) {
 	stop := context.AfterFunc(cmd.ctx, func() { link.fail(context.Cause(cmd.ctx)) })
 	defer stop()
 	nodeID := uuid.NewString()
@@ -621,7 +638,7 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 		giveUp.Stop()
 	}
 	elapsed := time.Since(start).Milliseconds()
-	closeRemoteLink(cmd.node, link)
+	closeRemoteLink(cmd.node, link, transport)
 	if !over {
 		// Nothing follows the reply: the reader has stopped forwarding.
 		<-ended

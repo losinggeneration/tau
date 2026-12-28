@@ -448,7 +448,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	// stopped and before the node's state changes.
 	var route *instanceRoute
 	if slices.Contains(welcome.Operations, TypeWatchInstances) {
-		route = newInstanceRoute(l.peer.Name, link, welcome.Generation)
+		route = newInstanceRoute(l.peer, link, welcome.Generation)
 		route.nodeStart = slices.Contains(welcome.Operations, OperationNodeStart)
 		defer m.co.closeNodeRoute(route)
 	}

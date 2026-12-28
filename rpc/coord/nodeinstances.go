@@ -49,10 +49,12 @@ type lostStart struct {
 }
 
 // instanceRoute is a node's long-lived link while it carries instance
-// traffic. name, link, generation, nodeStart and done never change once the
-// route opens; the other fields are guarded by co.mu.
+// traffic. name, peer, link, generation, nodeStart and done never change
+// once the route opens; the other fields are guarded by co.mu.
 type instanceRoute struct {
 	name string
+	// peer is the configuration the link was dialed with.
+	peer Peer
 	link *Link
 	// generation is the node coordinator's generation from its welcome.
 	generation string
@@ -74,9 +76,9 @@ type instanceRoute struct {
 	ignored map[string]struct{}
 }
 
-func newInstanceRoute(name string, link *Link, generation string) *instanceRoute {
+func newInstanceRoute(peer Peer, link *Link, generation string) *instanceRoute {
 	return &instanceRoute{
-		name: name, link: link, generation: generation, done: make(chan struct{}),
+		name: peer.Name, peer: peer, link: link, generation: generation, done: make(chan struct{}),
 		requests: make(map[string]*nodeRequest), ignored: make(map[string]struct{}),
 	}
 }
@@ -133,6 +135,20 @@ func nodeNotFound() *Error {
 
 func nodeLinkLost(name string) *Error {
 	return &Error{Code: CodeNodeLinkLost, Message: fmt.Sprintf("link to node %s was lost; the instance may still be running", name)}
+}
+
+// nodeReconfigured refuses a start or a command that syncs first once the
+// node's endpoint changed under it. nothing says what wasn't done.
+func nodeReconfigured(name, nothing string) *Error {
+	return &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s was reconfigured during the sync; %s", name, nothing))}
+}
+
+// endpointChanged reports whether the node named name is no longer
+// configured with the endpoint a push went to, or r, its route when it has
+// one, was dialed with another endpoint. It requires co.peers.
+func (co *coordinator) endpointChanged(name string, pushed Peer, r *instanceRoute) bool {
+	now, _, ok := co.peers.lookup(name)
+	return !ok || !now.sameLink(pushed) || (r != nil && !r.peer.sameLink(pushed))
 }
 
 func missingFrom(name string) *Error {
@@ -395,7 +411,7 @@ func (co *coordinator) nodeFrame(r *instanceRoute, f Frame) {
 // after the usual backoff.
 func (co *coordinator) applyListing(r *instanceRoute, f Frame) {
 	if f.Error != nil {
-		logf("node %.64q refused to list its instances: %v", r.name, f.Error)
+		logf("node %.64q refused to list its instances: %s", r.name, flatten(f.Error.Error(), maxPeerDiagnosticBytes))
 		r.link.fail(fmt.Errorf("node refused to list its instances: %w", f.Error))
 		return
 	}
@@ -993,7 +1009,10 @@ func pathWithin(path, dir string) bool {
 // gate entry and its launch request ID in progress until the node answers
 // it or the link is lost, so a start waiting behind it in the directory
 // can join the instance it starts. A start that joins an instance by the
-// time it gets through the gate is relayed without a push.
+// time it gets through the gate is relayed without a push, and one whose
+// node has no route then, or another endpoint than when the start arrived,
+// is refused without one. A start that pushed is relayed only to the
+// endpoint the push went to.
 func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncRequest) {
 	key := gateKey(f.Node, f.CWD)
 	var (
@@ -1005,7 +1024,11 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 			return false
 		}
 		switch r := co.nodeRoutes[f.Node]; {
-		case r != nil && !r.listed:
+		case co.endpointChanged(f.Node, req.Peer, r):
+			refused = nodeReconfigured(f.Node, "nothing was synced or started")
+		case r == nil:
+			refused = nodeUnreachable(f.Node)
+		case !r.listed:
 			refused = instancesNotListed(f.Node)
 		case co.joinsNodeInstance(f.Node, target, f.RequestID):
 			joined = true
@@ -1047,6 +1070,8 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 	if e == nil {
 		r, lost := co.nodeRouteFor(c, f.Node)
 		switch {
+		case entered && co.endpointChanged(f.Node, req.Peer, r):
+			e = nodeReconfigured(f.Node, "nothing was started")
 		case lost != nil && entered:
 			e = &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s became unreachable after the sync; nothing was started", f.Node))}
 		case lost != nil:
@@ -1100,7 +1125,11 @@ func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest
 		}
 		send(w.client.link, out)
 	}
-	co.forgetLostStart(r.name, rq.launchID)
+	// The node may answer a retry inconclusively; the next retry is then
+	// still relayed without a push.
+	if f.Error == nil || (f.Error.Code != CodeOutcomeUnknown && f.Error.Code != CodeBusy) {
+		co.forgetLostStart(r.name, rq.launchID)
+	}
 	co.releaseStart(rq)
 }
 

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -777,6 +778,97 @@ func TestRemoteCommandSyncFailure(t *testing.T) {
 		t.Fatalf("node dialed %d times after a failed sync", n-dials)
 	}
 	noFakeCalls(t, r.calls)
+}
+
+func TestRemoteCommandRefusedWhenTheNodeIsReconfiguredDuringTheSync(t *testing.T) {
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run())
+	rq.send(remoteFrame("s", "n64", "/work/a", "make"))
+	rq.stage("s", CommandSyncing, 0)
+	call := nextCall(t, r.syncs)
+	if call.req.Peer != remotePeers[0] {
+		t.Fatalf("sync request = %+v, want %+v", call.req, remotePeers[0])
+	}
+	dials := r.nodeDials.Load()
+	r.config.edit("n64", func(p *Peer) { p.Destination = "n64.elsewhere" })
+	// The origin redials the node only after it took the new configuration.
+	deadline := time.Now().Add(testTimeout)
+	for r.nodeDials.Load() == dials {
+		if time.Now().After(deadline) {
+			t.Fatal("the origin never relinked to the reconfigured node")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	call.finish(SyncReport{}, nil)
+	wantMessage(t, rq.read(), "s", CodeUnavailable, "node n64 was reconfigured during the sync; nothing was run")
+	noFakeCalls(t, r.calls)
+}
+
+func TestFailingCommandLinkDoesNotWaitForItsTransport(t *testing.T) {
+	r := newRemoteRig(t)
+	closes := make(chan struct{}, 8)
+	release := make(chan struct{})
+	var (
+		releaseOnce sync.Once
+		stuck       atomic.Bool
+	)
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		conn, err := r.dial(ctx, p)
+		if err != nil || p.Name != "script" || !stuck.Load() {
+			return conn, err
+		}
+		return &stuckCloseConn{Conn: conn, closes: closes, release: release}, nil
+	}
+	coordinators := make(chan *coordinator, 1)
+	r.origin = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "origin"}), WithPeers(r.config.list, dial), fastPeers(),
+		func(co *coordinator) { coordinators <- co })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	co := <-coordinators
+	c, _ := r.origin.client()
+	awaitRemoteNodes(t, c)
+
+	// Only the command's own connection blocks in Close.
+	stuck.Store(true)
+	rq := asClient(t, c)
+	rq.send(noSyncFrame("c", "script", "/work/a", "make"))
+	r.nextSession()
+	var link *Link
+	co.mu.Lock()
+	for _, cl := range co.clients {
+		if cmd := cl.remoteCommands["c"]; cmd != nil {
+			link = cmd.nodeLink
+		}
+	}
+	co.mu.Unlock()
+	if link == nil {
+		t.Fatal("the command has no link to the node")
+	}
+
+	failed := make(chan struct{})
+	go func() {
+		defer close(failed)
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		link.fail(ErrSlowConsumer)
+	}()
+	select {
+	case <-failed:
+	case <-time.After(testTimeout):
+		t.Fatal("failing the command's link under the coordinator's lock waited for its transport to close")
+	}
+	select {
+	case <-closes:
+	case <-time.After(testTimeout):
+		t.Fatal("the command's link never closed its transport")
+	}
+	other, _ := r.origin.client()
+	if list := request(t, other, Frame{Type: TypeListInstances, ID: "list"}); list.ID != "list" || list.Error != nil {
+		t.Fatalf("list while the transport closes = %+v (error %v)", list, list.Error)
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	wantInterrupted(t, rq.read(), "c", InterruptLinkLost)
 }
 
 func TestRemoteCommandDialFailures(t *testing.T) {
