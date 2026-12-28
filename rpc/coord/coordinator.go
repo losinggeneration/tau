@@ -123,6 +123,9 @@ type coordinator struct {
 	projectSync ProjectSyncFunc
 	syncTimeout time.Duration
 
+	nodeCommand NodeCommandFunc
+	nodeDir     func(Peer, string) string
+
 	buildMu          sync.Mutex
 	mu               sync.Mutex
 	launchBuild      string
@@ -132,8 +135,12 @@ type coordinator struct {
 	startingIDs      map[string]struct{}
 	startingSessions map[string]struct{}
 	restarts         map[string]restartWatch // by session ID
-	// syncing holds the node and directory of each running sync.
-	syncing map[string]struct{}
+	// gate keeps syncs and commands in one directory on one node apart.
+	gate projectGate
+	// nodeQueues holds the commands relayed to each node, by node name.
+	nodeQueues map[string]*nodeQueue
+	// runningCommands counts the commands running here for peers.
+	runningCommands int
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
@@ -156,6 +163,15 @@ type client struct {
 	instanceRename  bool
 	instanceBuild   bool
 	replacements    bool
+	// commands holds the commands a peer runs here, by request ID.
+	commands map[string]*peerCommand
+	// lastPong is when a peer running commands last answered a ping.
+	lastPong time.Time
+	// heartbeat marks a running heartbeat for a peer's commands.
+	heartbeat bool
+	// remoteCommands holds the commands relayed to nodes for this client, by
+	// request ID.
+	remoteCommands map[string]*remoteCommand
 }
 
 // pendingRef locates an in-flight client request. An empty routeID marks a
@@ -193,6 +209,11 @@ type worker struct {
 	epoch        string
 	receiptID    string
 	lastPong     time.Time
+	// remoteCommands holds the commands relayed to nodes for this link, by
+	// request ID. commandCtx ends with the link.
+	remoteCommands map[string]*remoteCommand
+	commandCtx     context.Context
+	endCommands    context.CancelFunc
 }
 
 type pendingLaunch struct {
@@ -317,7 +338,6 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		startingIDs:      make(map[string]struct{}),
 		startingSessions: make(map[string]struct{}),
 		restarts:         make(map[string]restartWatch),
-		syncing:          make(map[string]struct{}),
 		syncTimeout:      syncTimeout,
 		directoryReads:   make(chan struct{}, maxDirectoryReads),
 		peerTiming:       defaultPeerTiming(),
@@ -484,6 +504,9 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 	if !c.peer && co.projectSync != nil && co.peers != nil {
 		ops = append(ops, TypeSyncProject)
 	}
+	if (c.peer && co.nodeCommand != nil) || (!c.peer && co.peers != nil) {
+		ops = append(ops, TypeRunCommand)
+	}
 	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})
 	co.mu.Unlock()
 	defer co.dropClient(c)
@@ -494,7 +517,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 			return
 		}
 		if c.peer && f.Type != TypeListNodes {
-			replyError(c, f, CodeUnauthorized, "not available to peers")
+			co.handlePeer(c, f)
 			continue
 		}
 		if f.Type == TypeSessionDirectory {
@@ -511,6 +534,14 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		}
 		if f.Type == TypeSyncProject {
 			co.syncProject(c, f)
+			continue
+		}
+		if f.Type == TypeRunCommand {
+			co.runRemoteCommand(c, f)
+			continue
+		}
+		if f.Type == TypeCancelCommand || f.Type == TypeCommandAck {
+			co.controlRemote(c, f)
 			continue
 		}
 		if c.instanceBuild && (f.Type == TypeListInstances || f.Type == TypeWatchInstances) {
@@ -629,7 +660,11 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 	}
 	co.workers[record.ID] = w
 	co.recordRunning(w)
-	send(link, Frame{Type: TypeWelcome, Version: Version, Role: RoleWorker, Generation: co.generation, InstanceID: record.ID, Instance: &record, Operations: []string{TypeCommand, TypeRegister, TypeEvent, TypeResponse}, Limits: protocolLimits()})
+	ops := []string{TypeCommand, TypeRegister, TypeEvent, TypeResponse}
+	if co.peers != nil {
+		ops = append(ops, TypeRunCommand)
+	}
+	send(link, Frame{Type: TypeWelcome, Version: Version, Role: RoleWorker, Generation: co.generation, InstanceID: record.ID, Instance: &record, Operations: ops, Limits: protocolLimits()})
 	co.broadcast(Frame{Type: TypeInstanceUpdate, InstanceID: record.ID, SessionID: record.SessionID, Instance: &record})
 	co.announceReplacement(w)
 	if pl != nil {
@@ -670,6 +705,10 @@ func (co *coordinator) dropClient(c *client) {
 func (co *coordinator) dropWorker(w *worker) {
 	co.mu.Lock()
 	defer co.mu.Unlock()
+	// A worker's commands belong to the link they arrived on.
+	if w.endCommands != nil {
+		w.endCommands()
+	}
 	id := w.instance.ID
 	if co.workers[id] != w {
 		return
@@ -1517,6 +1556,12 @@ func (co *coordinator) handleWorker(w *worker, f Frame) {
 		if provider := clearedUsageLimit(f.Event); provider != "" {
 			co.wakeUsageLimited(w, provider)
 		}
+	case TypeRunCommand:
+		if e := co.startRemoteLocked(f, nil, w); e != nil {
+			send(w.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e})
+		}
+	case TypeCancelCommand, TypeCommandAck:
+		controlRemoteLocked(w.remoteCommands[f.ID], f)
 	case TypeRegister:
 		if f.Instance == nil || f.Instance.ID != id {
 			send(w.link, Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: CodeConflict, Message: "instance mismatch"}})

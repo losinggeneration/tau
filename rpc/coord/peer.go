@@ -46,11 +46,21 @@ const maxPeerDiagnosticBytes = 512
 
 // Peer is one configured node. Destination and Command are opaque to the
 // coordinator; it hands them to the dial function and redials when either
-// changes.
+// changes. The other fields don't affect the link.
 type Peer struct {
 	Name        string
 	Destination string
 	Command     string
+	// AgentCommands allows agents on this machine to run commands on the node.
+	AgentCommands bool
+	// MaxCommands bounds the commands this machine runs on the node at once.
+	// Zero or less means one.
+	MaxCommands int
+}
+
+// sameLink reports whether p and q describe the same link to a node.
+func (p Peer) sameLink(q Peer) bool {
+	return p.Name == q.Name && p.Destination == q.Destination && p.Command == q.Command
 }
 
 // PeerListFunc returns the configured nodes. The coordinator calls it at
@@ -183,7 +193,10 @@ type peerManager struct {
 }
 
 type peerLink struct {
+	// peer is what the link was dialed with, and config the node's current
+	// configuration, guarded by peerManager.mu.
 	peer     Peer
+	config   Peer
 	cancel   context.CancelFunc
 	node     Node        // guarded by peerManager.mu
 	reported peerOutcome // owned by runPeer
@@ -250,17 +263,20 @@ func (m *peerManager) reconcile(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, l := range m.links {
-		if p, ok := want[name]; !ok || p != l.peer {
+		p, ok := want[name]
+		if !ok || !p.sameLink(l.peer) {
 			l.cancel()
 			delete(m.links, name)
+			continue
 		}
+		l.config = p
 	}
 	for _, name := range order {
 		if _, ok := m.links[name]; ok {
 			continue
 		}
 		peerCtx, cancel := context.WithCancel(ctx)
-		l := &peerLink{peer: want[name], cancel: cancel, node: Node{Name: name, State: NodeConnecting}}
+		l := &peerLink{peer: want[name], config: want[name], cancel: cancel, node: Node{Name: name, State: NodeConnecting}}
 		m.links[name] = l
 		m.co.wg.Go(func() { m.runPeer(peerCtx, l) })
 	}
@@ -287,7 +303,7 @@ func (m *peerManager) lookup(name string) (Peer, Node, bool) {
 	if l == nil {
 		return Peer{}, Node{}, false
 	}
-	return l.peer, l.node, true
+	return l.config, l.node, true
 }
 
 // runPeer links to one node until ctx ends, redialing with capped,

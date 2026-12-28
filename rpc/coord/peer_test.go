@@ -25,6 +25,28 @@ func staticPeers(peers ...Peer) PeerListFunc {
 	return func() ([]Peer, error) { return peers, nil }
 }
 
+// peerConfig is a configured node list a test can change.
+type peerConfig struct {
+	mu    sync.Mutex
+	peers []Peer
+}
+
+func (p *peerConfig) list() ([]Peer, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.peers), nil
+}
+
+func (p *peerConfig) edit(name string, change func(*Peer)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.peers {
+		if p.peers[i].Name == name {
+			change(&p.peers[i])
+		}
+	}
+}
+
 // testPeerTiming shortens every peer interval so failures surface in
 // milliseconds.
 func testPeerTiming() peerTiming {
@@ -434,6 +456,42 @@ func TestPeerLookup(t *testing.T) {
 	}
 	if peer, node, ok := m.lookup("missing"); ok || peer != (Peer{}) || node != (Node{}) {
 		t.Fatalf("lookup(missing) = %+v, %+v, %v; want nothing", peer, node, ok)
+	}
+}
+
+func TestPeerCommandSettingsKeepLink(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	config := &peerConfig{peers: []Peer{{Name: "remote", Destination: "remote.example", Command: "tau"}}}
+	dials := make(chan time.Time, 16)
+	dial := recordDials(pipeDialer(nodeTarget(Node{NodeID: "target", Local: true}, new(atomic.Bool))), dials)
+	co := &coordinator{ctx: ctx, peerList: config.list, peerDial: dial, peerTiming: testPeerTiming()}
+	m := newPeerManager(co)
+	m.logf = new(logRecorder).logf
+	t.Cleanup(func() {
+		cancel()
+		co.wg.Wait()
+	})
+	m.reconcile(ctx)
+	waitPeer(t, m, inState(NodeConnected))
+	collectTimes(t, dials, 1)
+
+	config.edit("remote", func(p *Peer) { p.AgentCommands, p.MaxCommands = true, 3 })
+	m.reconcile(ctx)
+	want := Peer{Name: "remote", Destination: "remote.example", Command: "tau", AgentCommands: true, MaxCommands: 3}
+	if peer, node, ok := m.lookup("remote"); !ok || peer != want || node.State != NodeConnected {
+		t.Fatalf("lookup(remote) = %+v, %s, %v; want %+v still connected", peer, node.State, ok, want)
+	}
+	select {
+	case <-dials:
+		t.Fatal("changing command settings redialed the node")
+	case <-time.After(quietPeriod):
+	}
+
+	config.edit("remote", func(p *Peer) { p.Destination = "other.example" })
+	m.reconcile(ctx)
+	collectTimes(t, dials, 1)
+	if peer, _, _ := m.lookup("remote"); peer.Destination != "other.example" || !peer.AgentCommands {
+		t.Fatalf("lookup(remote) after a new destination = %+v", peer)
 	}
 }
 

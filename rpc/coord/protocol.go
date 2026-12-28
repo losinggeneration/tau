@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -57,6 +58,17 @@ const (
 	TypeRegister            = "register"
 	TypePing                = "ping"
 	TypePong                = "pong"
+	// TypeRunCommand starts a command. Any number of command_update frames
+	// with the same id come before its one response.
+	TypeRunCommand = "run_command"
+	// TypeCancelCommand stops the command whose run_command had this id. It
+	// gets no reply of its own.
+	TypeCancelCommand = "cancel_command"
+	// TypeCommandUpdate reports progress of the run_command with this id.
+	TypeCommandUpdate = "command_update"
+	// TypeCommandAck says Acked more command_update frames for this id were
+	// handled.
+	TypeCommandAck = "command_ack"
 )
 
 // Actions a sync_project request may name.
@@ -156,6 +168,41 @@ const (
 	// outside the receipt window although it was never recorded. Nothing was
 	// started; a new ID from a corrected clock may be used.
 	CodeClockSkew = "clock_skew"
+	// CodeCommandFailed reports a command that couldn't be started.
+	CodeCommandFailed = "command_failed"
+)
+
+// Stages a command_update may report.
+const (
+	CommandQueued  = "queued"
+	CommandSyncing = "syncing"
+	CommandRunning = "running"
+)
+
+// Reasons a command ended early.
+const (
+	InterruptTimeout   = "timeout"
+	InterruptCancelled = "cancelled"
+	InterruptLinkLost  = "link_lost"
+)
+
+const (
+	// MaxCommandBytes bounds a command line.
+	MaxCommandBytes = 32 << 10
+	// MaxCommandResults bounds the result files one command may name.
+	MaxCommandResults = 16
+	// MaxResultPathBytes bounds one result file's path.
+	MaxResultPathBytes = 1024
+	// MaxResultFileBytes bounds one result file. It matches the limit for
+	// an inline attachment.
+	MaxResultFileBytes = 16 << 20
+	// MaxResultTotalBytes bounds one command's result files together.
+	MaxResultTotalBytes = 64 << 20
+	// CommandChunkBytes bounds the output or file data in one
+	// command_update frame.
+	CommandChunkBytes = 32 << 10
+	// CommandWindow bounds a command's unacknowledged command_update frames.
+	CommandWindow = 16
 )
 
 const (
@@ -258,6 +305,141 @@ type Frame struct {
 	// Empty means the newest.
 	Capture string      `json:"capture,omitempty"`
 	Sync    *SyncReport `json:"sync,omitempty"`
+	// Run is what a run_command request asks for.
+	Run *CommandRun `json:"run,omitempty"`
+	// Update is the payload of a command_update frame.
+	Update *CommandUpdate `json:"update,omitempty"`
+	// Outcome is how a command ended, on the response to run_command.
+	Outcome *CommandOutcome `json:"outcome,omitempty"`
+	// Acked counts command_update frames handled, on a command_ack frame.
+	Acked int `json:"acked,omitempty"`
+}
+
+// CommandRun describes the command a run_command request starts.
+type CommandRun struct {
+	// Command is a shell command line.
+	Command string `json:"command"`
+	// TimeoutMS ends the command after this long. Zero means no timeout.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
+	// Results names files, relative to the project directory, to send back
+	// when the command ends.
+	Results []string `json:"results,omitempty"`
+	// NoSync runs against what the node already has.
+	NoSync bool `json:"no_sync,omitempty"`
+	// Merge sends standard error with standard output, in the order the
+	// command wrote them.
+	Merge bool `json:"merge,omitempty"`
+}
+
+// CommandUpdate is one step of a running command.
+type CommandUpdate struct {
+	Stage string `json:"stage,omitempty"`
+	// Ahead counts the commands queued or running before this one, with
+	// stage queued.
+	Ahead  int    `json:"ahead,omitempty"`
+	Stdout []byte `json:"stdout,omitempty"`
+	Stderr []byte `json:"stderr,omitempty"`
+	// File names the result file that Data continues. A frame with File and
+	// no Data starts an empty file.
+	File string `json:"file,omitempty"`
+	Data []byte `json:"data,omitempty"`
+}
+
+// CommandOutcome is how a command ended.
+type CommandOutcome struct {
+	// ExitCode is the command's exit status, or -1 when a signal ended it.
+	ExitCode   int   `json:"exit_code"`
+	DurationMS int64 `json:"duration_ms"`
+	// Interrupted says why the command was ended early; empty when it ran
+	// to completion.
+	Interrupted string        `json:"interrupted,omitempty"`
+	Files       []CommandFile `json:"files,omitempty"`
+	// Sync reports the sync that ran before the command.
+	Sync *SyncReport `json:"sync,omitempty"`
+}
+
+// CommandFile is the fate of one requested result file.
+type CommandFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size,omitempty"`
+	// Error says why the file wasn't sent.
+	Error string `json:"error,omitempty"`
+}
+
+// ValidResultPath reports whether path may name a result file: a clean,
+// local, relative path of at most MaxResultPathBytes of valid UTF-8 without
+// control characters, and not inside a .git directory at the top.
+func ValidResultPath(path string) bool {
+	if path == "" || len(path) > MaxResultPathBytes || !utf8.ValidString(path) || strings.ContainsFunc(path, unicode.IsControl) {
+		return false
+	}
+	if path == "." || !filepath.IsLocal(path) || filepath.ToSlash(filepath.Clean(path)) != path {
+		return false
+	}
+	// Case-insensitive file systems treat .GIT as .git.
+	top, _, _ := strings.Cut(path, "/")
+	return !strings.EqualFold(top, ".git")
+}
+
+func (r *CommandRun) validate() error {
+	if len(r.Command) > MaxCommandBytes {
+		return fmt.Errorf("%w: command exceeds %d bytes", ErrInvalidFrame, MaxCommandBytes)
+	}
+	if r.TimeoutMS < 0 {
+		return fmt.Errorf("%w: negative command timeout", ErrInvalidFrame)
+	}
+	if len(r.Results) > MaxCommandResults {
+		return fmt.Errorf("%w: more than %d result files", ErrInvalidFrame, MaxCommandResults)
+	}
+	for _, p := range r.Results {
+		if !ValidResultPath(p) {
+			return fmt.Errorf("%w: invalid result file path %.64q", ErrInvalidFrame, p)
+		}
+	}
+	return nil
+}
+
+func (u *CommandUpdate) validate() error {
+	if len(u.Stage) > maxIDBytes {
+		return fmt.Errorf("%w: command stage exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+	}
+	if u.Ahead < 0 {
+		return fmt.Errorf("%w: negative queue position", ErrInvalidFrame)
+	}
+	if len(u.Stdout) > CommandChunkBytes || len(u.Stderr) > CommandChunkBytes || len(u.Data) > CommandChunkBytes {
+		return fmt.Errorf("%w: command chunk exceeds %d bytes", ErrInvalidFrame, CommandChunkBytes)
+	}
+	if u.File != "" && !ValidResultPath(u.File) {
+		return fmt.Errorf("%w: invalid result file path %.64q", ErrInvalidFrame, u.File)
+	}
+	return nil
+}
+
+func (o *CommandOutcome) validate() error {
+	if o.DurationMS < 0 {
+		return fmt.Errorf("%w: negative command duration", ErrInvalidFrame)
+	}
+	if len(o.Interrupted) > maxIDBytes {
+		return fmt.Errorf("%w: interruption reason exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+	}
+	if len(o.Files) > MaxCommandResults {
+		return fmt.Errorf("%w: more than %d result files", ErrInvalidFrame, MaxCommandResults)
+	}
+	for _, f := range o.Files {
+		if !ValidResultPath(f.Path) {
+			return fmt.Errorf("%w: invalid result file path %.64q", ErrInvalidFrame, f.Path)
+		}
+		if f.Size < 0 {
+			return fmt.Errorf("%w: negative result file size", ErrInvalidFrame)
+		}
+		if len(f.Error) > maxTextBytes {
+			return fmt.Errorf("%w: result file error exceeds %d bytes", ErrInvalidFrame, maxTextBytes)
+		}
+	}
+	if o.Sync != nil {
+		return o.Sync.validate()
+	}
+	return nil
 }
 
 // SyncReport is the result of one sync_project request.
@@ -504,7 +686,8 @@ func isFrameType(t string) bool {
 	switch t {
 	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
 		TypeDetach, TypeCommand, TypeStopInstance, TypeResponse, TypeEvent, TypeRegister,
-		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong:
+		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong,
+		TypeRunCommand, TypeCancelCommand, TypeCommandUpdate, TypeCommandAck:
 		return true
 	}
 	return false
@@ -563,6 +746,24 @@ func (f *Frame) validate() error {
 	}
 	for i := range f.Nodes {
 		if err := f.Nodes[i].validate(); err != nil {
+			return err
+		}
+	}
+	if f.Acked < 0 || f.Acked > CommandWindow {
+		return fmt.Errorf("%w: acked must be between 0 and %d", ErrInvalidFrame, CommandWindow)
+	}
+	if f.Run != nil {
+		if err := f.Run.validate(); err != nil {
+			return err
+		}
+	}
+	if f.Update != nil {
+		if err := f.Update.validate(); err != nil {
+			return err
+		}
+	}
+	if f.Outcome != nil {
+		if err := f.Outcome.validate(); err != nil {
 			return err
 		}
 	}

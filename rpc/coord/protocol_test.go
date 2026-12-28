@@ -171,6 +171,144 @@ func TestSyncReportValidation(t *testing.T) {
 	}
 }
 
+func TestValidResultPath(t *testing.T) {
+	for path, want := range map[string]bool{
+		"out.txt":                               true,
+		"a/b/c.txt":                             true,
+		"a/.git/x":                              true,
+		".gitignore":                            true,
+		"build/.git":                            true,
+		"résumé.pdf":                            true,
+		strings.Repeat("a", MaxResultPathBytes): true,
+		strings.Repeat("a", MaxResultPathBytes+1): false,
+		"":            false,
+		".":           false,
+		"..":          false,
+		"../x":        false,
+		"a/../b":      false,
+		"./a":         false,
+		"a//b":        false,
+		"a/":          false,
+		"/etc/passwd": false,
+		".git":        false,
+		".git/config": false,
+		".GIT/config": false,
+		"a\x00b":      false,
+		"a\nb":        false,
+		"a\x7fb":      false,
+		"\xff.txt":    false,
+		strings.Repeat("a/", MaxResultPathBytes/2) + "x": false,
+	} {
+		if got := ValidResultPath(path); got != want {
+			t.Errorf("ValidResultPath(%.40q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestCommandFramesRoundTrip(t *testing.T) {
+	results := make([]string, MaxCommandResults)
+	files := make([]CommandFile, MaxCommandResults)
+	for i := range results {
+		results[i] = "out/" + strings.Repeat("r", i+1)
+		files[i] = CommandFile{Path: results[i], Size: int64(i)}
+	}
+	files[0].Error = strings.Repeat("e", maxTextBytes)
+	chunk := []byte(strings.Repeat("c", CommandChunkBytes))
+	for _, f := range []Frame{
+		{Type: TypeRunCommand, ID: "1", Node: "n64", CWD: "/work/a", Run: &CommandRun{
+			Command: strings.Repeat("x", MaxCommandBytes), TimeoutMS: 60000, Results: results, NoSync: true, Merge: true,
+		}},
+		{Type: TypeCommandUpdate, ID: "1", Update: &CommandUpdate{Stage: CommandQueued, Ahead: 3}},
+		{Type: TypeCommandUpdate, ID: "1", Update: &CommandUpdate{Stdout: chunk, Stderr: chunk, File: "out/r", Data: chunk}},
+		{Type: TypeCommandAck, ID: "1", Acked: CommandWindow},
+		{Type: TypeCancelCommand, ID: "1"},
+		{Type: TypeResponse, ID: "1", Outcome: &CommandOutcome{
+			ExitCode: -1, DurationMS: 1500, Interrupted: InterruptLinkLost, Files: files,
+			Sync: &SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/home/n64/work/a"}}, DurationMS: 20},
+		}},
+		{Type: TypeResponse, ID: "1", Error: &Error{Code: CodeCommandFailed, Message: "no sandbox"}},
+	} {
+		data, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decodeFrame(data)
+		if err != nil {
+			t.Fatalf("decode %s: %v", f.Type, err)
+		}
+		if !reflect.DeepEqual(got, f) {
+			t.Fatalf("round trip of %s = %+v, want %+v", f.Type, got, f)
+		}
+	}
+
+	data, err := json.Marshal(Frame{Type: TypeResponse, ID: "1", Outcome: &CommandOutcome{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"exit_code":0`) || !strings.Contains(string(data), `"duration_ms":0`) {
+		t.Fatalf("outcome %s omits its exit code or duration", data)
+	}
+}
+
+func TestCommandFrameValidation(t *testing.T) {
+	over := make([]byte, CommandChunkBytes+1)
+	tooMany := make([]string, MaxCommandResults+1)
+	manyFiles := make([]CommandFile, MaxCommandResults+1)
+	for i := range tooMany {
+		tooMany[i] = "r"
+		manyFiles[i] = CommandFile{Path: "r"}
+	}
+	run := func(r CommandRun) Frame { return Frame{Type: TypeRunCommand, ID: "1", CWD: "/w", Run: &r} }
+	update := func(u CommandUpdate) Frame { return Frame{Type: TypeCommandUpdate, ID: "1", Update: &u} }
+	outcome := func(o CommandOutcome) Frame { return Frame{Type: TypeResponse, ID: "1", Outcome: &o} }
+	for name, f := range map[string]Frame{
+		"long command":          run(CommandRun{Command: strings.Repeat("x", MaxCommandBytes+1)}),
+		"negative timeout":      run(CommandRun{Command: "x", TimeoutMS: -1}),
+		"too many results":      run(CommandRun{Command: "x", Results: tooMany}),
+		"result outside":        run(CommandRun{Command: "x", Results: []string{"../x"}}),
+		"result in .git":        run(CommandRun{Command: "x", Results: []string{".git/config"}}),
+		"absolute result":       run(CommandRun{Command: "x", Results: []string{"/etc/passwd"}}),
+		"long stdout":           update(CommandUpdate{Stdout: over}),
+		"long stderr":           update(CommandUpdate{Stderr: over}),
+		"long data":             update(CommandUpdate{File: "a", Data: over}),
+		"negative ahead":        update(CommandUpdate{Stage: CommandQueued, Ahead: -1}),
+		"long stage":            update(CommandUpdate{Stage: strings.Repeat("s", maxIDBytes+1)}),
+		"update file outside":   update(CommandUpdate{File: "../a"}),
+		"negative acked":        {Type: TypeCommandAck, ID: "1", Acked: -1},
+		"acked past window":     {Type: TypeCommandAck, ID: "1", Acked: CommandWindow + 1},
+		"negative duration":     outcome(CommandOutcome{DurationMS: -1}),
+		"long interruption":     outcome(CommandOutcome{Interrupted: strings.Repeat("i", maxIDBytes+1)}),
+		"too many files":        outcome(CommandOutcome{Files: manyFiles}),
+		"file path outside":     outcome(CommandOutcome{Files: []CommandFile{{Path: "/a"}}}),
+		"negative file size":    outcome(CommandOutcome{Files: []CommandFile{{Path: "a", Size: -1}}}),
+		"long file error":       outcome(CommandOutcome{Files: []CommandFile{{Path: "a", Error: strings.Repeat("e", maxTextBytes+1)}}}),
+		"invalid nested sync":   outcome(CommandOutcome{Sync: &SyncReport{DurationMS: -1}}),
+		"too many nested roots": outcome(CommandOutcome{Sync: &SyncReport{Roots: make([]SyncRoot, maxSyncRoots+1)}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeFrame(data); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", data, err)
+			}
+		})
+	}
+	for name, line := range map[string]string{
+		"unknown run key":     `{"type":"run_command","id":"1","run":{"command":"x","shell":"bash"}}`,
+		"unknown update key":  `{"type":"command_update","id":"1","update":{"progress":1}}`,
+		"unknown outcome key": `{"type":"response","id":"1","outcome":{"exit_code":0,"duration_ms":0,"signal":9}}`,
+		"unknown file key":    `{"type":"response","id":"1","outcome":{"exit_code":0,"duration_ms":0,"files":[{"path":"a","mode":420}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+}
+
 func TestBoundNodeFitsValidation(t *testing.T) {
 	long := strings.Repeat("é", maxIDBytes)
 	n := boundNode(Node{Name: long, Host: long, Detail: strings.Repeat("x", 2*maxNodeDetailBytes), Instances: -2})
