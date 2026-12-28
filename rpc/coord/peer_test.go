@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -225,24 +226,52 @@ func flakyTarget(hold func(n int) time.Duration, dropped chan<- time.Time) func(
 	}
 }
 
-// refusingTarget plays a coordinator that welcomes a peer and answers its
-// list_nodes request with code.
+// nextRequest reads from link until a frame of type kind arrives.
+func nextRequest(link *Link, kind string) (Frame, error) {
+	for {
+		f, err := link.Read()
+		if err != nil || f.Type == kind {
+			return f, err
+		}
+	}
+}
+
+// refusingTarget plays a coordinator that welcomes a peer, answers its first
+// list_nodes request with code, and closes the link straight away.
 func refusingTarget(code string) func(Peer, *Link) {
 	return func(_ Peer, link *Link) {
 		if !welcomePeer(link) {
 			return
 		}
-		for {
-			f, err := link.Read()
-			if err != nil {
-				return
-			}
-			if f.Type != TypeListNodes {
-				continue
-			}
-			if err := link.Send(Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: code, Message: "remote-only message"}}); err != nil {
-				return
-			}
+		f, err := nextRequest(link, TypeListNodes)
+		if err != nil {
+			return
+		}
+		if err := link.Send(Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: code, Message: "remote-only message"}}); err != nil {
+			return
+		}
+	}
+}
+
+// halfReply plays a coordinator that welcomes a peer, calls cut, writes the
+// first half of its list_nodes reply straight to the transport, and closes
+// the link.
+func halfReply(cut func()) func(Peer, *Link) {
+	return func(_ Peer, link *Link) {
+		if !welcomePeer(link) {
+			return
+		}
+		f, err := nextRequest(link, TypeListNodes)
+		if err != nil {
+			return
+		}
+		data, err := encodeFrame(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{{NodeID: "target", Local: true}}})
+		if err != nil {
+			return
+		}
+		cut()
+		if _, err := link.conn.Write(data[:len(data)/2]); err != nil {
+			return
 		}
 	}
 }
@@ -259,20 +288,19 @@ func rejectingTarget(code string) func(Peer, *Link) {
 	}
 }
 
-// failingConn models a transport that dies after connecting: once fail is
-// set, every read reports err.
-type failingConn struct {
-	net.Conn
-	fail *atomic.Bool
-	err  error
+// failingDialer wraps each connection from dial in a failingConn.
+func failingDialer(dial PeerDialFunc, fail *atomic.Bool, err error) PeerDialFunc {
+	return func(ctx context.Context, p Peer) (net.Conn, error) {
+		conn, dialErr := dial(ctx, p)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return &failingConn{Conn: conn, fail: fail, err: err}, nil
+	}
 }
 
-func (c *failingConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if c.fail.Load() {
-		return 0, c.err
-	}
-	return n, err
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
 }
 
 func startOrigin(t *testing.T, list PeerListFunc, dial PeerDialFunc) *Link {
@@ -471,14 +499,7 @@ func TestRetryingPeerKeepsFailureState(t *testing.T) {
 func TestPeerReadErrorClassifies(t *testing.T) {
 	var dead atomic.Bool
 	cause := &PeerDialError{State: NodeCoordinatorUnavailable, Err: errors.New("tau is not running")}
-	pipe := pipeDialer(nodeTarget(Node{NodeID: "target", Local: true}, new(atomic.Bool)))
-	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
-		conn, err := pipe(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		return &failingConn{Conn: conn, fail: &dead, err: cause}, nil
-	}
+	dial := failingDialer(pipeDialer(nodeTarget(Node{NodeID: "target", Local: true}, new(atomic.Bool))), &dead, cause)
 	c := startOrigin(t, staticPeers(Peer{Name: "remote"}), dial)
 	waitNode(t, c, "remote", inState(NodeConnected))
 
@@ -486,6 +507,115 @@ func TestPeerReadErrorClassifies(t *testing.T) {
 	n := waitNode(t, c, "remote", inState(NodeCoordinatorUnavailable))
 	if n.Detail != "tau is not running" || n.NodeID != "target" || n.Instances != 0 {
 		t.Fatalf("node after transport death = %+v, want the last identity and the dialer's detail", n)
+	}
+}
+
+func TestPeerPartialReplyIsTransportFailure(t *testing.T) {
+	cause := &PeerDialError{State: NodeUnreachable, Err: errors.New("ssh exited mid-reply"), Diagnostic: "exit 255"}
+	for name, tc := range map[string]struct {
+		cause  error
+		detail string
+	}{
+		"transport error": {cause, "ssh exited mid-reply"},
+		"end of stream":   {nil, errPeerLost.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cut atomic.Bool
+			dial := pipeDialer(halfReply(func() { cut.Store(true) }))
+			if tc.cause != nil {
+				dial = failingDialer(dial, &cut, tc.cause)
+			}
+			m, _ := startPeers(t, testPeerTiming(), dial, Peer{Name: "remote"})
+			n := waitPeer(t, m, func(n Node) bool { return n.State != NodeConnecting })
+			if n.State != NodeUnreachable || n.Detail != tc.detail {
+				t.Fatalf("node = %s (%q), want %s (%q)", n.State, n.Detail, NodeUnreachable, tc.detail)
+			}
+		})
+	}
+}
+
+func TestPeerRefusalBeforeCloseIsKept(t *testing.T) {
+	const sessions = 50
+	co := &coordinator{ctx: t.Context(), peerDial: pipeDialer(refusingTarget(CodeUnauthorized)), peerTiming: testPeerTiming()}
+	m := newPeerManager(co)
+	m.logf = new(logRecorder).logf
+	l := &peerLink{peer: Peer{Name: "remote"}}
+	want := errPeerRefused.Error() + ": " + CodeUnauthorized
+	for i := range sessions {
+		_, err := m.session(t.Context(), l)
+		if state, detail := classifyPeerError(err); state != NodeIncompatible || detail != want {
+			t.Fatalf("session %d: %s (%q) from %v, want %s (%q)", i, state, detail, err, NodeIncompatible, want)
+		}
+	}
+}
+
+func TestAwaitTakesReplyQueuedBeforeClose(t *testing.T) {
+	m := &peerManager{timing: testPeerTiming()}
+	ready := func(id string) (chan Frame, chan struct{}) {
+		replies := make(chan Frame, 1)
+		replies <- Frame{Type: TypeResponse, ID: id}
+		readDone := make(chan struct{})
+		close(readDone)
+		return replies, readDone
+	}
+	// With both channels ready, a select alone picks either at random.
+	for i := range 50 {
+		replies, readDone := ready("probe")
+		if f, err := m.await(t.Context(), "probe", replies, readDone); err != nil || f.ID != "probe" {
+			t.Fatalf("attempt %d: await = %+v, %v; want the queued reply", i, f, err)
+		}
+	}
+	replies, readDone := ready("other")
+	if _, err := m.await(t.Context(), "probe", replies, readDone); !errors.Is(err, errPeerLost) {
+		t.Fatalf("await with only another reply queued = %v, want errPeerLost", err)
+	}
+}
+
+func TestClassifyPeerError(t *testing.T) {
+	refusal := func(code string) error {
+		_, err := localEntry(Frame{Type: TypeResponse, Error: &Error{Code: code}}, "")
+		return err
+	}
+	transport := &PeerDialError{State: NodeUnreachable, Err: errors.New("ssh exited"), Diagnostic: "exit 255"}
+	refused := errPeerRefused.Error() + ": "
+	for name, tc := range map[string]struct {
+		err    error
+		state  string
+		detail string
+	}{
+		"refusal, then the transport closes": {errors.Join(refusal(CodeUnauthorized), transport), NodeIncompatible, refused + CodeUnauthorized},
+		"transport failure alone":            {fmt.Errorf("%w: %w", errPeerLost, transport), NodeUnreachable, "ssh exited"},
+		"refusal without a code":             {refusal(""), NodeIncompatible, refused + "no code"},
+		"refusal with control characters":    {refusal("x\x1b]0;x\x07\u009b"), NodeIncompatible, refused + "unrecognized code"},
+		"refusal with an uppercase code":     {refusal("Unauthorized"), NodeIncompatible, refused + "unrecognized code"},
+		"refusal with a trailing newline":    {refusal("unauthorized\n"), NodeIncompatible, refused + "unrecognized code"},
+		"refusal with the longest code":      {refusal(strings.Repeat("a", 64)), NodeIncompatible, refused + strings.Repeat("a", 64)},
+		"refusal with an overlong code":      {refusal(strings.Repeat("a", 65)), NodeIncompatible, refused + "unrecognized code"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if state, detail := classifyPeerError(tc.err); state != tc.state || detail != tc.detail {
+				t.Fatalf("classifyPeerError(%v) = %s (%q), want %s (%q)", tc.err, state, detail, tc.state, tc.detail)
+			}
+		})
+	}
+}
+
+func TestPeerRefusalCodeIsSanitized(t *testing.T) {
+	for name, tc := range map[string]struct{ code, shown string }{
+		"control characters": {"x\x1b]0;x\x07\u009b", "unrecognized code"},
+		"well-formed":        {CodeUnauthorized, CodeUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, rec := startPeers(t, testPeerTiming(), pipeDialer(refusingTarget(tc.code)), Peer{Name: "remote"})
+			detail := errPeerRefused.Error() + ": " + tc.shown
+			if n := waitPeer(t, m, inState(NodeIncompatible)); n.Detail != detail || hasControl(n.Detail) {
+				t.Fatalf("detail = %q, want %q", n.Detail, detail)
+			}
+			lines := waitLog(t, rec, func(lines []string) bool { return len(lines) > 0 })
+			if want := `node "remote" incompatible: ` + detail; lines[0] != want || hasControl(lines[0]) {
+				t.Fatalf("log = %q, want %q", lines[0], want)
+			}
+		})
 	}
 }
 
@@ -787,10 +917,11 @@ func TestStableSessionResetsBackoff(t *testing.T) {
 	if wait, want := dialed[short].Sub(drops[short-1]), 4*timing.backoffMin; wait < want {
 		t.Fatalf("redialed %v after the short sessions, want at least %v", wait, want)
 	}
-	// Without the reset the delay would be 16×backoffMin, so the wait would
-	// be at least 8×backoffMin.
-	if wait, limit := dialed[short+1].Sub(drops[short]), 6*timing.backoffMin; wait >= limit {
-		t.Fatalf("redialed %v after a stable session, want under %v", wait, limit)
+	// Without the reset the delay would have grown to 16×backoffMin, and the
+	// jittered wait is at least half the delay. With it the wait is at most
+	// backoffMin, eight times sooner.
+	if wait, noReset := dialed[short+1].Sub(drops[short]), 16*timing.backoffMin/2; wait >= noReset {
+		t.Fatalf("redialed %v after a stable session, want sooner than the %v the grown backoff allows", wait, noReset)
 	}
 }
 
@@ -814,6 +945,25 @@ func TestPeerLogsRepeatedFailureOnce(t *testing.T) {
 	}
 	if n := m.snapshot()[0]; n.Detail != "permission denied" {
 		t.Fatalf("detail = %q, want only the client-safe message", n.Detail)
+	}
+}
+
+func TestPeerDialErrorLogsOneSafeLine(t *testing.T) {
+	fail := func(context.Context, Peer) (net.Conn, error) {
+		return nil, &PeerDialError{
+			State:      NodeAuthFailed,
+			Err:        errors.New("denied\x1b[31m\nretry"),
+			Diagnostic: "ssh:\x1b]0;pwn\x07\r\nhost\u009b",
+		}
+	}
+	m, rec := startPeers(t, testPeerTiming(), fail, Peer{Name: "remote"})
+	if n := waitPeer(t, m, inState(NodeAuthFailed)); n.Detail != "denied?[31m retry" {
+		t.Fatalf("detail = %q, want control characters replaced", n.Detail)
+	}
+	lines := waitLog(t, rec, func(lines []string) bool { return len(lines) > 0 })
+	want := `node "remote" auth_failed: denied?[31m retry (ssh:?]0;pwn? host?)`
+	if lines[0] != want || hasControl(lines[0]) {
+		t.Fatalf("log = %q, want %q", lines[0], want)
 	}
 }
 

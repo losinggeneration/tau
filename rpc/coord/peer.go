@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -65,8 +67,9 @@ type PeerDialFunc func(ctx context.Context, peer Peer) (net.Conn, error)
 // reported as NodeUnreachable. Err's message becomes the node's detail and
 // is shown to every client as written, so the dialer must keep hosts,
 // commands, and secrets out of it. Diagnostic is only written to the
-// coordinator's log, flattened to one line and clipped, and never reaches a
-// client; it may hold host names and raw transport output.
+// coordinator's log, flattened to one line without control characters and
+// clipped, and never reaches a client; it may hold host names and raw
+// transport output.
 type PeerDialError struct {
 	State      string
 	Err        error
@@ -157,6 +160,9 @@ var (
 )
 
 var peerStates = []string{NodeUnreachable, NodeAuthFailed, NodeIncompatible, NodeCoordinatorUnavailable}
+
+// refusalCodePattern matches the error codes a node detail may echo.
+var refusalCodePattern = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
 // peerManager keeps one link per configured node. Its mutex guards only the
 // status snapshot: it never takes co.mu, and no I/O happens under it.
@@ -445,7 +451,18 @@ func (m *peerManager) await(ctx context.Context, id string, replies <-chan Frame
 				return f, nil
 			}
 		case <-readDone:
-			return Frame{}, errPeerLost
+			// The reader hands each reply to replies before it can finish, so
+			// one that arrived just before the link closed is already queued.
+			for {
+				select {
+				case f := <-replies:
+					if f.ID == id {
+						return f, nil
+					}
+				default:
+					return Frame{}, errPeerLost
+				}
+			}
 		case <-timer.C:
 			return Frame{}, errPeerStalled
 		case <-ctx.Done():
@@ -473,6 +490,11 @@ func localEntry(reply Frame, self string) (Node, error) {
 // classifyPeerError maps why a link ended to a node state and a detail that
 // is safe to show any client.
 func classifyPeerError(err error) (state, detail string) {
+	protoErr, _ := errors.AsType[*Error](err)
+	// A refusal the node sent outranks the transport closing afterwards.
+	if protoErr != nil && errors.Is(err, errPeerRefused) {
+		return NodeIncompatible, peerDetail(errPeerRefused.Error() + ": " + refusalCode(protoErr.Code))
+	}
 	if e, ok := errors.AsType[*PeerDialError](err); ok {
 		state = NodeUnreachable
 		if slices.Contains(peerStates, e.State) {
@@ -484,10 +506,7 @@ func classifyPeerError(err error) (state, detail string) {
 		}
 		return state, peerDetail(cmp.Or(msg, defaultPeerDetail(state)))
 	}
-	protoErr, _ := errors.AsType[*Error](err)
 	switch {
-	case protoErr != nil && errors.Is(err, errPeerRefused):
-		return NodeIncompatible, peerDetail(errPeerRefused.Error() + ": " + clipText(cmp.Or(protoErr.Code, "no code"), 64))
 	case protoErr != nil && protoErr.Code == CodeUnsupportedVersion:
 		return NodeIncompatible, "node runs an incompatible protocol version"
 	case protoErr != nil && protoErr.Code == CodeInvalidRole:
@@ -505,6 +524,17 @@ func classifyPeerError(err error) (state, detail string) {
 		}
 	}
 	return NodeUnreachable, errPeerDial.Error()
+}
+
+// refusalCode returns code when it is safe to show as written.
+func refusalCode(code string) string {
+	switch {
+	case code == "":
+		return "no code"
+	case refusalCodePattern.MatchString(code):
+		return code
+	}
+	return "unrecognized code"
 }
 
 func defaultPeerDetail(state string) string {
@@ -533,6 +563,15 @@ func peerDiagnostic(err error) string {
 	return ""
 }
 
+// flatten collapses whitespace in msg to single spaces, clips it to limit
+// bytes of valid UTF-8, and replaces any remaining control character with
+// '?', so the result is safe in a log line or a node detail.
 func flatten(msg string, limit int) string {
-	return clipText(strings.Join(strings.Fields(msg), " "), limit)
+	msg = clipText(strings.Join(strings.Fields(msg), " "), limit)
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, msg)
 }

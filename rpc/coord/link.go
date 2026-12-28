@@ -2,6 +2,7 @@ package coord
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,7 @@ type Link struct {
 func NewLink(conn net.Conn) *Link {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 4096), MaxFrameBytes)
+	scanner.Split(scanFrameLines)
 	l := newLink(conn)
 	l.scanner = scanner
 	go l.writeLoop()
@@ -180,6 +182,21 @@ func (l *Link) readLine() ([]byte, error) {
 		return nil, err
 	}
 	return l.scanner.Bytes(), nil
+}
+
+// scanFrameLines splits like bufio.ScanLines, except that a final line
+// without its newline is io.ErrUnexpectedEOF rather than a token: every frame
+// ends in a newline, so the stream was cut short. The Scanner keeps an
+// earlier read error over this one, so a transport failure surfaces as
+// itself. A full buffer is still too long, even when EOF arrived with it.
+func scanFrameLines(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && len(data) > 0 && bytes.IndexByte(data, '\n') < 0 {
+		if len(data) >= MaxFrameBytes {
+			return 0, nil, bufio.ErrTooLong
+		}
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	return bufio.ScanLines(data, atEOF)
 }
 
 // Send queues f for writing. It returns ErrFrameTooLarge without closing the

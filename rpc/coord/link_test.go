@@ -6,12 +6,30 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 const testTimeout = 2 * time.Second
+
+// failingConn models a transport that dies after connecting: once fail is
+// set, every read reports err along with whatever it read.
+type failingConn struct {
+	net.Conn
+	fail *atomic.Bool
+	err  error
+}
+
+func (c *failingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.fail.Load() {
+		return n, c.err
+	}
+	return n, err
+}
 
 func eventFrame(size int) Frame {
 	return Frame{Type: TypeEvent, Event: json.RawMessage(`{"d":"` + strings.Repeat("x", size) + `"}`)}
@@ -85,17 +103,93 @@ func TestLinkSendTooLargeKeepsLinkOpen(t *testing.T) {
 }
 
 func TestLinkReadRejectsOversizedFrame(t *testing.T) {
+	for name, data := range map[string]string{
+		"terminated":   strings.Repeat("a", MaxFrameBytes+1) + "\n",
+		"unterminated": strings.Repeat("a", MaxFrameBytes+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer b.Close()
+			l := NewLink(a)
+			// The link closes before reading everything, so the write fails.
+			go func() {
+				_, _ = b.Write([]byte(data))
+				_ = b.Close()
+			}()
+
+			if _, err := l.Read(); !errors.Is(err, ErrFrameTooLarge) {
+				t.Fatalf("read error = %v, want ErrFrameTooLarge", err)
+			}
+			waitDone(t, l)
+		})
+	}
+
+	// A read can fill the buffer and report EOF at once.
+	if _, _, err := scanFrameLines([]byte(strings.Repeat("a", MaxFrameBytes)), true); !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("full buffer at EOF: error = %v, want bufio.ErrTooLong", err)
+	}
+}
+
+func TestLinkReadPartialFrameKeepsTransportError(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
-	l := NewLink(a)
+	cause := errors.New("transport reset")
+	var dead atomic.Bool
+	l := NewLink(&failingConn{Conn: a, fail: &dead, err: cause})
 	go func() {
-		_, _ = b.Write([]byte(strings.Repeat("a", MaxFrameBytes+1) + "\n"))
+		dead.Store(true)
+		if _, err := b.Write([]byte(`{"type":"wel`)); err != nil {
+			t.Errorf("write half a frame: %v", err)
+		}
 	}()
 
-	if _, err := l.Read(); !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("read error = %v, want ErrFrameTooLarge", err)
+	_, err := l.Read()
+	if !errors.Is(err, cause) || errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("read error = %v, want the transport error and not ErrInvalidFrame", err)
 	}
 	waitDone(t, l)
+	if !errors.Is(l.Err(), cause) {
+		t.Fatalf("Err() = %v, want the transport error", l.Err())
+	}
+}
+
+func TestLinkReadPartialFrameAtEOF(t *testing.T) {
+	full, err := encodeFrame(Frame{Type: TypeResponse, ID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := full[:len(full)/2]
+	for name, tc := range map[string]struct {
+		data   []byte
+		frames int
+	}{
+		"half a frame":               {half, 0},
+		"a frame, then half a frame": {slices.Concat(full, half), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := net.Pipe()
+			l := NewLink(a)
+			go func() {
+				if _, err := b.Write(tc.data); err != nil {
+					t.Errorf("write: %v", err)
+				}
+				if err := b.Close(); err != nil {
+					t.Errorf("close peer: %v", err)
+				}
+			}()
+
+			for i := range tc.frames {
+				if f, err := l.Read(); err != nil || f.ID != "1" {
+					t.Fatalf("frame %d = %+v, %v; want the complete frame", i, f, err)
+				}
+			}
+			_, err := l.Read()
+			if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("read error = %v, want io.ErrUnexpectedEOF and not ErrInvalidFrame", err)
+			}
+			waitDone(t, l)
+		})
+	}
 }
 
 func TestLinkReadRejectsMalformedFrame(t *testing.T) {
