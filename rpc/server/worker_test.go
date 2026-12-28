@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/losinggeneration/tau/agent"
 	"github.com/losinggeneration/tau/agent/plugins"
 	"github.com/losinggeneration/tau/agent/plugins/proto"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
@@ -136,6 +137,19 @@ func startWorkerInstance(t *testing.T, rt sdk.Runtime, reg commands.Registry, in
 
 func startWorkerPlugins(t *testing.T, rt sdk.Runtime, reg commands.Registry, instance coord.Instance, manager *plugins.Manager) *workerHarness {
 	t.Helper()
+	return startWorkerWith(t, rt, reg, instance, workerOptions{manager: manager})
+}
+
+// workerOptions configures the worker a harness starts and the welcome the
+// stand-in coordinator sends it.
+type workerOptions struct {
+	manager    *plugins.Manager
+	nodes      *NodeCommands
+	operations []string
+}
+
+func startWorkerWith(t *testing.T, rt sdk.Runtime, reg commands.Registry, instance coord.Instance, opts workerOptions) *workerHarness {
+	t.Helper()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "w"))
 	if err != nil {
 		t.Fatal(err)
@@ -147,8 +161,12 @@ func startWorkerPlugins(t *testing.T, rt sdk.Runtime, reg commands.Registry, ins
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	h := &workerHarness{done: make(chan error, 1), frames: make(chan coord.Frame, 256)}
+	worker := NewWorker(rt, reg, opts.manager)
+	if opts.nodes != nil {
+		worker.SetNodeCommands(opts.nodes)
+	}
 	go func() {
-		h.done <- NewWorker(rt, reg, manager).Run(ctx, listener.Addr().String(), instance, "secret")
+		h.done <- worker.Run(ctx, listener.Addr().String(), instance, "secret")
 	}()
 	conn, err := listener.Accept()
 	if err != nil {
@@ -159,7 +177,7 @@ func startWorkerPlugins(t *testing.T, rt sdk.Runtime, reg commands.Registry, ins
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.link.Send(coord.Frame{Type: coord.TypeWelcome, Version: coord.Version}); err != nil {
+	if err := h.link.Send(coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Operations: opts.operations}); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
@@ -207,6 +225,26 @@ func (h *workerHarness) next(t *testing.T) coord.Frame {
 	}
 }
 
+// until skips frames until one of type kind arrives.
+func (h *workerHarness) until(t *testing.T, kind string) coord.Frame {
+	t.Helper()
+	for {
+		if f := h.next(t); f.Type == kind {
+			return f
+		}
+	}
+}
+
+// ping waits for the worker to answer a heartbeat, which it does only once
+// its link is registered.
+func (h *workerHarness) ping(t *testing.T) {
+	t.Helper()
+	if err := h.link.Send(coord.Frame{Type: coord.TypePing}); err != nil {
+		t.Fatal(err)
+	}
+	h.until(t, coord.TypePong)
+}
+
 // nextEvent skips instance registrations, which interleave with events.
 func (h *workerHarness) nextEvent(t *testing.T) coord.Frame {
 	t.Helper()
@@ -243,6 +281,79 @@ func (h *workerHarness) response(t *testing.T, id string) Response {
 			return r
 		}
 	}
+}
+
+func TestWorkerRoutesNodeCommandFrames(t *testing.T) {
+	rt := newWorkerRuntime()
+	storage, err := sessionpkg.NewStorageAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.storage = storage
+	nodes := NewNodeCommands([]string{"n64"})
+	h := startWorkerWith(t, rt, nil, coord.Instance{ID: "instance", CWD: "/project"}, workerOptions{nodes: nodes, operations: []string{coord.TypeRunCommand}})
+	h.ping(t)
+	results := make(chan *agent.ToolResult, 1)
+	go func() {
+		res, err := nodes.Tool().Execute(agent.ToolContext{Context: t.Context(), Args: map[string]any{"node": "n64", "command": "make"}})
+		if err != nil {
+			res = &agent.ToolResult{Content: "execute: " + err.Error()}
+		}
+		results <- res
+	}()
+	req := h.until(t, coord.TypeRunCommand)
+	if err := h.link.Send(coord.Frame{Type: coord.TypeCommandUpdate, ID: req.ID, Update: &coord.CommandUpdate{Stdout: []byte("built\n")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.link.Send(coord.Frame{Type: coord.TypePing}); err != nil {
+		t.Fatal(err)
+	}
+	h.send(t, "name", `{"type":"set_instance_name","args":{"name":"builder"}}`)
+	var acked, ponged, answered bool
+	for !acked || !ponged || !answered {
+		switch f := h.next(t); {
+		case f.Type == coord.TypeCommandAck && f.ID == req.ID && f.Acked == 1:
+			acked = true
+		case f.Type == coord.TypePong:
+			ponged = true
+		case f.Type == coord.TypeResponse && f.ID == "name":
+			answered = true
+		}
+	}
+	if err := h.link.Send(coord.Frame{Type: coord.TypeResponse, ID: req.ID, Outcome: &coord.CommandOutcome{DurationMS: 2000}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-results:
+		if res.IsError || res.Content != "built\n\n[n64: exit 0 after 2.0s]" {
+			t.Fatalf("result = %+v", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("node command did not finish")
+	}
+}
+
+func TestWorkerWithoutNodeCommandsIgnoresTheirFrames(t *testing.T) {
+	h := startWorker(t, newWorkerRuntime(), nil)
+	h.ping(t)
+	id := "5f0c6b1e-8d0a-4d3e-9f3a-2b1c0d9e8f7a"
+	if err := h.link.Send(coord.Frame{Type: coord.TypeCommandUpdate, ID: id, Update: &coord.CommandUpdate{Stdout: []byte("stray")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.link.Send(coord.Frame{Type: coord.TypeResponse, ID: id, Outcome: &coord.CommandOutcome{ExitCode: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	h.send(t, "name", `{"type":"set_instance_name","args":{"name":"builder"}}`)
+	for {
+		f := h.next(t)
+		if f.Type == coord.TypeCommandAck {
+			t.Fatalf("worker acknowledged a stray update: %+v", f)
+		}
+		if f.Type == coord.TypeResponse && f.ID == "name" {
+			break
+		}
+	}
+	h.ping(t)
 }
 
 func TestWorkerDisconnectKeepsRun(t *testing.T) {

@@ -28,6 +28,7 @@ const workerAdmissionSlots = 4
 // A Worker is single-use; losing its link does not stop admitted work.
 type Worker struct {
 	server *Server
+	nodes  *NodeCommands
 }
 
 // NewWorker transfers runtime ownership to a coordinated worker.
@@ -35,6 +36,12 @@ func NewWorker(rt sdk.Runtime, reg commands.Registry, mgr *plugins.Manager) *Wor
 	s := newServer(rt, reg, mgr)
 	s.coordinated = true
 	return &Worker{server: s}
+}
+
+// SetNodeCommands connects n to the worker's coordinator link. Call it
+// before Run.
+func (w *Worker) SetNodeCommands(n *NodeCommands) {
+	w.nodes = n
 }
 
 // Run initializes a session and serves until explicit shutdown or process
@@ -48,6 +55,9 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 		journal: eventJournal{position: coord.Position{InstanceID: instance.ID, Epoch: uuid.NewString()}},
 	}
 	s.writer = output
+	if w.nodes != nil {
+		w.nodes.attach(output)
+	}
 	s.ui = ui.NewRPCUI()
 	s.ui.Writer = rpcUIWriter{server: s}
 	s.ui.EnableSharedRequests()
@@ -59,6 +69,9 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 	cleaned := false
 	cleanup := func() error {
 		cancel()
+		if w.nodes != nil {
+			w.nodes.stop()
+		}
 		admission.Wait()
 		reads.Wait()
 		cleaned = true
@@ -421,10 +434,13 @@ func (w *Worker) dispatch(ctx context.Context, cmd *Command) {
 // workerWriter adapts serialized RPC records to the bounded worker stream.
 // Link.Send itself is nonblocking and bounded.
 type workerWriter struct {
-	server            *Server
-	bound             *eventSession
-	mu                sync.Mutex
-	link              *coord.Link
+	server *Server
+	bound  *eventSession
+	mu     sync.Mutex
+	link   *coord.Link
+	// operations are what the current link's welcome offered.
+	operations        []string
+	nodes             *NodeCommands
 	instance          coord.Instance
 	run               string
 	runDetail         coord.StateDetail
@@ -442,7 +458,7 @@ func (w *workerWriter) dial(ctx context.Context, path, token string) (*coord.Lin
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	hello := inst
-	link, _, err := coord.Dial(probe, path, coord.Frame{
+	link, welcome, err := coord.Dial(probe, path, coord.Frame{
 		Role: coord.RoleWorker, Instance: &hello, Token: token, Position: &pos,
 	})
 	if err != nil {
@@ -451,6 +467,7 @@ func (w *workerWriter) dial(ctx context.Context, path, token string) (*coord.Lin
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.link = link
+	w.operations = welcome.Operations
 	// Changes made during the handshake were journaled but could not be
 	// forwarded. Publish the latest summary before forwarding new events.
 	if w.instance != inst {
@@ -512,6 +529,9 @@ func (w *workerWriter) readCommands(ctx, work context.Context, link *coord.Link,
 			continue
 		}
 		if frame.Type != coord.TypeCommand {
+			if w.nodes != nil {
+				w.nodes.route(link, frame)
+			}
 			continue
 		}
 		select {
@@ -835,6 +855,10 @@ func (w *workerWriter) disconnect(err error) {
 	workerLog("coordinator link lost for %s; worker is still running and retains session %s: %v", w.instance.ID, w.instance.SessionID, err)
 	link := w.link
 	w.link = nil
+	w.operations = nil
+	if w.nodes != nil {
+		w.nodes.linkLost(link)
+	}
 	w.closing.Go(func() { closeWorkerLink(link) })
 }
 
