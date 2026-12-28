@@ -1,0 +1,889 @@
+//go:build unix
+
+package coord
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// tapConn is the origin's end of its link to a node. It records each frame
+// the origin sends, and while stalled it holds what it read and blocks
+// writes, so the node's frames back up.
+type tapConn struct {
+	net.Conn
+	sent func(Frame)
+
+	mu      sync.Mutex
+	cond    sync.Cond
+	stalled bool
+	closed  bool
+}
+
+func newTapConn(conn net.Conn, sent func(Frame)) *tapConn {
+	c := &tapConn{Conn: conn, sent: sent}
+	c.cond.L = &c.mu
+	return c
+}
+
+// hold waits while c is stalled.
+func (c *tapConn) hold() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.stalled && !c.closed {
+		c.cond.Wait()
+	}
+	if c.closed {
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (c *tapConn) stall() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stalled = true
+}
+
+func (c *tapConn) resume() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stalled = false
+	c.cond.Broadcast()
+}
+
+func (c *tapConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if holdErr := c.hold(); holdErr != nil {
+		return 0, holdErr
+	}
+	return n, err
+}
+
+func (c *tapConn) Write(p []byte) (int, error) {
+	if err := c.hold(); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		return n, err
+	}
+	// The link writes one whole frame per call.
+	if f, decodeErr := decodeFrame(bytes.TrimSuffix(p, []byte("\n"))); decodeErr == nil {
+		c.sent(f)
+	}
+	return n, nil
+}
+
+func (c *tapConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// nodeRig is an origin coordinator configured with one node, n64, which it
+// reaches through target over tapConns.
+type nodeRig struct {
+	t      *testing.T
+	origin *harness
+	config *peerConfig
+	target PeerDialFunc
+	// refuse fails dials, keeping the origin from relinking.
+	refuse atomic.Bool
+
+	mu    sync.Mutex
+	conns []*tapConn
+	sent  []Frame
+}
+
+func newNodeRig(t *testing.T, target PeerDialFunc, opts ...RecoverableOption) *nodeRig {
+	t.Helper()
+	r := &nodeRig{t: t, target: target, config: &peerConfig{peers: []Peer{{Name: "n64", Destination: "n64.local"}}}}
+	base := []RecoverableOption{withNode(Node{NodeID: "origin"}), WithPeers(r.config.list, r.dial), fastPeers()}
+	r.origin = startCoordinator(t, nil, launchTimeout, append(base, opts...)...)
+	return r
+}
+
+func (r *nodeRig) dial(ctx context.Context, p Peer) (net.Conn, error) {
+	if r.refuse.Load() {
+		return nil, &PeerDialError{State: NodeUnreachable, Err: errors.New("held by the test")}
+	}
+	conn, err := r.target(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	tap := newTapConn(conn, r.record)
+	r.mu.Lock()
+	r.conns = append(r.conns, tap)
+	r.mu.Unlock()
+	return tap, nil
+}
+
+func (r *nodeRig) record(f Frame) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = append(r.sent, f)
+}
+
+// count returns how many frames of type kind the origin sent the node.
+func (r *nodeRig) count(kind string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var n int
+	for _, f := range r.sent {
+		if f.Type == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// waitSent polls until the origin sent at least n frames of type kind.
+func (r *nodeRig) waitSent(kind string, n int) {
+	r.t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for r.count(kind) < n {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("origin sent %d %s frames, want %d", r.count(kind), kind, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// conn returns the origin's current connection to the node.
+func (r *nodeRig) conn() *tapConn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conns[len(r.conns)-1]
+}
+
+// cut closes the current connection and keeps the origin from relinking
+// until refuse is cleared.
+func (r *nodeRig) cut() {
+	r.t.Helper()
+	r.refuse.Store(true)
+	if err := r.conn().Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		r.t.Fatal(err)
+	}
+}
+
+// client connects a client to the origin with ops in its hello.
+func (r *nodeRig) client(ops ...string) *Link {
+	r.t.Helper()
+	return dialWith(r.t, r.origin, Frame{Role: RoleClient, Operations: ops})
+}
+
+func dialWith(t *testing.T, h *harness, hello Frame) *Link {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+		link, _, err := Dial(ctx, h.path, hello)
+		cancel()
+		if err == nil {
+			t.Cleanup(func() { _ = link.Close() })
+			return link
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// startN64 runs the coordinator a nodeRig links to.
+func startN64(t *testing.T, opts ...RecoverableOption) *harness {
+	t.Helper()
+	node := startCoordinator(t, nil, launchTimeout, append([]RecoverableOption{withNode(Node{NodeID: "n64", Sandbox: true})}, opts...)...)
+	node.client()
+	return node
+}
+
+// linkedNode runs a node with one instance and an origin linked to it, and
+// returns once the origin lists the instance.
+func linkedNode(t *testing.T, nodeOpts ...RecoverableOption) (*nodeRig, *harness, Instance, *fakeWorker) {
+	t.Helper()
+	node := startN64(t, nodeOpts...)
+	nc, _ := node.client()
+	inst, w := node.start(nc, "remote")
+	r := newNodeRig(t, unixDialer(node.path))
+	waitInstance(t, r.client(OperationInstanceNodes), inst.ID, isLinked)
+	return r, node, inst, w
+}
+
+// waitInstance polls c's listing until the instance id, or nil when it is
+// absent, satisfies ok. c must have nothing else to read.
+func waitInstance(t *testing.T, c *Link, id string, ok func(*Instance) bool) *Instance {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		list := request(t, c, Frame{Type: TypeListInstances, ID: uuid.NewString()})
+		var found *Instance
+		if i := slices.IndexFunc(list.Instances, func(in Instance) bool { return in.ID == id }); i >= 0 {
+			found = &list.Instances[i]
+		}
+		if ok(found) {
+			return found
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("instance %s never matched: %+v", id, list.Instances)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func isLinked(in *Instance) bool {
+	return in != nil && in.LinkState == LinkConnected
+}
+
+func listedAs(state string) func(*Instance) bool {
+	return func(in *Instance) bool { return in != nil && in.LinkState == state }
+}
+
+// nextUpdate reads c's frames until an instance_update for id that ok
+// accepts.
+func nextUpdate(t *testing.T, c *Link, id string, ok func(Frame) bool) Frame {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		f := readFrame(t, c)
+		if f.Type == TypeInstanceUpdate && f.InstanceID == id && ok(f) {
+			return f
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no matching update for %s; last frame %+v", id, f)
+		}
+	}
+}
+
+// awaitUpdates reads c's frames until each instance in want got an
+// instance_update its check accepts, in any order.
+func awaitUpdates(t *testing.T, c *Link, want map[string]func(Frame) bool) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for len(want) > 0 {
+		f := readFrame(t, c)
+		if ok := want[f.InstanceID]; f.Type == TypeInstanceUpdate && ok != nil && ok(f) {
+			delete(want, f.InstanceID)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("updates still missing for %d instances", len(want))
+		}
+	}
+}
+
+func anyUpdate(Frame) bool { return true }
+
+func linkedAs(state string) func(Frame) bool {
+	return func(f Frame) bool {
+		return f.Instance != nil && f.Instance.LinkState == state && f.Instance.Node == "n64"
+	}
+}
+
+func isRemoval(f Frame) bool {
+	return f.Instance == nil && f.Error != nil && f.Error.Code == CodeNotFound
+}
+
+// remoteRequests are the requests a client may send for instance id.
+func remoteRequests(id string) []Frame {
+	return []Frame{
+		{Type: TypeAttach, ID: "attach", InstanceID: id},
+		{Type: TypeCommand, ID: "command", InstanceID: id, Command: json.RawMessage(`{"type":"get_state"}`)},
+		{Type: TypeStopInstance, ID: "stop", InstanceID: id},
+	}
+}
+
+func shortenRegisterGrace(t *testing.T, d time.Duration) {
+	t.Helper()
+	grace := remoteRegisterGrace
+	remoteRegisterGrace = d
+	t.Cleanup(func() { remoteRegisterGrace = grace })
+}
+
+// scriptNode plays a node coordinator. It welcomes each link with its
+// current generation and ops, answers list_nodes, and hands every other
+// frame but pongs to the test.
+type scriptNode struct {
+	ops   []string
+	links chan *scriptLink
+
+	mu         sync.Mutex
+	generation string
+}
+
+// scriptLink is one link to a scriptNode. frames is closed with the link.
+type scriptLink struct {
+	link   *Link
+	frames chan Frame
+}
+
+func newScriptNode(generation string, ops ...string) *scriptNode {
+	return &scriptNode{ops: ops, links: make(chan *scriptLink, 16), generation: generation}
+}
+
+// restart gives later links a new generation, as a restarted coordinator has.
+func (n *scriptNode) restart(generation string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.generation = generation
+}
+
+func (n *scriptNode) serve(_ Peer, link *Link) {
+	hello, err := link.Read()
+	if err != nil || hello.Role != RolePeer {
+		return
+	}
+	n.mu.Lock()
+	generation := n.generation
+	n.mu.Unlock()
+	if link.Send(Frame{Type: TypeWelcome, Version: Version, Role: RolePeer, Generation: generation, Operations: n.ops}) != nil {
+		return
+	}
+	s := &scriptLink{link: link, frames: make(chan Frame, 64)}
+	n.links <- s
+	defer close(s.frames)
+	for {
+		f, err := link.Read()
+		if err != nil {
+			return
+		}
+		switch f.Type {
+		case TypeListNodes:
+			if link.Send(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{{NodeID: "script", Local: true}}}) != nil {
+				return
+			}
+		case TypePong:
+		default:
+			s.frames <- f
+		}
+	}
+}
+
+func (n *scriptNode) next(t *testing.T) *scriptLink {
+	t.Helper()
+	select {
+	case s := <-n.links:
+		return s
+	case <-time.After(testTimeout):
+		t.Fatal("the origin didn't link to the node")
+		return nil
+	}
+}
+
+// expect reads the origin's frames until one of type kind.
+func (s *scriptLink) expect(t *testing.T, kind string) Frame {
+	t.Helper()
+	timeout := time.After(testTimeout)
+	for {
+		select {
+		case f, ok := <-s.frames:
+			if !ok {
+				t.Fatalf("link closed before %s", kind)
+			}
+			if f.Type == kind {
+				return f
+			}
+		case <-timeout:
+			t.Fatalf("no %s from the origin", kind)
+		}
+	}
+}
+
+// list answers the origin's watch_instances with instances.
+func (s *scriptLink) list(t *testing.T, instances ...Instance) {
+	t.Helper()
+	watch := s.expect(t, TypeWatchInstances)
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: watch.ID, Instances: instances})
+}
+
+func TestNodeInstancesReachOnlyOptedInClients(t *testing.T) {
+	r, node, remote, _ := linkedNode(t)
+	plain := r.client()
+	local, _ := r.origin.start(plain, "local")
+	watcher := r.client(OperationInstanceNodes)
+
+	got := request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	if got.Error != nil || len(got.Instances) != 2 {
+		t.Fatalf("watch = %+v (error %v), want the local and the remote instance", got.Instances, got.Error)
+	}
+	for _, in := range got.Instances {
+		switch {
+		case in.ID == remote.ID && in.Node == "n64" && in.LinkState == LinkConnected && in.SessionID == remote.SessionID:
+		case in.ID == local.ID && in.Node == "":
+		default:
+			t.Fatalf("watched instance %+v", in)
+		}
+	}
+	nc, _ := node.client()
+	second, _ := node.start(nc, "second")
+	if f := nextUpdate(t, watcher, second.ID, anyUpdate); f.Instance == nil || f.Instance.Node != "n64" || f.Error != nil {
+		t.Fatalf("update for the node's new instance = %+v", f)
+	}
+
+	if list := request(t, plain, Frame{Type: TypeListInstances, ID: "list"}); len(list.Instances) != 1 || list.Instances[0].ID != local.ID {
+		t.Fatalf("client without the opt-in lists %+v, want only the local instance", list.Instances)
+	}
+	p := dialPeer(t, r.origin)
+	if list := p.request(Frame{Type: TypeListInstances, ID: "list"}); len(list.Instances) != 1 || list.Instances[0].ID != local.ID {
+		t.Fatalf("peer lists %+v, want only the local instance", list.Instances)
+	}
+	for _, f := range remoteRequests(remote.ID) {
+		wantMessage(t, request(t, plain, f), f.ID, CodeNotFound, "instance not found")
+		wantMessage(t, p.request(f), f.ID, CodeNotFound, "instance not found")
+	}
+	for _, kind := range []string{TypeAttach, TypeCommand, TypeStopInstance} {
+		if n := r.count(kind); n != 0 {
+			t.Fatalf("origin sent the node %d %s frames", n, kind)
+		}
+	}
+}
+
+func TestNodeInstanceSummaryFollowsClientOptIns(t *testing.T) {
+	r, _, remote, w := linkedNode(t)
+	prompts := r.client(OperationInstanceNodes, OperationInstancePrompts)
+	plain := r.client(OperationInstanceNodes)
+	named := remote
+	named.FirstPrompt = "Fix the picker"
+	mustSend(t, w.link, Frame{Type: TypeRegister, Instance: &named})
+
+	got := waitInstance(t, prompts, remote.ID, func(in *Instance) bool { return in != nil && in.FirstPrompt == named.FirstPrompt })
+	if got.Node != "n64" {
+		t.Fatalf("instance = %+v, want node n64", got)
+	}
+	if got := waitInstance(t, plain, remote.ID, isLinked); got.FirstPrompt != "" || got.Node != "n64" {
+		t.Fatalf("client without the prompt option got %+v", got)
+	}
+}
+
+func TestNodeInstanceAttachSharesOneSubscription(t *testing.T) {
+	r, _, remote, w := linkedNode(t)
+	a := r.client(OperationInstanceNodes)
+	b := r.client(OperationInstanceNodes)
+	attach := Frame{Type: TypeAttach, ID: "attach", InstanceID: remote.ID}
+	got := request(t, a, attach)
+	if got.Error != nil || got.Instance == nil || got.Instance.ID != remote.ID || got.Instance.Node != "n64" || got.SessionID != remote.SessionID {
+		t.Fatalf("attach = %+v (error %v)", got, got.Error)
+	}
+
+	event := func(offset uint64, links ...*Link) {
+		t.Helper()
+		position := Position{InstanceID: remote.ID, Epoch: "epoch", Offset: offset}
+		payload := fmt.Sprintf(`{"type":"message","n":%d}`, offset)
+		mustSend(t, w.link, Frame{Type: TypeEvent, Position: &position, Event: json.RawMessage(payload)})
+		for _, l := range links {
+			ev := readFrame(t, l)
+			if ev.Type != TypeEvent || ev.InstanceID != remote.ID || ev.SessionID != remote.SessionID || ev.Position == nil || *ev.Position != position || string(ev.Event) != payload {
+				t.Fatalf("event = %+v, want %s at %+v", ev, payload, position)
+			}
+		}
+	}
+	event(1, a)
+
+	if got := request(t, b, attach); got.Error != nil || got.Instance == nil || got.Instance.Node != "n64" {
+		t.Fatalf("second attach = %+v (error %v)", got, got.Error)
+	}
+	if n := r.count(TypeAttach); n != 1 {
+		t.Fatalf("origin sent %d attach frames, want one shared subscription", n)
+	}
+	event(2, a, b)
+
+	if got := request(t, a, Frame{Type: TypeDetach, ID: "detach", InstanceID: remote.ID}); got.Error != nil {
+		t.Fatalf("detach = %+v", got.Error)
+	}
+	if n := r.count(TypeDetach); n != 0 {
+		t.Fatalf("origin detached on the node with a client still attached")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitSent(TypeDetach, 1)
+	time.Sleep(quietPeriod)
+	if n := r.count(TypeDetach); n != 1 {
+		t.Fatalf("origin sent %d detach frames, want one", n)
+	}
+}
+
+func TestNodeInstanceCommandsCrossUnchanged(t *testing.T) {
+	r, _, remote, w := linkedNode(t)
+	c := r.client(OperationInstanceNodes)
+	relay := func(id, command string, reply Frame) Frame {
+		t.Helper()
+		requestID := uuid.NewString()
+		mustSend(t, c, Frame{Type: TypeCommand, ID: id, RequestID: requestID, InstanceID: remote.ID, Command: json.RawMessage(command)})
+		routed := nextCommand(t, w)
+		if routed.Type != TypeCommand || routed.InstanceID != remote.ID || routed.RequestID != requestID || string(routed.Command) != command {
+			t.Fatalf("worker got %+v, want %s with request_id %s", routed, command, requestID)
+		}
+		reply.Type, reply.ID = TypeResponse, routed.ID
+		mustSend(t, w.link, reply)
+		got := readFrame(t, c)
+		if got.Type != TypeResponse || got.ID != id || got.RequestID != requestID || got.InstanceID != remote.ID {
+			t.Fatalf("reply = %+v, want the answer to %s", got, id)
+		}
+		return got
+	}
+
+	const replay = `{"events":[{"type":"message","text":"hi"}],"position":{"instance_id":"x","epoch":"e","offset":7}}`
+	if got := relay("replay", `{"type":"replay_events","args":{"after":3}}`, Frame{Result: json.RawMessage(replay)}); got.Error != nil || string(got.Result) != replay {
+		t.Fatalf("replay result = %s (error %v), want %s", got.Result, got.Error, replay)
+	}
+	refusal := Error{Code: CodeBusy, Message: "a run is active"}
+	if got := relay("busy", `{"type":"prompt","args":{"text":"hi"}}`, Frame{Error: &refusal}); got.Error == nil || *got.Error != refusal {
+		t.Fatalf("worker error = %v, want %v", got.Error, refusal)
+	}
+
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: remote.ID})
+	stop := nextCommand(t, w)
+	if stop.Type != TypeCommand || string(stop.Command) != `{"type":"shutdown"}` {
+		t.Fatalf("stop reached the worker as %+v", stop)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if got := readFrame(t, c); got.ID != "stop" || got.Error != nil || string(got.Result) != `{"ok":true}` {
+		t.Fatalf("stop reply = %+v (error %v)", got, got.Error)
+	}
+}
+
+func TestNodeUnsafeInstanceIsRefusedAtTheOrigin(t *testing.T) {
+	node := startN64(t)
+	nc, _ := node.client()
+	mustSend(t, nc, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: node.cwd})
+	node.nextWorker()
+	started := readFrame(t, nc)
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe {
+		t.Fatalf("unsafe start = %+v (error %v)", started, started.Error)
+	}
+	r := newNodeRig(t, unixDialer(node.path))
+	c := r.client(OperationInstanceNodes)
+	if got := waitInstance(t, c, started.Instance.ID, isLinked); !got.Unsafe || got.Node != "n64" {
+		t.Fatalf("listed %+v, want it marked unsafe", got)
+	}
+	const refusal = "instance runs outside the sandbox on n64; control it from that machine"
+	for _, f := range remoteRequests(started.Instance.ID) {
+		wantMessage(t, request(t, c, f), f.ID, CodeUnauthorized, refusal)
+	}
+	for _, kind := range []string{TypeAttach, TypeCommand, TypeStopInstance} {
+		if n := r.count(kind); n != 0 {
+			t.Fatalf("origin sent the node %d %s frames", n, kind)
+		}
+	}
+}
+
+func TestNodeLinkLossLeavesInstancesUnreachable(t *testing.T) {
+	r, node, remote, w := linkedNode(t)
+	plain := r.client()
+	local, lw := r.origin.start(plain, "local")
+	watcher := r.client(OperationInstanceNodes)
+	request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	attached := r.client(OperationInstanceNodes)
+	if got := request(t, attached, Frame{Type: TypeAttach, ID: "first", InstanceID: remote.ID}); got.Error != nil {
+		t.Fatalf("attach = %+v", got.Error)
+	}
+	requestID := uuid.NewString()
+	mustSend(t, attached, Frame{Type: TypeCommand, ID: "prompt", RequestID: requestID, InstanceID: remote.ID, Command: json.RawMessage(`{"type":"prompt"}`)})
+	if routed := nextCommand(t, w); routed.RequestID != requestID {
+		t.Fatalf("worker got %+v, want the prompt", routed)
+	}
+
+	r.cut()
+	resp := readFrame(t, attached)
+	wantMessage(t, resp, "prompt", CodeOutcomeUnknown, "link to node n64 was lost after the request was sent; its outcome is unknown")
+	if resp.RequestID != requestID || resp.InstanceID != remote.ID {
+		t.Fatalf("outcome unknown reply = %+v", resp)
+	}
+	ev := readFrame(t, attached)
+	if ev.Type != TypeEvent || ev.InstanceID != remote.ID || ev.Error == nil || ev.Error.Code != CodeNodeLinkLost ||
+		ev.Error.Message != "link to node n64 was lost; the instance may still be running" {
+		t.Fatalf("attached client got %+v (error %v), want the end of its subscription", ev, ev.Error)
+	}
+	nextUpdate(t, watcher, remote.ID, linkedAs(LinkUnreachable))
+	for _, f := range remoteRequests(remote.ID) {
+		wantMessage(t, request(t, attached, f), f.ID, CodeUnavailable, "node n64 is unreachable")
+	}
+
+	mustSend(t, plain, Frame{Type: TypeCommand, ID: "local", InstanceID: local.ID, Command: json.RawMessage(`{"type":"get_state"}`)})
+	routed := nextCommand(t, lw)
+	mustSend(t, lw.link, Frame{Type: TypeResponse, ID: routed.ID, Result: json.RawMessage(`{}`)})
+	if got := readFrame(t, plain); got.ID != "local" || got.Error != nil {
+		t.Fatalf("local command reply = %+v (error %v)", got, got.Error)
+	}
+	nc, _ := node.client()
+	if list := request(t, nc, Frame{Type: TypeListInstances, ID: "list"}); len(list.Instances) != 1 || list.Instances[0].LinkState != LinkConnected {
+		t.Fatalf("node lists %+v, want its worker still connected", list.Instances)
+	}
+
+	r.refuse.Store(false)
+	nextUpdate(t, watcher, remote.ID, linkedAs(LinkConnected))
+	if got := request(t, attached, Frame{Type: TypeAttach, ID: "again", InstanceID: remote.ID}); got.Error != nil || got.Instance == nil {
+		t.Fatalf("attach after relinking = %+v (error %v)", got, got.Error)
+	}
+}
+
+func TestRestartedNodeKeepsMissingInstancesForAWhile(t *testing.T) {
+	shortenRegisterGrace(t, 300*time.Millisecond)
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve))
+	watcher := r.client(OperationInstanceNodes)
+	request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	gone := Instance{ID: "gone", SessionID: "gone-session", LinkState: LinkConnected}
+	back := Instance{ID: "back", SessionID: "back-session", LinkState: LinkConnected}
+	n.next(t).list(t, gone, back)
+	awaitUpdates(t, watcher, map[string]func(Frame) bool{gone.ID: linkedAs(LinkConnected), back.ID: linkedAs(LinkConnected)})
+
+	n.restart("second")
+	r.cut()
+	awaitUpdates(t, watcher, map[string]func(Frame) bool{gone.ID: linkedAs(LinkUnreachable), back.ID: linkedAs(LinkUnreachable)})
+	r.refuse.Store(false)
+	s := n.next(t)
+	s.list(t)
+	// back's worker registers with the restarted node within the grace period.
+	mustSend(t, s.link, Frame{Type: TypeInstanceUpdate, InstanceID: back.ID, SessionID: back.SessionID, Instance: &back})
+	awaitUpdates(t, watcher, map[string]func(Frame) bool{gone.ID: linkedAs(LinkDisconnected), back.ID: linkedAs(LinkConnected)})
+
+	deadline := time.Now().Add(testTimeout)
+	for {
+		f := readFrame(t, watcher)
+		if f.Type == TypeInstanceUpdate && f.InstanceID == back.ID && f.Instance == nil {
+			t.Fatalf("registered instance was removed: %+v", f)
+		}
+		if f.Type == TypeInstanceUpdate && f.InstanceID == gone.ID && isRemoval(f) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("missing instance was never removed")
+		}
+	}
+	// One grace period covers both, so back's fate is settled.
+	probe := r.client(OperationInstanceNodes)
+	if got := waitInstance(t, probe, back.ID, func(in *Instance) bool { return in != nil }); got.LinkState != LinkConnected {
+		t.Fatalf("registered instance = %+v, want it connected", got)
+	}
+	waitInstance(t, probe, gone.ID, func(in *Instance) bool { return in == nil })
+}
+
+func TestNodeInstanceGoneWhileAwayIsRemoved(t *testing.T) {
+	n := newScriptNode("same", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve))
+	watcher := r.client(OperationInstanceNodes)
+	request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	gone := Instance{ID: "gone", SessionID: "gone-session", LinkState: LinkConnected}
+	n.next(t).list(t, gone)
+	nextUpdate(t, watcher, gone.ID, linkedAs(LinkConnected))
+
+	r.cut()
+	nextUpdate(t, watcher, gone.ID, linkedAs(LinkUnreachable))
+	r.refuse.Store(false)
+	n.next(t).list(t)
+	if f := nextUpdate(t, watcher, gone.ID, anyUpdate); !isRemoval(f) {
+		t.Fatalf("update = %+v (error %v), want the instance removed at once", f, f.Error)
+	}
+}
+
+func TestRemovedNodeTakesItsInstances(t *testing.T) {
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve))
+	watcher := r.client(OperationInstanceNodes)
+	request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	inst := Instance{ID: "remote", SessionID: "remote-session", LinkState: LinkConnected}
+	n.next(t).list(t, inst)
+	nextUpdate(t, watcher, inst.ID, linkedAs(LinkConnected))
+
+	r.config.mu.Lock()
+	r.config.peers = nil
+	r.config.mu.Unlock()
+	if f := nextUpdate(t, watcher, inst.ID, anyUpdate); !isRemoval(f) {
+		t.Fatalf("update = %+v (error %v), want the instance removed, not unreachable", f, f.Error)
+	}
+}
+
+func TestStalledNodeLinkIsClosedByTheNodesBound(t *testing.T) {
+	node := startN64(t)
+	nc, _ := node.client()
+	remote, w := node.start(nc, "remote")
+	// Only the node can end this link: the origin's probe waits longer than
+	// the test runs.
+	patient := func(co *coordinator) {
+		co.peerTiming.probeInterval, co.peerTiming.probeTimeout = time.Minute, time.Minute
+	}
+	r := newNodeRig(t, unixDialer(node.path), patient)
+	waitInstance(t, r.client(OperationInstanceNodes), remote.ID, isLinked)
+	watcher := r.client(OperationInstanceNodes)
+	request(t, watcher, Frame{Type: TypeWatchInstances, ID: "watch"})
+	// This client stops reading too, so the origin may drop it later.
+	if got := request(t, r.client(OperationInstanceNodes), Frame{Type: TypeAttach, ID: "attach", InstanceID: remote.ID}); got.Error != nil {
+		t.Fatalf("attach = %+v", got.Error)
+	}
+	plain := r.client()
+	local, lw := r.origin.start(plain, "local")
+	observer := dialPeer(t, node)
+	if got := observer.request(Frame{Type: TypeAttach, ID: "observe", InstanceID: remote.ID}); got.Error != nil {
+		t.Fatalf("observer attach = %+v", got.Error)
+	}
+
+	r.conn().stall()
+	event := eventFrame(32 << 10)
+	for i := range 200 {
+		mustSend(t, w.link, event)
+		if f := observer.next(); f.Type != TypeEvent {
+			t.Fatalf("observer got %+v after %d events", f, i)
+		}
+	}
+	start := time.Now()
+	mustSend(t, plain, Frame{Type: TypeCommand, ID: "local", InstanceID: local.ID, Command: json.RawMessage(`{"type":"get_state"}`)})
+	routed := nextCommand(t, lw)
+	mustSend(t, lw.link, Frame{Type: TypeResponse, ID: routed.ID, Result: json.RawMessage(`{}`)})
+	if got := readFrame(t, plain); got.ID != "local" || got.Error != nil {
+		t.Fatalf("local command reply = %+v (error %v)", got, got.Error)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("local command took %v with a stalled node link", elapsed)
+	}
+
+	r.conn().resume()
+	nextUpdate(t, watcher, remote.ID, linkedAs(LinkUnreachable))
+}
+
+func TestSavedSessionsOnNode(t *testing.T) {
+	sessions := []SessionSummary{{ID: uuid.NewString(), Name: "Fix the picker", LastModified: "2026-12-02T00:00:00Z", MessageCount: 4}}
+	node := startN64(t, WithSessionList(func(context.Context, string) ([]SessionSummary, error) { return sessions, nil }))
+	r := newNodeRig(t, unixDialer(node.path))
+	r.waitSent(TypeWatchInstances, 1)
+	c := r.client(OperationInstanceNodes)
+	got := request(t, c, Frame{Type: TypeListSessions, ID: "list", CWD: node.cwd, Node: "n64"})
+	if got.Error != nil || !reflect.DeepEqual(got.Sessions, sessions) {
+		t.Fatalf("list_sessions = %+v (error %v), want %+v", got.Sessions, got.Error, sessions)
+	}
+
+	launchID := newLaunchID()
+	sessionID := uuid.NewString()
+	resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: launchID, CWD: node.cwd, SessionID: sessionID, Node: "n64"}
+	mustSend(t, c, resume)
+	launched := node.nextWorker()
+	if launched.req.LaunchRequestID != launchID || launched.req.SessionID != sessionID || launched.req.Unsafe {
+		t.Fatalf("node launched %+v, want session %s under launch %s in the sandbox", launched.req, sessionID, launchID)
+	}
+	started := readFrame(t, c)
+	if started.Error != nil || started.RequestID != launchID || started.Instance == nil || started.Instance.ID != launched.req.InstanceID || started.Instance.Node != "n64" {
+		t.Fatalf("start = %+v (error %v)", started, started.Error)
+	}
+
+	probe := r.client(OperationInstanceNodes)
+	id := started.Instance.ID
+	waitInstance(t, probe, id, isLinked)
+	r.cut()
+	waitInstance(t, probe, id, listedAs(LinkUnreachable))
+	r.refuse.Store(false)
+	waitInstance(t, probe, id, isLinked)
+	resume.ID = "retry"
+	again := request(t, c, resume)
+	if again.Error != nil || again.Instance == nil || again.Instance.ID != id || again.Instance.Node != "n64" {
+		t.Fatalf("retry = %+v (error %v), want instance %s", again, again.Error, id)
+	}
+	select {
+	case w := <-node.workers:
+		t.Fatalf("retry launched %+v", w.req)
+	default:
+	}
+}
+
+func TestSavedSessionRefusalsOnNode(t *testing.T) {
+	node := startN64(t, WithSessionList(noSessions))
+	r := newNodeRig(t, unixDialer(node.path))
+	r.waitSent(TypeWatchInstances, 1)
+	c := r.client(OperationInstanceNodes)
+	plain := r.client()
+	resume := func(id string, change func(*Frame)) Frame {
+		f := Frame{Type: TypeStartInstance, ID: id, RequestID: newLaunchID(), CWD: node.cwd, SessionID: uuid.NewString(), Node: "n64"}
+		change(&f)
+		return f
+	}
+	same := func(*Frame) {}
+	for _, tc := range []struct {
+		link *Link
+		f    Frame
+		code string
+		msg  string
+	}{
+		{c, resume("unsafe", func(f *Frame) { f.Type = TypeStartUnsafeInstance }), CodeUnauthorized, "an instance outside the sandbox can't be started on another node"},
+		{c, resume("new", func(f *Frame) { f.SessionID = "" }), CodeInvalidFrame, "only a saved session can be started on another node"},
+		{c, resume("elsewhere", func(f *Frame) { f.Node = "elsewhere" }), CodeNotFound, "node not found"},
+		{plain, resume("plain", same), CodeNotFound, "node not found"},
+		{c, Frame{Type: TypeListSessions, ID: "list-elsewhere", CWD: node.cwd, Node: "elsewhere"}, CodeNotFound, "node not found"},
+		{plain, Frame{Type: TypeListSessions, ID: "list-plain", CWD: node.cwd, Node: "n64"}, CodeNotFound, "node not found"},
+	} {
+		wantMessage(t, request(t, tc.link, tc.f), tc.f.ID, tc.code, tc.msg)
+	}
+	if n := r.count(TypeStartInstance) + r.count(TypeListSessions); n != 0 {
+		t.Fatalf("origin relayed %d refused requests", n)
+	}
+
+	r.cut()
+	waitNode(t, c, "n64", func(n Node) bool { return n.State != NodeConnected })
+	wantMessage(t, request(t, c, resume("down", same)), "down", CodeUnavailable, "node n64 is unreachable")
+	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, ID: "list-down", CWD: node.cwd, Node: "n64"}), "list-down", CodeUnavailable,
+		"node n64 is unreachable")
+}
+
+func TestNodeInstanceBoundsAndOwnership(t *testing.T) {
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve))
+	plain := r.client()
+	local, _ := r.origin.start(plain, "local")
+	listing := []Instance{{ID: local.ID, SessionID: "taken", LinkState: LinkConnected}}
+	for i := range maxNodeInstances + 1 {
+		listing = append(listing, Instance{ID: fmt.Sprintf("i%03d", i), LinkState: LinkConnected})
+	}
+	n.next(t).list(t, listing...)
+
+	c := r.client(OperationInstanceNodes)
+	waitInstance(t, c, "i000", isLinked)
+	list := request(t, c, Frame{Type: TypeListInstances, ID: "list"})
+	var remotes int
+	for _, in := range list.Instances {
+		switch {
+		case in.ID == local.ID:
+			if in.Node != "" || in.SessionID != local.SessionID {
+				t.Fatalf("local instance = %+v, want it untouched by the node's", in)
+			}
+		case in.Node == "n64":
+			remotes++
+		}
+	}
+	if remotes != maxNodeInstances {
+		t.Fatalf("origin lists %d of the node's instances, want %d", remotes, maxNodeInstances)
+	}
+	if extra := fmt.Sprintf("i%03d", maxNodeInstances); slices.ContainsFunc(list.Instances, func(in Instance) bool { return in.ID == extra }) {
+		t.Fatalf("origin lists %s beyond the bound", extra)
+	}
+}
+
+func TestNodeWithoutWatchGetsNoInstanceTraffic(t *testing.T) {
+	n := newScriptNode("old", TypeListNodes)
+	r := newNodeRig(t, pipeDialer(n.serve))
+	s := n.next(t)
+	c := r.client(OperationInstanceNodes)
+	waitNode(t, c, "n64", inState(NodeConnected))
+	resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: t.TempDir(), SessionID: uuid.NewString(), Node: "n64"}
+	wantMessage(t, request(t, c, resume), "resume", CodeUnavailable, "node n64 is unreachable")
+	select {
+	case f := <-s.frames:
+		t.Fatalf("origin sent the node %+v", f)
+	case <-time.After(quietPeriod):
+	}
+	if list := request(t, c, Frame{Type: TypeListInstances, ID: "list"}); len(list.Instances) != 0 {
+		t.Fatalf("origin lists %+v for a node it can't watch", list.Instances)
+	}
+}

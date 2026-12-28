@@ -312,6 +312,9 @@ func (m *peerManager) lookup(name string) (Peer, Node, bool) {
 // redialing, keeps its last failure until a session connects or fails
 // differently.
 func (m *peerManager) runPeer(ctx context.Context, l *peerLink) {
+	// runPeer ends only with ctx: the node was removed or relinked with new
+	// settings, or the coordinator is stopping.
+	defer m.co.forgetNode(l.peer.Name)
 	backoff := peerBackoff{timing: m.timing}
 	for {
 		connectedAt, err := m.session(ctx, l)
@@ -397,13 +400,22 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	}()
 
 	handshakeCtx, cancel := context.WithTimeout(ctx, m.timing.handshake)
-	welcome, err := link.handshake(handshakeCtx, Frame{Role: RolePeer}, m.timing.handshake)
+	welcome, err := link.handshake(handshakeCtx, Frame{Role: RolePeer, Operations: peerHelloOperations}, m.timing.handshake)
 	cancel()
 	if err != nil {
 		return connectedAt, fmt.Errorf("%w: %w", errPeerHandshake, err)
 	}
 	if !slices.Contains(welcome.Operations, TypeListNodes) {
 		return connectedAt, errPeerNoNodes
+	}
+
+	// A node that can be watched carries its instances' traffic on this
+	// link. The coordinator learns that the session ended after the reader
+	// stopped and before the node's state changes.
+	var route *instanceRoute
+	if slices.Contains(welcome.Operations, TypeWatchInstances) {
+		route = newInstanceRoute(l.peer.Name, link, welcome.Generation)
+		defer m.closeRoute(ctx, route)
 	}
 
 	// The transport's read error may carry a *PeerDialError, so it joins
@@ -419,14 +431,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 				readErr = failure
 				return
 			}
-			if f.Type != TypeResponse {
-				continue
-			}
-			select {
-			case replies <- f:
-			case <-link.Done():
-				return
-			}
+			m.dispatch(link, route, replies, f)
 		}
 	}()
 	defer func() {
@@ -436,6 +441,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	}()
 
 	self := m.co.localIdentity().NodeID
+	var watching bool
 	for {
 		id := uuid.NewString()
 		if err = link.Send(Frame{Type: TypeListNodes, ID: id}); err != nil {
@@ -455,6 +461,12 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 			connectedAt = time.Now()
 		}
 		m.record(l, remote)
+		// Only a node that answered as itself, and not as this machine, is
+		// watched.
+		if route != nil && !watching {
+			m.co.openNodeRoute(route)
+			watching = true
+		}
 		timer := time.NewTimer(m.timing.probeInterval)
 		select {
 		case <-timer.C:
@@ -466,6 +478,46 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 			return connectedAt, ctx.Err()
 		}
 	}
+}
+
+// dispatch hands one frame from the node to whoever waits for it, without
+// blocking: the coordinator only queues frames under co.mu.
+func (m *peerManager) dispatch(link *Link, route *instanceRoute, replies chan Frame, f Frame) {
+	switch f.Type {
+	case TypePing:
+		send(link, Frame{Type: TypePong})
+	case TypeResponse:
+		if route != nil && m.co.nodeResponse(route, f) {
+			return
+		}
+		// The probe takes only the reply to its current request, so a reply
+		// still queued is stale. The reader is the only sender, so the
+		// channel has room once it is drained.
+		select {
+		case replies <- f:
+		default:
+			select {
+			case <-replies:
+			default:
+			}
+			replies <- f
+		}
+	case TypeInstanceUpdate, TypeEvent:
+		if route != nil {
+			m.co.nodeFrame(route, f)
+		}
+	}
+}
+
+// closeRoute tells the coordinator that route's session ended. A session
+// whose context ended while the coordinator runs was ended by reconcile: its
+// node was removed or relinked with new settings, so its instances go too.
+func (m *peerManager) closeRoute(ctx context.Context, route *instanceRoute) {
+	if ctx.Err() != nil && m.co.ctx.Err() == nil {
+		m.co.removeNodeRoute(route)
+		return
+	}
+	m.co.loseNodeRoute(route)
 }
 
 // await returns the reply to request id. Replies to anything else are ignored.

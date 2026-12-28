@@ -151,6 +151,14 @@ type coordinator struct {
 	nodeQueues map[string]*nodeQueue
 	// runningCommands counts the commands running here for peers.
 	runningCommands int
+	// remotes holds the instances on other nodes, by instance ID.
+	remotes map[string]*remoteInstance
+	// nodeRoutes holds each node's link while it carries instance traffic,
+	// by node name.
+	nodeRoutes map[string]*instanceRoute
+	// nodeGenerations is each node coordinator's generation as of its last
+	// listing, by node name. It outlives the node's links.
+	nodeGenerations map[string]string
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
@@ -191,6 +199,8 @@ type client struct {
 type pendingRef struct {
 	instanceID string
 	routeID    string
+	// node names the node a request was routed to.
+	node string
 }
 
 type route struct {
@@ -733,6 +743,7 @@ func (co *coordinator) register(link *Link, hello Frame) (*worker, *Error) {
 		w.lastPong = time.Now()
 	}
 	co.workers[record.ID] = w
+	co.evictRemote(record.ID)
 	co.recordRunning(w)
 	ops := []string{TypeCommand, TypeRegister, TypeEvent, TypeResponse}
 	if co.peers != nil {
@@ -770,6 +781,7 @@ func (co *coordinator) dropClient(c *client) {
 	if c.peer {
 		co.peerClients--
 	}
+	co.leaveRemotes(c)
 	for _, ref := range c.pending {
 		if w := co.workers[ref.instanceID]; w != nil && ref.routeID != "" {
 			delete(w.routes, ref.routeID)
@@ -1200,6 +1212,10 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 			return
 		}
 	}
+	if ri := co.remoteTarget(c, f); ri != nil {
+		co.routeToNode(c, f, ri)
+		return
+	}
 	switch f.Type {
 	case TypeListInstances:
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Generation: co.generation, Instances: co.instances(c)})
@@ -1232,15 +1248,8 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 		delete(c.subs, f.InstanceID)
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, InstanceID: f.InstanceID})
 	case TypeCommand:
-		if !isObject(f.Command) {
-			replyError(c, f, CodeInvalidFrame, "command object required")
-			return
-		}
-		var nested struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(f.Command, &nested); err != nil || nested.Type == "" || nested.Type == "shutdown" {
-			replyError(c, f, CodeInvalidFrame, "command type required; use stop_instance for shutdown")
+		if msg := commandRefusal(f.Command); msg != "" {
+			replyError(c, f, CodeInvalidFrame, msg)
 			return
 		}
 		co.forward(c, f, f.Command)
@@ -1275,6 +1284,20 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 	default:
 		replyError(c, f, CodeInvalidFrame, "unexpected frame type")
 	}
+}
+
+// commandRefusal says why cmd can't be routed as a command, or returns "".
+func commandRefusal(cmd json.RawMessage) string {
+	if !isObject(cmd) {
+		return "command object required"
+	}
+	var nested struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(cmd, &nested); err != nil || nested.Type == "" || nested.Type == "shutdown" {
+		return "command type required; use stop_instance for shutdown"
+	}
+	return ""
 }
 
 // authorizePeer decides what a peer's request may do here. It requires
@@ -1324,10 +1347,6 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 		replyError(c, f, CodeInvalidFrame, "start_instance requires a UUIDv7 request_id")
 		return
 	}
-	if f.Node != "" {
-		replyError(c, f, CodeUnavailable, "saved sessions on other nodes can't be resumed yet")
-		return
-	}
 	if name, err := NormalizeInstanceName(f.Name); err != nil || name != f.Name {
 		replyError(c, f, CodeInvalidFrame, "invalid instance name")
 		return
@@ -1341,6 +1360,10 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 	}
 	if !filepath.IsAbs(f.CWD) {
 		replyError(c, f, CodeInvalidFrame, "absolute cwd required")
+		return
+	}
+	if f.Node != "" {
+		co.startOnNode(c, f)
 		return
 	}
 	if e := admit(c, f.ID); e != nil {
@@ -1832,10 +1855,17 @@ func (co *coordinator) instanceSummary(c *client, w *worker) Instance {
 	return inst
 }
 
+// instances lists the local workers and, for a client that sees other
+// nodes, their instances.
 func (co *coordinator) instances(c *client) []Instance {
 	list := make([]Instance, 0, len(co.workers))
 	for _, w := range co.workers {
 		list = append(list, co.instanceSummary(c, w))
+	}
+	if c.instanceNodes {
+		for _, ri := range co.remotes {
+			list = append(list, remoteSummary(c, ri))
+		}
 	}
 	slices.SortFunc(list, func(a, b Instance) int { return cmp.Compare(a.ID, b.ID) })
 	return list

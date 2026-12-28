@@ -95,8 +95,8 @@ func TestListSessionsRefusals(t *testing.T) {
 	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, ID: "relative", CWD: "project"}), "relative", CodeInvalidFrame, badRequest)
 	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, ID: "correlated", RequestID: "x", CWD: h.cwd}), "correlated", CodeInvalidFrame, badRequest)
 	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, CWD: h.cwd}), "", CodeInvalidFrame, badRequest)
-	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, ID: "node", CWD: h.cwd, Node: "n64"}), "node", CodeUnavailable,
-		"saved sessions on other nodes aren't available yet")
+	wantMessage(t, request(t, c, Frame{Type: TypeListSessions, ID: "node", CWD: h.cwd, Node: "n64"}), "node", CodeNotFound,
+		"node not found")
 	wantMessage(t, p.request(Frame{Type: TypeListSessions, ID: "node", CWD: h.cwd, Node: "n64"}), "node", CodeInvalidFrame,
 		"a node lists saved sessions only for itself")
 	wantMessage(t, p.request(Frame{Type: TypeListSessions, ID: "relative", CWD: "project"}), "relative", CodeInvalidFrame, badRequest)

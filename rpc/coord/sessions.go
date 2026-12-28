@@ -16,9 +16,9 @@ func WithSessionList(fn SessionListFunc) RecoverableOption {
 	return func(co *coordinator) { co.sessionList = fn }
 }
 
-// listSessions answers list_sessions from this machine's disk. Like a
-// directory lookup, the read is serialized on c's link, bounded, and off the
-// registry lock.
+// listSessions answers list_sessions from this machine's disk, or relays it
+// to the node it names. Like a directory lookup, the read is serialized on
+// c's link, bounded, and off the registry lock.
 func (co *coordinator) listSessions(c *client, f Frame) {
 	if f.ID == "" || f.RequestID != "" || !filepath.IsAbs(f.CWD) {
 		replyError(c, f, CodeInvalidFrame, "request id and absolute project directory required")
@@ -29,7 +29,7 @@ func (co *coordinator) listSessions(c *client, f Frame) {
 			replyError(c, f, CodeInvalidFrame, "a node lists saved sessions only for itself")
 			return
 		}
-		replyError(c, f, CodeUnavailable, "saved sessions on other nodes aren't available yet")
+		co.listSessionsOnNode(c, f)
 		return
 	}
 	if co.sessionList == nil {
