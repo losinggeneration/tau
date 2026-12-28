@@ -47,7 +47,9 @@ var protectedGitEntries = []string{"hooks", "config"}
 
 var contextFileNames = []string{"AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"}
 
-// sandboxTarget describes the agent process a sandbox is built for.
+// sandboxTarget describes the process a sandbox is built for. A command
+// another machine runs here leaves cfgDir, sessionDir, workerSocket and
+// executables empty.
 type sandboxTarget struct {
 	cfgDir, sessionDir, cwd, home string
 	// clientSocket is the coordinator's client socket, which no mount may
@@ -70,46 +72,79 @@ type sandboxTarget struct {
 // read-only when a read-write mount contains it, and a read-write mount at or
 // inside it is refused.
 func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, workTree, error) {
+	mounts, tree, err := projectMounts(target)
+	if err != nil {
+		return mounts, tree, err
+	}
+	if err := addAgentMounts(&mounts, global, target, tree.root); err != nil {
+		return mounts, tree, err
+	}
+	return finishMounts(mounts, target, tree)
+}
+
+// nodeCommandMounts lists what a command another machine runs in a project
+// here needs, and returns the project: the project and its git directories,
+// and the extra roots sync granted it, read-only. It gets none of Tau's
+// configuration, sessions or sockets.
+func nodeCommandMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
+	mounts, tree, err := projectMounts(target)
+	if err != nil {
+		return mounts, tree, err
+	}
+	return finishMounts(mounts, target, tree)
+}
+
+// projectMounts starts the mounts every sandbox for a project gets: the
+// project and its git directories read-write, with the entries in them that
+// run code outside the sandbox read-only.
+func projectMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
 	var mounts sandbox.Mounts
 	tree, err := projectRoot(target.cwd, target.home)
 	if err != nil {
 		return mounts, tree, err
 	}
-	project := tree.root
-	mounts.ReadWrite = append(mounts.ReadWrite, project, target.cfgDir)
+	mounts.ReadWrite = append(mounts.ReadWrite, tree.root)
 	mounts.ReadWrite = append(mounts.ReadWrite, tree.gitDirs...)
-	writable := []string{target.sessionDir}
-	if target.workerSocket != "" {
-		mounts.ReadOnly = append(mounts.ReadOnly, filepath.Dir(target.workerSocket))
-	}
-	for _, name := range protectedConfigDirs {
-		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
-			return mounts, tree, fmt.Errorf("create protected directory: %w", err)
-		}
-	}
-	for _, dir := range writable {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return mounts, tree, fmt.Errorf("create sandbox directory: %w", err)
-		}
-		mounts.ReadWrite = append(mounts.ReadWrite, dir)
-	}
-
-	for _, base := range []string{target.cfgDir, filepath.Join(project, ".tau")} {
-		for _, name := range protectedConfigEntries {
-			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(base, name))
-		}
-	}
-	for _, pattern := range daemonState {
-		matches, err := filepath.Glob(filepath.Join(target.cfgDir, pattern))
-		if err != nil {
-			return mounts, tree, fmt.Errorf("find daemon state: %w", err)
-		}
-		mounts.ReadOnly = append(mounts.ReadOnly, matches...)
+	for _, name := range protectedConfigEntries {
+		mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(tree.root, ".tau", name))
 	}
 	for _, dir := range tree.gitDirs {
 		for _, name := range protectedGitEntries {
 			mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(dir, name))
 		}
+	}
+	return mounts, tree, nil
+}
+
+// addAgentMounts adds what an agent process needs besides its project:
+// Tau's configuration directory and its session directory read-write, the
+// worker socket's directory, protected configuration, daemon state,
+// packages, artifacts, its executables and the context files above project
+// read-only.
+func addAgentMounts(mounts *sandbox.Mounts, global *ai.Settings, target sandboxTarget, project string) error {
+	mounts.ReadWrite = append(mounts.ReadWrite, target.cfgDir)
+	if target.workerSocket != "" {
+		mounts.ReadOnly = append(mounts.ReadOnly, filepath.Dir(target.workerSocket))
+	}
+	for _, name := range protectedConfigDirs {
+		if err := os.MkdirAll(filepath.Join(target.cfgDir, name), 0o700); err != nil {
+			return fmt.Errorf("create protected directory: %w", err)
+		}
+	}
+	if err := os.MkdirAll(target.sessionDir, 0o700); err != nil {
+		return fmt.Errorf("create sandbox directory: %w", err)
+	}
+	mounts.ReadWrite = append(mounts.ReadWrite, target.sessionDir)
+
+	for _, name := range protectedConfigEntries {
+		mounts.ReadOnly = appendExisting(mounts.ReadOnly, filepath.Join(target.cfgDir, name))
+	}
+	for _, pattern := range daemonState {
+		matches, err := filepath.Glob(filepath.Join(target.cfgDir, pattern))
+		if err != nil {
+			return fmt.Errorf("find daemon state: %w", err)
+		}
+		mounts.ReadOnly = append(mounts.ReadOnly, matches...)
 	}
 	userPackages, _ := packageDirsFromSettings(global)
 	mounts.ReadOnly = appendExisting(mounts.ReadOnly, userPackages)
@@ -119,7 +154,7 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 	for _, executable := range target.executables {
 		resolved, err := filepath.EvalSymlinks(executable)
 		if err != nil {
-			return mounts, tree, fmt.Errorf("resolve executable: %w", err)
+			return fmt.Errorf("resolve executable: %w", err)
 		}
 		mounts.ReadOnly = append(mounts.ReadOnly, executable, resolved)
 	}
@@ -131,9 +166,16 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 			break
 		}
 	}
+	return nil
+}
+
+// finishMounts adds the granted roots and the policy directory's
+// protection, refuses mounts that expose the coordinator's client socket,
+// and sorts the result. It must see every read-write mount.
+func finishMounts(mounts sandbox.Mounts, target sandboxTarget, tree workTree) (sandbox.Mounts, workTree, error) {
 	if target.policyDir != "" {
 		if target.stateDir != "" {
-			granted, err := grantedRoots(target.policyDir, target.stateDir, project)
+			granted, err := grantedRoots(target.policyDir, target.stateDir, tree.root)
 			if err != nil {
 				return mounts, tree, err
 			}
@@ -362,11 +404,50 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 	if err != nil {
 		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
 	}
-	env = []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + tree.root}
+	return sandbox.Command(launcher, mounts, target), sandboxEnvironment(tree), nil
+}
+
+// sandboxedNodeCommand returns the argv and extra environment that run
+// target inside the sandbox for a command another machine runs in the
+// project at dir. daemonSocket is this daemon's client socket.
+func sandboxedNodeCommand(dir, daemonSocket string, target []string) (argv, env []string, err error) {
+	policyDir, err := sandbox.Dir()
+	if err != nil {
+		return nil, nil, err
+	}
+	launcher, err := sandbox.Launcher(policyDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	stateDir, err := mirrorStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	mounts, tree, err := nodeCommandMounts(sandboxTarget{
+		cwd:          dir,
+		home:         home,
+		clientSocket: daemonSocket,
+		policyDir:    policyDir,
+		stateDir:     stateDir,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
+	}
+	return sandbox.Command(launcher, mounts, target), sandboxEnvironment(tree), nil
+}
+
+// sandboxEnvironment is what a sandboxed process in tree adds to its
+// environment, for itself and the launcher.
+func sandboxEnvironment(tree workTree) []string {
+	env := []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + tree.root}
 	if tree.main != "" {
 		env = append(env, sandbox.MainProjectEnv+"="+tree.main)
 	}
-	return sandbox.Command(launcher, mounts, target), env, nil
+	return env
 }
 
 // enterSandbox replaces this process with the same tau command running

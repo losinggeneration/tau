@@ -96,7 +96,9 @@ func TestLocalNodeInfoDescribesThisMachine(t *testing.T) {
 	host, err := os.Hostname()
 	require.NoError(t, err)
 
-	node := localNodeInfo{id: "node-1", executable: executable}.node()
+	var probes int
+	check := &sandboxCheck{probe: func(context.Context) bool { probes++; return true }, now: time.Now}
+	node := localNodeInfo{id: "node-1", executable: executable, sandbox: check}.node()
 	require.Equal(t, "node-1", node.NodeID)
 	require.Equal(t, host, node.Host)
 	require.Equal(t, runtime.GOOS, node.OS)
@@ -106,19 +108,53 @@ func TestLocalNodeInfoDescribesThisMachine(t *testing.T) {
 	require.Equal(t, coord.ExecutableBuildID(executable), node.BuildID)
 	_, gitErr := exec.LookPath("git")
 	require.Equal(t, gitErr == nil, node.Git)
-	_, bwrapErr := exec.LookPath("bwrap")
-	require.Equal(t, bwrapErr == nil, node.Sandbox)
+	require.True(t, node.Sandbox, "the probe's answer wasn't reported")
+	require.Equal(t, 1, probes)
 
-	unsafe := localNodeInfo{id: "node-1", executable: executable, unsafe: true}.node()
+	unsafe := localNodeInfo{id: "node-1", executable: executable, unsafe: true, sandbox: check}.node()
 	require.False(t, unsafe.Sandbox, "a daemon started with --unsafe reported a usable sandbox")
+	require.Equal(t, 1, probes, "a daemon started with --unsafe probed the sandbox")
+
+	require.False(t, localNodeInfo{id: "node-1", executable: executable}.node().Sandbox, "no check reported a usable sandbox")
+}
+
+func TestSandboxCheckCachesProbe(t *testing.T) {
+	clock := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	var probes int
+	answer := false
+	check := &sandboxCheck{
+		probe: func(ctx context.Context) bool {
+			probes++
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline, "the probe has no time limit")
+			return answer
+		},
+		now: func() time.Time { return clock },
+	}
+	require.False(t, check.usable())
+	require.Equal(t, 1, probes)
+
+	answer = true
+	clock = clock.Add(59 * time.Second)
+	require.False(t, check.usable(), "a probe younger than a minute was repeated")
+	require.Equal(t, 1, probes)
+
+	clock = clock.Add(time.Second)
+	require.True(t, check.usable(), "a minute-old answer was reused")
+	require.Equal(t, 2, probes)
+
+	for range 5 {
+		require.True(t, check.usable())
+	}
+	require.Equal(t, 2, probes)
 }
 
 func TestWorkerLaunchDoesNotInheritTrustOverride(t *testing.T) {
-	inherited := []string{"TAU_COORD_TOKEN=old", "TAU_COORD_INSTANCE=old", "TAU_COORD_NODE=old", "TAU_COORD_LAUNCH_REQUEST=old", "TAU_COORD_SESSION=old", "TAU_COORD_SESSION_DIR=old", "TAU_COORD_INSTANCE_NAME=old", "PATH=/bin"}
-	if env := workerEnvironment(inherited, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance"}, ""); strings.Contains(strings.Join(env, "\n"), "TAU_COORD_LAUNCH_REQUEST") || strings.Contains(strings.Join(env, "\n"), "TAU_COORD_SESSION") {
+	inherited := []string{"TAU_COORD_TOKEN=old", "TAU_COORD_INSTANCE=old", "TAU_COORD_NODE=old", "TAU_COORD_LAUNCH_REQUEST=old", "TAU_COORD_SESSION=old", "TAU_COORD_SESSION_DIR=old", "TAU_COORD_INSTANCE_NAME=old", "TAU_COORD_AGENT_NODES=old", "PATH=/bin"}
+	if env := workerEnvironment(inherited, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance"}, "", nil); strings.Contains(strings.Join(env, "\n"), "TAU_COORD_LAUNCH_REQUEST") || strings.Contains(strings.Join(env, "\n"), "TAU_COORD_SESSION") || strings.Contains(strings.Join(env, "\n"), "TAU_COORD_AGENT_NODES") {
 		t.Fatalf("launch without a request ID inherited one: %q", env)
 	}
-	env := workerEnvironment(inherited, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance", LaunchRequestID: "request", SessionID: "saved", Name: "api work"}, "/saved/sessions")
+	env := workerEnvironment(inherited, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance", LaunchRequestID: "request", SessionID: "saved", Name: "api work"}, "/saved/sessions", nil)
 	joined := strings.Join(env, "\n")
 	for _, expected := range []string{"TAU_COORD_TOKEN=token", "TAU_COORD_INSTANCE=instance", "TAU_COORD_NODE=node", "TAU_COORD_LAUNCH_REQUEST=request", "TAU_COORD_SESSION=saved", "TAU_COORD_SESSION_DIR=/saved/sessions", "TAU_COORD_INSTANCE_NAME=api work", "PATH=/bin"} {
 		if !strings.Contains(joined, expected) {
@@ -131,7 +167,7 @@ func TestWorkerLaunchDoesNotInheritTrustOverride(t *testing.T) {
 }
 
 func TestWorkerEnvironmentDropsCoordinatorPWD(t *testing.T) {
-	env := workerEnvironment([]string{"PWD=/coordinator", "TAU_WEBSOCKET_TOKEN=bridge-only", "PWDX=keep", "PATH=/bin"}, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance"}, "")
+	env := workerEnvironment([]string{"PWD=/coordinator", "TAU_WEBSOCKET_TOKEN=bridge-only", "PWDX=keep", "PATH=/bin"}, "node", coord.LaunchRequest{Token: "token", InstanceID: "instance"}, "", nil)
 	for _, entry := range env {
 		if strings.HasPrefix(entry, "PWD=") || strings.HasPrefix(entry, "TAU_WEBSOCKET_TOKEN=") {
 			t.Fatalf("coordinator-only environment inherited: %q", env)
@@ -140,6 +176,42 @@ func TestWorkerEnvironmentDropsCoordinatorPWD(t *testing.T) {
 	if !slices.Contains(env, "PWDX=keep") {
 		t.Fatalf("unrelated variable dropped: %q", env)
 	}
+}
+
+func TestWorkerEnvironmentAgentNodes(t *testing.T) {
+	request := coord.LaunchRequest{Token: "token", InstanceID: "instance"}
+	env := workerEnvironment([]string{"TAU_COORD_AGENT_NODES=stale", "PATH=/bin"}, "node", request, "", []string{"n64", "build"})
+	require.Contains(t, env, "TAU_COORD_AGENT_NODES=n64,build")
+	require.NotContains(t, env, "TAU_COORD_AGENT_NODES=stale")
+
+	env = workerEnvironment([]string{"PATH=/bin"}, "node", request, "", nil)
+	for _, entry := range env {
+		require.False(t, strings.HasPrefix(entry, "TAU_COORD_AGENT_NODES="), "a worker without agent nodes got %q", entry)
+	}
+	require.Contains(t, workerLaunchVariables, "TAU_COORD_AGENT_NODES", "the worker doesn't clear the variable")
+}
+
+func TestAgentCommandNodes(t *testing.T) {
+	dir := nodePolicyDir(t)
+	store := newNodeStore(dir)
+	require.Empty(t, agentCommandNodes(store), "a missing list allowed nodes")
+	for _, name := range []string{"build", "n64", "web"} {
+		require.NoError(t, store.Add(t.Context(), nodeConfig{Name: name, Destination: name}))
+	}
+	on := true
+	for _, name := range []string{"web", "build"} {
+		_, err := store.Set(t.Context(), name, nodeSettings{agentCommands: &on})
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"build", "web"}, agentCommandNodes(store))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nodes.json"), []byte("{"), 0o600))
+	require.Empty(t, agentCommandNodes(store), "an unreadable list allowed nodes")
+}
+
+func TestParseAgentNodes(t *testing.T) {
+	require.Empty(t, parseAgentNodes(""))
+	require.Equal(t, []string{"n64", "build"}, parseAgentNodes("n64,Bad,build,,n64,local,-x,build"))
 }
 
 func TestCoordinatorNodeIdentityRecoversEmptyFile(t *testing.T) {

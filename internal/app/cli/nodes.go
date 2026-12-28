@@ -40,6 +40,9 @@ const (
 	maxNodeFileBytes = 256 << 10
 	nodesFileName    = "nodes.json"
 	nodeLockRetry    = 10 * time.Millisecond
+	// maxNodeMaxCommands bounds a node's max_commands setting. The origin
+	// queues what doesn't fit.
+	maxNodeMaxCommands = 8
 )
 
 var nodeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
@@ -47,14 +50,43 @@ var nodeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 var (
 	errNodeExists   = errors.New("already exists")
 	errTooManyNodes = fmt.Errorf("at most %d nodes are supported", maxConfiguredNodes)
+	errNoNode       = errors.New("no node named")
 )
 
-// nodeConfig is one configured node. Its fields match coord.Peer so one
-// converts to the other.
+// nodeConfig is one configured node.
 type nodeConfig struct {
 	Name        string `json:"name"`
 	Destination string `json:"destination"`
 	Command     string `json:"command,omitempty"`
+	// AgentCommands allows agents on this machine to run commands on the
+	// node.
+	AgentCommands bool `json:"agent_commands,omitempty"`
+	// MaxCommands bounds the commands this machine runs on the node at once.
+	// Zero means one, which is saved as zero so the default stays absent.
+	MaxCommands int `json:"max_commands,omitempty"`
+}
+
+// maxCommands returns how many commands this machine runs on n at once.
+func (n nodeConfig) maxCommands() int {
+	return max(n.MaxCommands, 1)
+}
+
+// peer returns n as the coordinator sees it.
+func (n nodeConfig) peer() coord.Peer {
+	return coord.Peer{
+		Name:          n.Name,
+		Destination:   n.Destination,
+		Command:       n.Command,
+		AgentCommands: n.AgentCommands,
+		MaxCommands:   n.MaxCommands,
+	}
+}
+
+// nodeSettings names the settings `tau node set` changes; nil leaves one as
+// it is.
+type nodeSettings struct {
+	agentCommands *bool
+	maxCommands   *int
 }
 
 type nodesFile struct {
@@ -132,6 +164,38 @@ func (s *nodeStore) Remove(ctx context.Context, name string) (bool, error) {
 	return found, err
 }
 
+// Set changes the settings of the named node that settings names and
+// returns the node as saved. It fails with errNoNode for an unknown node.
+func (s *nodeStore) Set(ctx context.Context, name string, settings nodeSettings) (nodeConfig, error) {
+	if m := settings.maxCommands; m != nil && (*m < 1 || *m > maxNodeMaxCommands) {
+		return nodeConfig{}, fmt.Errorf("node %s: at most 1 to %d commands at once are supported", name, maxNodeMaxCommands)
+	}
+	var saved nodeConfig
+	err := s.update(ctx, func(nodes []nodeConfig) ([]nodeConfig, error) {
+		i := slices.IndexFunc(nodes, func(n nodeConfig) bool { return n.Name == name })
+		if i < 0 {
+			return nil, fmt.Errorf("%w %q", errNoNode, name)
+		}
+		changed := slices.Clone(nodes)
+		n := &changed[i]
+		if settings.agentCommands != nil {
+			n.AgentCommands = *settings.agentCommands
+		}
+		if settings.maxCommands != nil {
+			n.MaxCommands = *settings.maxCommands
+			if n.MaxCommands == 1 {
+				n.MaxCommands = 0
+			}
+		}
+		saved = *n
+		return changed, nil
+	})
+	if err != nil {
+		return nodeConfig{}, err
+	}
+	return saved, nil
+}
+
 // update applies change to the stored nodes while holding a lock every Tau
 // process shares, so concurrent commands can't lose each other's changes.
 // Readers skip the lock because saving replaces the file atomically.
@@ -188,7 +252,7 @@ func (s *nodeStore) Peers() ([]coord.Peer, error) {
 	}
 	peers := make([]coord.Peer, 0, len(nodes))
 	for _, n := range nodes {
-		peers = append(peers, coord.Peer(n))
+		peers = append(peers, n.peer())
 	}
 	s.snapshot, s.peers = snapshot, peers
 	return slices.Clone(peers), nil
@@ -401,6 +465,9 @@ func validateNode(n nodeConfig) error {
 	case !utf8.ValidString(c) || strings.ContainsFunc(c, unicode.IsControl):
 		return fmt.Errorf("node %s: the command can't contain control characters", n.Name)
 	}
+	if n.MaxCommands < 0 || n.MaxCommands > maxNodeMaxCommands {
+		return fmt.Errorf("node %s: max_commands must be 1 to %d", n.Name, maxNodeMaxCommands)
+	}
 	return nil
 }
 
@@ -464,14 +531,81 @@ func runNodeList(_ context.Context, cmd *cli.Command) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	writeLine(tw, "NAME\tDESTINATION\tCOMMAND\n")
+	writeLine(tw, "NAME\tDESTINATION\tCOMMAND\tAGENT_COMMANDS\tMAX_COMMANDS\n")
 	for _, n := range nodes {
-		writeLine(tw, "%s\t%s\t%s\n", n.Name, n.Destination, cmp.Or(n.Command, "tau"))
+		writeLine(tw, "%s\t%s\t%s\t%s\t%d\n", n.Name, n.Destination, cmp.Or(n.Command, "tau"), onOff(n.AgentCommands), n.maxCommands())
 	}
 	if err := tw.Flush(); err != nil {
 		return fmt.Errorf("write node list: %w", err)
 	}
 	return nil
+}
+
+const nodeSetUsage = "usage: tau node set <name> [--agent-commands on|off] [--max-commands N]"
+
+func runNodeSet(ctx context.Context, cmd *cli.Command) error {
+	if cmd.Args().Len() != 1 {
+		return cli.Exit(nodeSetUsage, ExitUserError)
+	}
+	name := cmd.Args().First()
+	var settings nodeSettings
+	if cmd.IsSet("agent-commands") {
+		on, err := parseOnOff(cmd.String("agent-commands"))
+		if err != nil {
+			return cli.Exit("--agent-commands: "+err.Error(), ExitUserError)
+		}
+		settings.agentCommands = &on
+	}
+	if cmd.IsSet("max-commands") {
+		count := cmd.Int("max-commands")
+		if count < 1 || count > maxNodeMaxCommands {
+			return cli.Exit(fmt.Sprintf("--max-commands must be 1 to %d", maxNodeMaxCommands), ExitUserError)
+		}
+		settings.maxCommands = &count
+	}
+	if settings.agentCommands == nil && settings.maxCommands == nil {
+		return cli.Exit("name a setting to change. "+nodeSetUsage, ExitUserError)
+	}
+	store, err := defaultNodeStore()
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("set node: %v", err), ExitSubsystemError)
+	}
+	n, err := store.Set(ctx, name, settings)
+	switch {
+	case errors.Is(err, errNoNode):
+		return cli.Exit(err.Error(), ExitUserError)
+	case err != nil:
+		return cli.Exit(fmt.Sprintf("set node: %v", err), ExitSubsystemError)
+	}
+	writeLine(os.Stdout, "%s\n", nodeSettingsText(n))
+	return nil
+}
+
+// nodeSettingsText describes n's settings, such as "n64: agent commands on,
+// at most 2 commands at once".
+func nodeSettingsText(n nodeConfig) string {
+	commands := "commands"
+	if n.maxCommands() == 1 {
+		commands = "command"
+	}
+	return fmt.Sprintf("%s: agent commands %s, at most %d %s at once", n.Name, onOff(n.AgentCommands), n.maxCommands(), commands)
+}
+
+func parseOnOff(s string) (bool, error) {
+	switch s {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("%.40q must be on or off", s)
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
 
 // nodeStatusTimeout bounds the handshake and listing together, so a hung

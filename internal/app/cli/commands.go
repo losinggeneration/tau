@@ -31,6 +31,8 @@ var rootCmd = &cli.Command{
 	ArgsUsage: "[prompt] [--message/-m <message>] [--]",
 	Action:    runRoot,
 
+	ExitErrHandler: handleExitError,
+
 	Flags: append(RootFlags, ConversationFlags...),
 }
 
@@ -413,7 +415,13 @@ var nodeCmd = &cli.Command{
 		'tau node sync build' makes the project's directory on build match
 		this working tree, uncommitted work included, and 'tau node fetch
 		build' brings back what changed there as a git ref. The daemon runs
-		both over SSH. 'tau node config' shows what a sync sends.`,
+		both over SSH. 'tau node config' shows what a sync sends.
+
+		'tau node run build -- make test' syncs the project to build, runs the
+		command there in build's sandbox, and streams its output back.
+		'tau node set' changes a node's settings. Agents can't run commands on
+		a node until 'tau node set <name> --agent-commands on', and an agent in
+		the sandbox can't change that setting.`,
 	Commands: []*cli.Command{
 		{
 			Name:      "add",
@@ -433,6 +441,23 @@ var nodeCmd = &cli.Command{
 			Usage:     "Remove a node",
 			ArgsUsage: "<name>",
 			Action:    runNodeRemove,
+		},
+		{
+			Name:      "set",
+			Usage:     "Change a node's settings",
+			ArgsUsage: "<name>",
+			Description: `Change only the settings named, then print the node's settings.
+
+				--agent-commands on lets agents on this machine run commands on the
+				node, in its sandbox, against a synced copy of their project. It is off
+				until you turn it on, and an agent in the sandbox can't change it.
+				--max-commands bounds the commands this machine runs on the node at
+				once; the rest wait their turn.`,
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "agent-commands", Usage: "Let agents run commands on the node: on or off (default: off)"},
+				&cli.IntFlag{Name: "max-commands", Usage: "Commands this machine runs on the node at once, 1 to 8 (default: 1)"},
+			},
+			Action: runNodeSet,
 		},
 		{
 			Name:    "list",
@@ -487,6 +512,43 @@ var nodeCmd = &cli.Command{
 				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
 			},
 			Action: runNodeFetch,
+		},
+		{
+			Name:      "run",
+			Usage:     "Run a command on a node against this working tree",
+			ArgsUsage: "<node> [options] [--] <command> [args...]",
+			Description: `Sync the project to the node, as 'tau node sync' does, then run the
+				command in the project's directory there, inside the node's sandbox,
+				and stream its output here. --no-sync runs against what the node
+				already has. The exit status is the command's own; 124 when it timed
+				out, 130 when it was cancelled, and 255 when a signal ended it or its
+				status is unknown.
+
+				Put Tau's flags before the node or right after it. The command starts
+				at the first word after the node that isn't one of Tau's flags, or
+				after '--', and everything from there belongs to it, so its flags are
+				never taken as Tau's. Use '--' when the command itself starts with '-'.
+				One argument is a shell command line, used as written; several are
+				words the node runs as they are:
+
+				  tau node run build 'cd sub && make test'
+				  tau node run --result out/report.html build -- go test -run 'A|B' ./...
+				  tau node run build --no-sync go test -v ./...
+
+				--result names a file, relative to the project, to copy back when the
+				command ends; it is written to the same path here.`,
+			// runNodeRun reads the flags itself: urfave/cli can't stop at the
+			// command's first word without dropping a "--" that follows it.
+			SkipFlagParsing:           true,
+			DisableSliceFlagSeparator: true,
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
+				&cli.BoolFlag{Name: "no-sync", Usage: "Run against what the node already has, without syncing first"},
+				&cli.StringFlag{Name: "timeout", Usage: "Stop the command after `DURATION`, such as 90s or 10m (default: none)"},
+				&cli.StringSliceFlag{Name: "result", Usage: "Copy back the file at `PATH`, relative to the project, when the command ends; repeatable"},
+				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
+			},
+			Action: runNodeRun,
 		},
 		{
 			Name:  "config",
@@ -644,6 +706,17 @@ var Commands = []*cli.Command{
 	pluginCmd,
 }
 
+// handleExitError is urfave/cli's handling of an error that ends the program,
+// except that an exit status without a message exits without printing an
+// empty line.
+func handleExitError(_ context.Context, _ *cli.Command, err error) {
+	if coder, ok := err.(cli.ExitCoder); ok && coder.Error() == "" {
+		cli.OsExiter(coder.ExitCode())
+		return
+	}
+	cli.HandleExitCoder(err)
+}
+
 func newRootCommand() *cli.Command {
 	cmd := cloneCommand(rootCmd)
 	cmd.Commands = cloneCommands(Commands)
@@ -703,6 +776,10 @@ func hasExplicitPromptDelimiter(args []string) bool {
 func normalizeOptionalResumeArgs(args []string) []string {
 	out := append([]string(nil), args...)
 	for i := 1; i < len(out); i++ {
+		// What follows belongs to a command run on a node, not to Tau.
+		if out[i] == "--" || (out[i] == "run" && out[i-1] == "node") {
+			break
+		}
 		switch out[i] {
 		case "--resume", "-r":
 			if i+1 >= len(out) || strings.HasPrefix(out[i+1], "-") {

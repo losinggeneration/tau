@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -92,7 +93,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
 		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
-		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe")}.node),
+		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: newSandboxCheck()}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
 	}
 	// A daemon inside a sandbox can't run ssh for the sync or reach the
@@ -102,7 +103,17 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		if err != nil {
 			slog.Warn("project sync disabled", "error", err)
 		} else {
-			opts = append(opts, coord.WithProjectSync(syncer.syncProject))
+			opts = append(opts, coord.WithProjectSync(syncer.syncProject), coord.WithNodeDirectory(nodeProjectDir))
+		}
+	}
+	// Other machines' commands only ever run in the sandbox, so a daemon
+	// that doesn't sandbox its workers doesn't offer them.
+	if sandboxWorker != nil {
+		runner, err := newNodeCommandRunner(path)
+		if err != nil {
+			slog.Warn("commands from other machines disabled", "error", err)
+		} else {
+			opts = append(opts, coord.WithNodeCommands(runner.run))
 		}
 	}
 	if !cmd.Bool("restore-instances") {
@@ -230,19 +241,18 @@ type localNodeInfo struct {
 	id, executable string
 	// unsafe reports a daemon started with --unsafe, whose instances run
 	// outside the sandbox.
-	unsafe bool
+	unsafe  bool
+	sandbox *sandboxCheck
 }
 
 // node reports this machine's identity. The sandbox counts as usable when
-// the daemon uses it and bwrap is on PATH; asking the launcher would write
-// its files.
+// the daemon uses it and bubblewrap can create its namespaces here.
 func (l localNodeInfo) node() coord.Node {
 	host, err := os.Hostname()
 	if err != nil {
 		slog.Debug("local node: host name", "error", err)
 	}
 	_, gitErr := exec.LookPath("git")
-	_, bwrapErr := exec.LookPath("bwrap")
 	return coord.Node{
 		NodeID:  l.id,
 		Host:    host,
@@ -251,8 +261,63 @@ func (l localNodeInfo) node() coord.Node {
 		Version: tauVersion(),
 		BuildID: coord.ExecutableBuildID(l.executable),
 		Git:     gitErr == nil,
-		Sandbox: !l.unsafe && bwrapErr == nil,
+		Sandbox: !l.unsafe && l.sandbox != nil && l.sandbox.usable(),
 	}
+}
+
+const (
+	// sandboxCheckTTL is how long a sandbox probe's answer is reused. Node
+	// status is asked for every few seconds.
+	sandboxCheckTTL     = time.Minute
+	sandboxProbeTimeout = 5 * time.Second
+)
+
+// sandboxCheck caches whether the sandbox works on this machine.
+type sandboxCheck struct {
+	// probe reports whether the sandbox works; it must return once ctx is
+	// done.
+	probe func(ctx context.Context) bool
+	now   func() time.Time
+
+	mu      sync.Mutex
+	checked time.Time
+	ok      bool
+}
+
+func newSandboxCheck() *sandboxCheck {
+	return &sandboxCheck{probe: probeBubblewrap, now: time.Now}
+}
+
+// usable returns the cached answer, probing again once it is a minute old.
+// Callers wait for a probe at most once a minute.
+func (s *sandboxCheck) usable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.checked.IsZero() && s.now().Sub(s.checked) < sandboxCheckTTL {
+		return s.ok
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sandboxProbeTimeout)
+	defer cancel()
+	s.ok = s.probe(ctx)
+	s.checked = s.now()
+	return s.ok
+}
+
+// probeBubblewrap runs bubblewrap with the namespaces the default launcher
+// uses. It runs bwrap itself, since the launcher would write its files, and
+// fails on a host that blocks unprivileged user namespaces.
+func probeBubblewrap(ctx context.Context) bool {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return false
+	}
+	probe := exec.CommandContext(ctx, bwrap, "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "true")
+	probe.WaitDelay = time.Second
+	if err := probe.Run(); err != nil {
+		slog.Debug("local node: the sandbox doesn't work here", "error", err)
+		return false
+	}
+	return true
 }
 
 func coordinatorNodeID(dir string) (id string, err error) {
@@ -317,9 +382,11 @@ func writeFileAtomic(path string, data []byte) (err error) {
 	return os.Rename(tmp.Name(), path)
 }
 
-var workerLaunchVariables = []string{"TAU_COORD_TOKEN", "TAU_COORD_INSTANCE", "TAU_COORD_NODE", "TAU_COORD_LAUNCH_REQUEST", "TAU_COORD_LIFETIME", "TAU_COORD_SESSION", "TAU_COORD_SESSION_DIR", "TAU_COORD_INSTANCE_NAME"}
+var workerLaunchVariables = []string{"TAU_COORD_TOKEN", "TAU_COORD_INSTANCE", "TAU_COORD_NODE", "TAU_COORD_LAUNCH_REQUEST", "TAU_COORD_LIFETIME", "TAU_COORD_SESSION", "TAU_COORD_SESSION_DIR", "TAU_COORD_INSTANCE_NAME", "TAU_COORD_AGENT_NODES"}
 
-func workerEnvironment(env []string, node string, request coord.LaunchRequest, sessionDir string) []string {
+// workerEnvironment returns a worker's environment. agentNodes names the
+// nodes its agent may run commands on.
+func workerEnvironment(env []string, node string, request coord.LaunchRequest, sessionDir string, agentNodes []string) []string {
 	out := make([]string, 0, len(env)+len(workerLaunchVariables))
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
@@ -345,7 +412,50 @@ func workerEnvironment(env []string, node string, request coord.LaunchRequest, s
 	if request.Lifetime != nil {
 		out = append(out, "TAU_COORD_LIFETIME=3")
 	}
+	if len(agentNodes) > 0 {
+		out = append(out, "TAU_COORD_AGENT_NODES="+strings.Join(agentNodes, ","))
+	}
 	return out
+}
+
+// agentCommandNodes returns the configured nodes whose agent_commands is on.
+// A list that can't be read allows none.
+func agentCommandNodes(store *nodeStore) []string {
+	nodes, err := store.List()
+	if err != nil {
+		slog.Warn("agents can't run commands on nodes: read the node list", "error", err)
+		return nil
+	}
+	var names []string
+	for _, n := range nodes {
+		if n.AgentCommands {
+			names = append(names, n.Name)
+		}
+	}
+	return names
+}
+
+// defaultAgentCommandNodes is agentCommandNodes for the user's node list.
+func defaultAgentCommandNodes() []string {
+	store, err := defaultNodeStore()
+	if err != nil {
+		slog.Warn("agents can't run commands on nodes", "error", err)
+		return nil
+	}
+	return agentCommandNodes(store)
+}
+
+// parseAgentNodes reads TAU_COORD_AGENT_NODES, keeping each valid node name
+// once.
+func parseAgentNodes(value string) []string {
+	var names []string
+	for name := range strings.SplitSeq(value, ",") {
+		if validateNodeName(name) != nil || slices.Contains(names, name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // Keep the path used to launch workers, including the managed install's
@@ -399,7 +509,7 @@ func launchWorkerProcess(ctx context.Context, executable, socket, node string, r
 	}
 	defer func() { err = errors.Join(err, log.Close()) }()
 	argv := []string{executable, "--config-dir", cfg, "worker", "--socket", socket}
-	env := workerEnvironment(os.Environ(), node, request, sessionDir)
+	env := workerEnvironment(os.Environ(), node, request, sessionDir, defaultAgentCommandNodes())
 	if wrap != nil {
 		wrapped, extra, err := wrap(cwd, argv)
 		if err != nil {
@@ -532,6 +642,7 @@ func runWorker(ctx context.Context, cmd *cli.Command) (err error) {
 	launchRequest := os.Getenv("TAU_COORD_LAUNCH_REQUEST")
 	sessionID := os.Getenv("TAU_COORD_SESSION")
 	sessionDir := os.Getenv("TAU_COORD_SESSION_DIR")
+	agentNodes := parseAgentNodes(os.Getenv("TAU_COORD_AGENT_NODES"))
 	name, err := coord.NormalizeInstanceName(os.Getenv("TAU_COORD_INSTANCE_NAME"))
 	if err != nil {
 		return fmt.Errorf("read worker name: %w", err)
@@ -569,6 +680,11 @@ func runWorker(ctx context.Context, cmd *cli.Command) (err error) {
 	}
 	opts.PluginManager = mgr
 	opts.Logger = logging.NewText(os.Stderr, slog.LevelInfo)
+	var nodeCommands *server.NodeCommands
+	if len(agentNodes) > 0 {
+		nodeCommands = server.NewNodeCommands(agentNodes)
+		opts.HostTools = append(opts.HostTools, nodeCommands.Tool())
+	}
 	runtime, err := sdk.NewRuntime(opts)
 	if err != nil {
 		cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -591,7 +707,11 @@ func runWorker(ctx context.Context, cmd *cli.Command) (err error) {
 			build = coord.ExecutableBuildID(exe)
 		}
 	}
-	return server.NewWorker(runtime, reg, mgr).Run(ctx, cmd.String("socket"), coord.Instance{
+	worker := server.NewWorker(runtime, reg, mgr)
+	if nodeCommands != nil {
+		worker.SetNodeCommands(nodeCommands)
+	}
+	return worker.Run(ctx, cmd.String("socket"), coord.Instance{
 		ID: instance, Name: name, NodeID: node, CWD: cwd, SessionID: sessionID, PID: os.Getpid(), State: coord.StateAwaitingUser, LaunchRequestID: launchRequest, BuildID: build,
 	}, token)
 }

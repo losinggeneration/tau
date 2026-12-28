@@ -488,9 +488,25 @@ func TestNodeCommands(t *testing.T) {
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, lines, 3)
-	assert.Equal(t, []string{"NAME", "DESTINATION", "COMMAND"}, strings.Fields(lines[0]))
-	assert.Equal(t, []string{"build", "user@build.example.com", "tau"}, strings.Fields(lines[1]))
-	assert.Equal(t, []string{"web", "web", "~/.local/bin/tau"}, strings.Fields(lines[2]))
+	assert.Equal(t, []string{"NAME", "DESTINATION", "COMMAND", "AGENT_COMMANDS", "MAX_COMMANDS"}, strings.Fields(lines[0]))
+	assert.Equal(t, []string{"build", "user@build.example.com", "tau", "off", "1"}, strings.Fields(lines[1]))
+	assert.Equal(t, []string{"web", "web", "~/.local/bin/tau", "off", "1"}, strings.Fields(lines[2]))
+
+	out, err = runNodeCommand(t, "set", "web", "--agent-commands", "on", "--max-commands", "3")
+	require.NoError(t, err)
+	assert.Equal(t, "web: agent commands on, at most 3 commands at once\n", out)
+	out, err = runNodeCommand(t, "set", "web", "--max-commands", "1")
+	require.NoError(t, err)
+	assert.Equal(t, "web: agent commands on, at most 1 command at once\n", out, "set changed a setting it didn't name")
+	_, err = runNodeCommand(t, "set", "web", "--max-commands", "2")
+	require.NoError(t, err)
+	out, err = runNodeCommand(t, "list")
+	require.NoError(t, err)
+	lines = strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 3)
+	assert.Equal(t, []string{"web", "web", "~/.local/bin/tau", "on", "2"}, strings.Fields(lines[2]))
+	_, err = runNodeCommand(t, "set", "web", "--agent-commands", "off", "--max-commands", "1")
+	require.NoError(t, err)
 
 	nodes, err := newNodeStore(policy).List()
 	require.NoError(t, err)
@@ -519,6 +535,12 @@ func TestNodeCommands(t *testing.T) {
 		{"remove"},
 		{"remove", "missing"},
 		{"list", "extra"},
+		{"set", "web"},
+		{"set", "missing", "--agent-commands", "on"},
+		{"set", "web", "--agent-commands", "yes"},
+		{"set", "web", "--max-commands", "0"},
+		{"set", "web", "--max-commands", "9"},
+		{"set", "--agent-commands", "on"},
 	} {
 		_, err := runNodeCommand(t, args...)
 		require.Error(t, err, "tau node %v", args)
@@ -528,6 +550,92 @@ func TestNodeCommands(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(policy, "nodes.json"), []byte("{"), 0o600))
 	_, err = runNodeCommand(t, "list")
 	assert.Equal(t, ExitSubsystemError, nodeExitCode(t, err), "a corrupt file is a subsystem failure")
+}
+
+func TestNodeStoreSettingsRoundTrip(t *testing.T) {
+	dir := nodePolicyDir(t)
+	store := newNodeStore(dir)
+	require.NoError(t, store.Add(t.Context(), nodeConfig{Name: "n64", Destination: "n64"}))
+	require.NoError(t, store.Add(t.Context(), nodeConfig{Name: "web", Destination: "web", Command: "/opt/tau"}))
+	defaults, err := os.ReadFile(filepath.Join(dir, "nodes.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(defaults), "agent_commands", "a node with default settings is written as before")
+	assert.NotContains(t, string(defaults), "max_commands")
+
+	on, two := true, 2
+	saved, err := store.Set(t.Context(), "n64", nodeSettings{agentCommands: &on})
+	require.NoError(t, err)
+	assert.Equal(t, nodeConfig{Name: "n64", Destination: "n64", AgentCommands: true}, saved)
+	saved, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &two})
+	require.NoError(t, err)
+	assert.Equal(t, nodeConfig{Name: "n64", Destination: "n64", AgentCommands: true, MaxCommands: 2}, saved, "set changed a setting it didn't name")
+
+	data, err := os.ReadFile(filepath.Join(dir, "nodes.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"agent_commands": true`)
+	assert.Contains(t, string(data), `"max_commands": 2`)
+	nodes, err := newNodeStore(dir).List()
+	require.NoError(t, err)
+	assert.Equal(t, []nodeConfig{
+		{Name: "n64", Destination: "n64", AgentCommands: true, MaxCommands: 2},
+		{Name: "web", Destination: "web", Command: "/opt/tau"},
+	}, nodes, "set changed another node")
+
+	peers, err := newNodeStore(dir).Peers()
+	require.NoError(t, err)
+	assert.Equal(t, []coord.Peer{
+		{Name: "n64", Destination: "n64", AgentCommands: true, MaxCommands: 2},
+		{Name: "web", Destination: "web", Command: "/opt/tau"},
+	}, peers)
+
+	one := 1
+	saved, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &one})
+	require.NoError(t, err)
+	assert.Equal(t, 0, saved.MaxCommands, "one command at once is saved as the default")
+	data, err = os.ReadFile(filepath.Join(dir, "nodes.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "max_commands")
+
+	_, err = store.Set(t.Context(), "missing", nodeSettings{agentCommands: &on})
+	require.ErrorIs(t, err, errNoNode)
+	assert.Contains(t, err.Error(), `"missing"`)
+	for _, count := range []int{0, -1, maxNodeMaxCommands + 1} {
+		_, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &count})
+		require.Error(t, err, "max commands %d was accepted", count)
+	}
+	nodes, err = store.List()
+	require.NoError(t, err)
+	assert.Equal(t, nodeConfig{Name: "n64", Destination: "n64", AgentCommands: true}, nodes[0], "a refused setting changed the node")
+}
+
+func TestNodeStoreSettingsOnLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, wantErr string
+		want                []nodeConfig
+	}{
+		{name: "written before the settings", data: `{"nodes":[{"name":"a","destination":"h"}]}`, want: []nodeConfig{{Name: "a", Destination: "h"}}},
+		{name: "both settings", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":true,"max_commands":8}]}`, want: []nodeConfig{{Name: "a", Destination: "h", AgentCommands: true, MaxCommands: 8}}},
+		{name: "too many commands", data: `{"nodes":[{"name":"a","destination":"h","max_commands":9}]}`, wantErr: "max_commands"},
+		{name: "negative commands", data: `{"nodes":[{"name":"a","destination":"h","max_commands":-1}]}`, wantErr: "max_commands"},
+		{name: "agent commands not a boolean", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":"on"}]}`, wantErr: "parse"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := nodePolicyDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "nodes.json"), []byte(tc.data), 0o600))
+			nodes, err := newNodeStore(dir).List()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, nodes)
+		})
+	}
+}
+
+func TestNodeSettingsText(t *testing.T) {
+	assert.Equal(t, "n64: agent commands off, at most 1 command at once", nodeSettingsText(nodeConfig{Name: "n64"}))
+	assert.Equal(t, "n64: agent commands on, at most 2 commands at once", nodeSettingsText(nodeConfig{Name: "n64", AgentCommands: true, MaxCommands: 2}))
 }
 
 func TestNodeStatusLines(t *testing.T) {

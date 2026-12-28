@@ -1182,6 +1182,8 @@ func TestNormalizeOptionalResumeArgs(t *testing.T) {
 		{name: "long_before_flag", args: []string{"tau", "--resume", "--mode", "text"}, want: []string{"tau", "--resume=", "--mode", "text"}},
 		{name: "long_with_value", args: []string{"tau", "--resume", "sess-123"}, want: []string{"tau", "--resume", "sess-123"}},
 		{name: "long_equals_empty", args: []string{"tau", "--resume="}, want: []string{"tau", "--resume="}},
+		{name: "after_delimiter", args: []string{"tau", "--", "-r"}, want: []string{"tau", "--", "-r"}},
+		{name: "node_run_command", args: []string{"tau", "node", "run", "n64", "ls", "-r"}, want: []string{"tau", "node", "run", "n64", "ls", "-r"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

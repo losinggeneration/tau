@@ -201,6 +201,43 @@ Sync refuses projects it can't reproduce faithfully: submodules, files that
 use large-file storage or another git filter, shallow clones, and sparse
 checkouts.
 
+## Running commands on a node
+
+`tau node run` syncs the project to a node, runs a command in its directory
+there, and streams the output back:
+
+```
+tau node run --result out/report.html build -- go test -run 'A|B' ./...
+```
+
+The sync is the same as `tau node sync`; `--no-sync` skips it and runs
+against what the node already has. The command always runs inside the
+node's sandbox, which gets the project, its git directories, and the extra
+roots synced with it, but none of Tau's own configuration. `--result` copies
+a file back to the same path here when the command ends, and `--timeout`
+stops the command after a duration such as `10m`. The exit status is the
+command's own.
+
+Tau's flags go before the node or right after it, so
+`tau node run build --no-sync go test -v ./...` skips the sync and runs
+`go test -v ./...`. The command starts at the first word after the node that
+isn't one of Tau's flags, or after `--`, and everything from there belongs to
+it, so its flags are never taken as Tau's. Use `--` when the command itself
+starts with `-`. One argument is a shell command line used as written, such
+as `tau node run build 'cd sub && make'`; several are words the node runs as
+they are.
+
+Agents can't run commands on a node until you allow it:
+
+```
+tau node set build --agent-commands on
+```
+
+Agents on this machine then get a tool that runs commands on `build` against
+their own project. Like the node list, the setting lives outside the
+sandbox, so an agent can't turn it on. `--max-commands N` lets this machine
+run up to 8 commands on the node at once; the rest wait their turn.
+
 ## Packages
 
 tau can install skills, prompts, themes, and extensions:

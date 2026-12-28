@@ -362,6 +362,65 @@ func TestSandboxMountsGrantedRoots(t *testing.T) {
 	require.ErrorContains(t, err, "must not be able to write", "an unsafe grants file was skipped instead of refused")
 }
 
+func TestNodeCommandMounts(t *testing.T) {
+	requireGit(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	runtime := filepath.Join(base, "run")
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	cfg := filepath.Join(base, "cfg")
+	t.Setenv("TAU_CONFIG_DIR", cfg)
+	policy := filepath.Join(base, "policy")
+	state := filepath.Join(base, "state")
+	project := filepath.Join(base, "app")
+	lib := filepath.Join(base, "lib")
+	sessions := filepath.Join(base, "sessions")
+	home := filepath.Join(base, "home")
+	for _, dir := range []string{cfg, policy, filepath.Join(project, ".git", "hooks"), filepath.Join(project, ".tau", "extensions")} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(cfg, "mcp.json"), []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".git", "config"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "AGENTS.md"), []byte("ancestor"), 0o600))
+	syncMirror(t, state, lib)
+	require.NoError(t, writeGrants(policy, project, []string{lib}))
+	clientSocket := filepath.Join(runtime, "tau", "tau.sock")
+	workerSocket := coord.WorkerSocketPath(clientSocket)
+
+	mounts, tree, err := nodeCommandMounts(sandboxTarget{
+		cwd: project, home: home, clientSocket: clientSocket, policyDir: policy, stateDir: state,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, project, tree.root)
+	assert.ElementsMatch(t, []string{project, filepath.Join(project, ".git")}, mounts.ReadWrite)
+	assert.Subset(t, mounts.ReadOnly, []string{
+		filepath.Join(project, ".git", "hooks"), filepath.Join(project, ".git", "config"),
+		filepath.Join(project, ".tau", "extensions"), lib,
+	})
+	for _, absent := range []string{cfg, filepath.Join(cfg, "mcp.json"), sessions, filepath.Dir(workerSocket), filepath.Join(base, "AGENTS.md")} {
+		assert.NotContains(t, mounts.ReadOnly, absent, "a remote command got %s", absent)
+		assert.NotContains(t, mounts.ReadWrite, absent, "a remote command got %s", absent)
+	}
+	assert.NoDirExists(t, filepath.Join(cfg, "packages"), "a remote command's sandbox created Tau's directories")
+
+	dot := filepath.Join(base, "dot")
+	nested := filepath.Join(dot, "tau-sandbox")
+	require.NoError(t, os.MkdirAll(filepath.Join(dot, ".git"), 0o700))
+	require.NoError(t, os.MkdirAll(nested, 0o700))
+	mounts, _, err = nodeCommandMounts(sandboxTarget{cwd: dot, home: home, clientSocket: clientSocket, policyDir: nested})
+	require.NoError(t, err)
+	assert.Contains(t, mounts.ReadOnly, nested, "a project containing the policy directory made it writable")
+
+	inside := filepath.Join(policy, "projects", "app")
+	require.NoError(t, os.MkdirAll(filepath.Join(inside, ".git"), 0o700))
+	_, _, err = nodeCommandMounts(sandboxTarget{cwd: inside, home: home, clientSocket: clientSocket, policyDir: policy})
+	require.ErrorContains(t, err, "policy directory")
+
+	exposed := filepath.Join(project, "run", "tau.sock")
+	_, _, err = nodeCommandMounts(sandboxTarget{cwd: project, home: home, clientSocket: exposed})
+	require.ErrorContains(t, err, "expose the coordinator socket")
+}
+
 func TestGrantedRootsThroughSymlink(t *testing.T) {
 	requireGit(t)
 	base, err := filepath.EvalSymlinks(t.TempDir())
