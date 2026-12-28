@@ -1802,6 +1802,209 @@ func TestUsageLimitClearedWakesInstancesOnTheSameLimit(t *testing.T) {
 	}
 }
 
+func withNode(n Node) RecoverableOption {
+	return WithLocalNode(func() Node { return n })
+}
+
+func TestListNodesReportsLocalNode(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{
+		NodeID: "node-a", Host: "host-a", OS: "linux", Arch: "amd64", Version: "v1.2.3", BuildID: "build-a", Git: true, Sandbox: true,
+	}))
+	c, welcome := h.client()
+	if !slices.Contains(welcome.Operations, TypeListNodes) {
+		t.Fatalf("welcome operations %q lack %s", welcome.Operations, TypeListNodes)
+	}
+	h.start(c, "start")
+	got := request(t, c, Frame{Type: TypeListNodes, ID: "nodes"})
+	if got.Error != nil || len(got.Nodes) != 1 {
+		t.Fatalf("list_nodes = %+v (error %v)", got, got.Error)
+	}
+	n := got.Nodes[0]
+	if time.Since(n.LastContact) > testTimeout {
+		t.Fatalf("last contact = %v, want now", n.LastContact)
+	}
+	n.LastContact = time.Time{}
+	want := Node{
+		Name: "local", NodeID: "node-a", Host: "host-a", OS: "linux", Arch: "amd64", Version: "v1.2.3", BuildID: "build-a",
+		State: NodeConnected, Instances: 1, Git: true, Sandbox: true, Local: true,
+	}
+	if n != want {
+		t.Fatalf("local node = %+v, want %+v", n, want)
+	}
+}
+
+func TestListNodesRequiresLocalNode(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, welcome := h.client()
+	if slices.Contains(welcome.Operations, TypeListNodes) {
+		t.Fatalf("welcome advertises %s without a local node", TypeListNodes)
+	}
+	wantError(t, request(t, c, Frame{Type: TypeListNodes, ID: "nodes"}), "nodes", CodeUnavailable)
+}
+
+func TestListNodesValidatesFrame(t *testing.T) {
+	check := func(t *testing.T, got Frame, id, code, msg string) {
+		t.Helper()
+		wantError(t, got, id, code)
+		if got.Error.Message != msg || got.RequestID != "" {
+			t.Fatalf("reply = %+v (error %v), want %q without a request_id", got, got.Error, msg)
+		}
+	}
+	for name, opts := range map[string][]RecoverableOption{
+		"with a local node":    {withNode(Node{NodeID: "node"})},
+		"without a local node": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, opts...)
+			c, _ := h.client()
+			check(t, request(t, c, Frame{Type: TypeListNodes}), "", CodeInvalidFrame, "id required")
+			check(t, request(t, c, Frame{Type: TypeListNodes, ID: "bad", RequestID: "nope"}), "bad", CodeInvalidFrame, "invalid request_id for operation")
+
+			inst, w := h.start(c, "start")
+			mustSend(t, c, Frame{Type: TypeCommand, ID: "busy", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)})
+			if f := nextCommand(t, w); f.Type != TypeCommand {
+				t.Fatalf("worker got %+v, want the command", f)
+			}
+			check(t, request(t, c, Frame{Type: TypeListNodes, ID: "busy"}), "busy", CodeDuplicateID, "request id already in flight")
+		})
+	}
+
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}))
+	c, _ := h.client()
+	requestID := uuid.NewString()
+	if got := request(t, c, Frame{Type: TypeListNodes, ID: "nodes", RequestID: requestID}); got.Error != nil || len(got.Nodes) != 1 {
+		t.Fatalf("list_nodes with request_id %s = %+v (error %v)", requestID, got, got.Error)
+	}
+}
+
+func TestPeerHelloAdmittedOnClientSocketOnly(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	if _, welcome := h.dial(RolePeer); welcome.Role != RolePeer || welcome.Generation == "" {
+		t.Fatalf("peer welcome = %+v", welcome)
+	}
+	_, _, err := Dial(context.Background(), WorkerSocketPath(h.path), Frame{Role: RolePeer})
+	var protoErr *Error
+	if !errors.As(err, &protoErr) || protoErr.Code != CodeInvalidRole {
+		t.Fatalf("peer on the worker socket: %v, want %s", err, CodeInvalidRole)
+	}
+}
+
+func sessionOptions() []RecoverableOption {
+	return []RecoverableOption{
+		WithSessionDirectory(func(context.Context, string) (string, error) { return "", errors.New("no sessions") }),
+		WithSessionLocator(func(context.Context, string, string) (string, string, error) {
+			return "", "", errors.New("no sessions")
+		}),
+	}
+}
+
+func TestClientWelcomeOperations(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout, append(sessionOptions(), withNode(Node{NodeID: "node"}))...)
+	_, welcome := h.client()
+	want := []string{
+		TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance,
+		TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch,
+		TypeSessionDirectory, TypeLocateSession, TypeListNodes,
+	}
+	if !slices.Equal(welcome.Operations, want) {
+		t.Fatalf("client welcome operations = %q, want %q", welcome.Operations, want)
+	}
+}
+
+func TestPeerWelcomeOffersOnlyListNodes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts []RecoverableOption
+		want []string
+	}{
+		"with a local node":    {append(sessionOptions(), withNode(Node{NodeID: "node"})), []string{TypeListNodes}},
+		"without a local node": {sessionOptions(), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
+			if _, welcome := h.dial(RolePeer); !slices.Equal(welcome.Operations, tc.want) {
+				t.Fatalf("peer welcome operations = %q, want %q", welcome.Operations, tc.want)
+			}
+		})
+	}
+}
+
+func TestPeerRequestsAreUnauthorized(t *testing.T) {
+	var launches, lookups atomic.Int32
+	h := startCoordinator(t, func(h *harness) LaunchFunc {
+		spawn := h.spawnWorker()
+		return func(ctx context.Context, req LaunchRequest) error {
+			launches.Add(1)
+			return spawn(ctx, req)
+		}
+	}, launchTimeout, withNode(Node{NodeID: "target"}),
+		WithSessionDirectory(func(context.Context, string) (string, error) {
+			lookups.Add(1)
+			return "", errors.New("no sessions")
+		}),
+		WithSessionLocator(func(context.Context, string, string) (string, string, error) {
+			lookups.Add(1)
+			return "", "", errors.New("no sessions")
+		}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p, _ := h.dial(RolePeer)
+
+	for name, f := range map[string]Frame{
+		TypeListInstances:       {Type: TypeListInstances},
+		TypeWatchInstances:      {Type: TypeWatchInstances},
+		TypeUnwatchInstances:    {Type: TypeUnwatchInstances},
+		TypeStartInstance:       {Type: TypeStartInstance, RequestID: newLaunchID(), CWD: h.cwd},
+		TypeStartUnsafeInstance: {Type: TypeStartUnsafeInstance, RequestID: newLaunchID(), CWD: h.cwd},
+		TypeAttach:              {Type: TypeAttach, InstanceID: inst.ID},
+		TypeDetach:              {Type: TypeDetach, InstanceID: inst.ID},
+		TypeCommand:             {Type: TypeCommand, InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
+		TypeStopInstance:        {Type: TypeStopInstance, InstanceID: inst.ID},
+		TypeSessionDirectory:    {Type: TypeSessionDirectory, CWD: h.cwd},
+		TypeLocateSession:       {Type: TypeLocateSession, SessionID: inst.SessionID},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.ID = "peer-" + name
+			wantError(t, request(t, p, f), f.ID, CodeUnauthorized)
+		})
+	}
+
+	// The worker's next frame is the probe's reply, so nothing reached it
+	// first. The probe's broadcast is queued to watchers and subscribers
+	// before list_nodes can answer, so the peer's next frame shows it has
+	// neither.
+	working := inst
+	working.State = StateWorking
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &working})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want only the probe reply", f)
+	}
+	if got := request(t, p, Frame{Type: TypeListNodes, ID: "nodes"}); got.Type != TypeResponse || got.ID != "nodes" || got.Error != nil {
+		t.Fatalf("peer got %+v (error %v), want the list_nodes reply", got, got.Error)
+	}
+	if n := launches.Load(); n != 1 {
+		t.Fatalf("launches = %d, want only the client's", n)
+	}
+	if n := lookups.Load(); n != 0 {
+		t.Fatalf("session lookups = %d, want none", n)
+	}
+}
+
+func TestPeerListNodesReportsOnlyItself(t *testing.T) {
+	blocked := func(ctx context.Context, _ Peer) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "target"}), WithPeers(staticPeers(Peer{Name: "other"}), blocked))
+	c, _ := h.client()
+	waitNodes(t, c, func(nodes []Node) bool { return len(nodes) == 2 })
+
+	p, _ := h.dial(RolePeer)
+	got := request(t, p, Frame{Type: TypeListNodes, ID: "nodes"})
+	if got.Error != nil || len(got.Nodes) != 1 || got.Nodes[0].NodeID != "target" || !got.Nodes[0].Local {
+		t.Fatalf("peer list_nodes = %+v (error %v), want only the target", got.Nodes, got.Error)
+	}
+}
+
 // nextCommand skips heartbeats.
 func nextCommand(t *testing.T, w *fakeWorker) Frame {
 	t.Helper()

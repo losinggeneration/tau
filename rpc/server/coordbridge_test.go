@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -622,6 +624,63 @@ func TestCoordinatedBridgeEnforcesMessageShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayClosed(t, conn, websocket.CloseUnsupportedData)
+}
+
+func TestCoordinatedBridgeRelaysListNodes(t *testing.T) {
+	requests := make(chan coord.Frame, 4)
+	h := startRelayWith(t, func(h *relayHarness) {
+		h.bridge.dial = func(context.Context, string, coord.Frame) (*coord.Link, coord.Frame, error) {
+			local, remote := net.Pipe()
+			go func() {
+				srv := coord.NewLink(remote)
+				defer func() { _ = srv.Close() }()
+				for {
+					f, err := srv.Read()
+					if err != nil {
+						return
+					}
+					select {
+					case requests <- f:
+					default:
+					}
+					nodes := []coord.Node{
+						{Name: "local", NodeID: "node-a", State: coord.NodeConnected, Instances: 2, Local: true},
+						{Name: "remote", State: coord.NodeUnreachable, Detail: "connection failed"},
+					}
+					if err := srv.Send(coord.Frame{Type: coord.TypeResponse, ID: f.ID, Nodes: nodes}); err != nil {
+						return
+					}
+				}
+			}()
+			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{coord.TypeListInstances, coord.TypeListNodes}}
+			return coord.NewLink(local), welcome, nil
+		}
+	})
+	conn := h.dial(t, websocket.DefaultDialer, http.Header{"Authorization": {"Bearer " + h.static}})
+	welcome, _ := relayRead(t, conn)
+	if ops, _ := welcome["operations"].([]any); !slices.Contains(ops, any(coord.TypeListNodes)) {
+		t.Fatalf("bridged welcome = %v, want %s advertised", welcome, coord.TypeListNodes)
+	}
+
+	relaySend(t, conn, `{"type":"list_nodes","id":"nodes"}`)
+	resp := relayResponse(t, conn, "nodes")
+	nodes, _ := resp["nodes"].([]any)
+	if resp["error"] != nil || len(nodes) != 2 {
+		t.Fatalf("list_nodes = %v", resp)
+	}
+	local, _ := nodes[0].(map[string]any)
+	remote, _ := nodes[1].(map[string]any)
+	if local["node_id"] != "node-a" || local["local"] != true || local["instances"] != float64(2) || remote["state"] != coord.NodeUnreachable || remote["detail"] != "connection failed" {
+		t.Fatalf("relayed nodes = %v", nodes)
+	}
+	select {
+	case f := <-requests:
+		if f.Type != coord.TypeListNodes || f.ID != "nodes" {
+			t.Fatalf("coordinator received %+v", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive list_nodes")
+	}
 }
 
 func TestCoordinatedBridgeWithoutCoordinatorRefusesUpgrade(t *testing.T) {

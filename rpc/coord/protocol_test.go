@@ -52,6 +52,11 @@ func TestDecodeFrameRejects(t *testing.T) {
 		"unknown inst key":     `{"type":"hello","instance":{"instance_id":"a","secret":1}}`,
 		"long error":           `{"type":"response","error":{"code":"` + long + `"}}`,
 		"wrong field types":    `{"type":"hello","version":"1"}`,
+		"too many nodes":       `{"type":"response","nodes":[` + strings.Repeat(`{"name":"n"},`, maxNodes) + `{"name":"n"}]}`,
+		"long node host":       `{"type":"response","nodes":[{"name":"n","host":"` + long + `"}]}`,
+		"long node detail":     `{"type":"response","nodes":[{"name":"n","detail":"` + strings.Repeat("x", maxNodeDetailBytes+1) + `"}]}`,
+		"negative instances":   `{"type":"response","nodes":[{"name":"n","instances":-1}]}`,
+		"unknown node key":     `{"type":"response","nodes":[{"name":"n","destination":"x"}]}`,
 	}
 	for name, line := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -59,6 +64,38 @@ func TestDecodeFrameRejects(t *testing.T) {
 				t.Fatalf("decodeFrame(%.60s) error = %v, want ErrInvalidFrame", line, err)
 			}
 		})
+	}
+}
+
+func TestListNodesFrameRoundTrip(t *testing.T) {
+	if _, err := decodeFrame([]byte(`{"type":"list_nodes","id":"1"}`)); err != nil {
+		t.Fatalf("decode list_nodes: %v", err)
+	}
+	nodes := make([]Node, maxNodes)
+	for i := range nodes {
+		nodes[i] = Node{Name: "n", NodeID: "id", State: NodeConnected, Instances: 3, Git: true, Local: i == 0}
+	}
+	data, err := json.Marshal(Frame{Type: TypeResponse, ID: "1", Nodes: nodes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeFrame(data)
+	if err != nil {
+		t.Fatalf("decode %d nodes: %v", maxNodes, err)
+	}
+	if len(got.Nodes) != maxNodes || !got.Nodes[0].Local || got.Nodes[1].Local || got.Nodes[0].Instances != 3 || !got.Nodes[0].Git {
+		t.Fatalf("round trip = %+v", got.Nodes)
+	}
+}
+
+func TestBoundNodeFitsValidation(t *testing.T) {
+	long := strings.Repeat("é", maxIDBytes)
+	n := boundNode(Node{Name: long, Host: long, Detail: strings.Repeat("x", 2*maxNodeDetailBytes), Instances: -2})
+	if err := n.validate(); err != nil {
+		t.Fatalf("bounded node fails validation: %v", err)
+	}
+	if n.Instances != 0 || n.Host == "" {
+		t.Fatalf("bounded node = %+v", n)
 	}
 }
 

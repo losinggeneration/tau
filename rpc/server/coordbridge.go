@@ -324,7 +324,7 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	}
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {
-	case coord.TypeListInstances, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
+	case coord.TypeListInstances, coord.TypeListNodes, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
 		coord.TypeDetach, coord.TypeCommand, coord.TypeStopInstance:
 	default:
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "unsupported client operation"}

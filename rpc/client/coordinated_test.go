@@ -1324,6 +1324,60 @@ func TestSavedSessionOperationsRequireAdvertisedSupport(t *testing.T) {
 	}
 }
 
+func TestListNodes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "coord", "c.sock")
+	receipts := filepath.Join(t.TempDir(), "receipts")
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- coord.RunRecoverable(ctx, path, receipts, func(context.Context, coord.LaunchRequest) error { return nil },
+			coord.WithLocalNode(func() coord.Node { return coord.Node{NodeID: "node-a", Host: "host-a"} }))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Errorf("coordinator: %v", err)
+		}
+	})
+	deadline := time.Now().Add(time.Second)
+	var c *CoordinatedClient
+	for {
+		var err error
+		if c, err = NewCoordinatedClient(testContext(t), path); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("NewCoordinatedClient: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+
+	if !c.CanListNodes() {
+		t.Fatalf("CanListNodes = false with operations %q", c.welcome.Operations)
+	}
+	nodes, err := c.ListNodes(testContext(t))
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("ListNodes = %+v, %v", nodes, err)
+	}
+	if n := nodes[0]; n.NodeID != "node-a" || n.Host != "host-a" || !n.Local || n.State != coord.NodeConnected {
+		t.Fatalf("local node = %+v", n)
+	}
+
+	// A nil link panics if ListNodes tries to send.
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeListInstances}}}
+	if old.CanListNodes() {
+		t.Fatal("CanListNodes = true without list_nodes advertised")
+	}
+	if _, err := old.ListNodes(testContext(t)); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("ListNodes on an old coordinator = %v, want an unsupported error", err)
+	}
+}
+
 func TestStartUnsafeInstance(t *testing.T) {
 	path, _ := runCoordinator(t)
 	ctx := testContext(t)

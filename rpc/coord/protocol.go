@@ -27,9 +27,12 @@ const (
 
 // Frame types.
 const (
-	TypeHello            = "hello"
-	TypeWelcome          = "welcome"
-	TypeListInstances    = "list_instances"
+	TypeHello         = "hello"
+	TypeWelcome       = "welcome"
+	TypeListInstances = "list_instances"
+	// TypeListNodes reports the coordinator's own node, then each configured
+	// node. Only a response to it carries Nodes.
+	TypeListNodes        = "list_nodes"
 	TypeSessionDirectory = "session_directory"
 	TypeLocateSession    = "locate_session"
 	TypeWatchInstances   = "watch_instances"
@@ -81,6 +84,9 @@ const MaxInstancePromptBytes = 256
 const (
 	RoleClient = "client"
 	RoleWorker = "worker"
+	// RolePeer is another node's coordinator. It may only list nodes, and
+	// sees only this node; every other request is refused as unauthorized.
+	RolePeer = "peer"
 )
 
 // Worker states reported in Instance summaries.
@@ -143,9 +149,11 @@ const (
 )
 
 const (
-	maxIDBytes   = 256
-	maxTextBytes = 4096
-	maxInstances = maxWorkers
+	maxIDBytes         = 256
+	maxTextBytes       = 4096
+	maxInstances       = maxWorkers
+	maxNodes           = maxPeers + 1
+	maxNodeDetailBytes = 256
 )
 
 var (
@@ -204,6 +212,7 @@ type Frame struct {
 	Error      *Error          `json:"error,omitempty"`
 	Instance   *Instance       `json:"instance,omitempty"`
 	Instances  []Instance      `json:"instances,omitempty"`
+	Nodes      []Node          `json:"nodes,omitempty"`
 	Operations []string        `json:"operations,omitempty"`
 	Limits     *Limits         `json:"limits,omitempty"`
 	// CoordinatorTimeUnixMS is the coordinator's wall clock when it sent a
@@ -276,6 +285,63 @@ type Instance struct {
 	Unsafe bool `json:"unsafe,omitempty"`
 }
 
+// Node link states.
+const (
+	NodeConnecting             = "connecting"
+	NodeConnected              = "connected"
+	NodeUnreachable            = "unreachable"
+	NodeAuthFailed             = "auth_failed"
+	NodeIncompatible           = "incompatible"
+	NodeCoordinatorUnavailable = "coordinator_unavailable"
+)
+
+// Node describes one machine running a coordinator.
+type Node struct {
+	Name    string `json:"name"`
+	NodeID  string `json:"node_id,omitempty"`
+	Host    string `json:"host,omitempty"`
+	OS      string `json:"os,omitempty"`
+	Arch    string `json:"arch,omitempty"`
+	Version string `json:"version,omitempty"`
+	BuildID string `json:"build_id,omitempty"`
+	State   string `json:"state,omitempty"`
+	// Detail explains State briefly, such as why a node is unreachable.
+	Detail      string    `json:"detail,omitempty"`
+	LastContact time.Time `json:"last_contact,omitzero"`
+	// Instances counts instances whose worker link is connected.
+	Instances int  `json:"instances,omitempty"`
+	Git       bool `json:"git,omitempty"`
+	Sandbox   bool `json:"sandbox,omitempty"`
+	// Local marks the answering coordinator's own node.
+	Local bool `json:"local,omitempty"`
+}
+
+func (n *Node) validate() error {
+	if n.Instances < 0 {
+		return fmt.Errorf("%w: negative node instance count", ErrInvalidFrame)
+	}
+	for _, s := range []string{n.Name, n.NodeID, n.Host, n.OS, n.Arch, n.Version, n.BuildID, n.State} {
+		if len(s) > maxIDBytes {
+			return fmt.Errorf("%w: node field exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+		}
+	}
+	if len(n.Detail) > maxNodeDetailBytes {
+		return fmt.Errorf("%w: node detail exceeds %d bytes", ErrInvalidFrame, maxNodeDetailBytes)
+	}
+	return nil
+}
+
+// boundNode clips every field to what validate accepts, so a long host name
+// can't make the whole reply unreadable.
+func boundNode(n Node) Node {
+	for _, s := range []*string{&n.Name, &n.NodeID, &n.Host, &n.OS, &n.Arch, &n.Version, &n.BuildID, &n.State} {
+		*s = clipText(*s, maxIDBytes)
+	}
+	n.Detail = clipText(n.Detail, maxNodeDetailBytes)
+	n.Instances = max(n.Instances, 0)
+	return n
+}
+
 // Active reports whether stopping the worker would interrupt a run.
 func (i *Instance) Active() bool {
 	if i.PendingInputs > 0 {
@@ -344,7 +410,7 @@ func decodeFrame(line []byte) (Frame, error) {
 
 func isFrameType(t string) bool {
 	switch t {
-	case TypeHello, TypeWelcome, TypeListInstances, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
+	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
 		TypeDetach, TypeCommand, TypeStopInstance, TypeResponse, TypeEvent, TypeRegister,
 		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong:
 		return true
@@ -394,6 +460,14 @@ func (f *Frame) validate() error {
 	}
 	for i := range f.Instances {
 		if err := f.Instances[i].validate(); err != nil {
+			return err
+		}
+	}
+	if len(f.Nodes) > maxNodes {
+		return fmt.Errorf("%w: more than %d nodes", ErrInvalidFrame, maxNodes)
+	}
+	for i := range f.Nodes {
+		if err := f.Nodes[i].validate(); err != nil {
 			return err
 		}
 	}

@@ -29,6 +29,8 @@ const (
 	maxWorkers        = 64
 	maxLaunches       = 8
 	maxDirectoryReads = 8
+	// localNodeTTL bounds how long the local node callback's answer is reused.
+	localNodeTTL      = time.Second
 	maxConnections    = maxClients + maxWorkers + 16
 	heartbeatInterval = 2 * time.Second
 	heartbeatTimeout  = 8 * time.Second
@@ -108,6 +110,16 @@ type coordinator struct {
 	directoryReads chan struct{}
 	wg             sync.WaitGroup
 
+	localNode  func() Node
+	localMu    sync.Mutex
+	localCache Node
+	localAt    time.Time
+
+	peerList   PeerListFunc
+	peerDial   PeerDialFunc
+	peerTiming peerTiming
+	peers      *peerManager
+
 	buildMu          sync.Mutex
 	mu               sync.Mutex
 	launchBuild      string
@@ -123,9 +135,11 @@ type coordinator struct {
 }
 
 type client struct {
-	id              string
-	identity        string
-	link            *Link
+	id       string
+	identity string
+	link     *Link
+	// peer marks another node's coordinator.
+	peer            bool
 	pending         map[string]pendingRef
 	subs            map[string]struct{}
 	watching        bool
@@ -234,6 +248,15 @@ func WithoutSandbox() RecoverableOption {
 	return func(co *coordinator) { co.unsandboxed = true }
 }
 
+// WithLocalNode enables list_nodes. node supplies this machine's identity:
+// node ID, host, platform, version, build, and the git and sandbox flags. It
+// runs outside the registry lock, one call at a time, and its answer is reused
+// for a second. The coordinator fills in the link state, last contact, and
+// instance count. An empty Name is reported as "local".
+func WithLocalNode(node func() Node) RecoverableOption {
+	return func(co *coordinator) { co.localNode = node }
+}
+
 // WithWorkerBuild supplies the build identity of the executable used for new workers.
 // The callback runs outside the registry lock and returns empty when unknown.
 func WithWorkerBuild(build func() string) RecoverableOption {
@@ -287,13 +310,20 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		startingSessions: make(map[string]struct{}),
 		restarts:         make(map[string]restartWatch),
 		directoryReads:   make(chan struct{}, maxDirectoryReads),
+		peerTiming:       defaultPeerTiming(),
 	}
 	for _, opt := range opts {
 		opt(co)
 	}
+	if co.peerList != nil && co.peerDial != nil {
+		co.peers = newPeerManager(co)
+	}
 	defer co.wg.Wait()
 	defer cancel()
 	co.wg.Go(co.monitorWorkers)
+	if co.peers != nil {
+		co.wg.Go(co.peers.run)
+	}
 	if running != nil {
 		co.wg.Go(func() { running.run(ctx) })
 		co.wg.Go(co.restoreInstances)
@@ -387,8 +417,8 @@ func checkHello(f Frame) *Error {
 		return &Error{Code: CodeInvalidFrame, Message: "expected hello"}
 	case f.Version != Version:
 		return &Error{Code: CodeUnsupportedVersion, Message: fmt.Sprintf("version %d unsupported; want %d", f.Version, Version)}
-	case f.Role != RoleClient && f.Role != RoleWorker:
-		return &Error{Code: CodeInvalidRole, Message: "role must be client or worker"}
+	case f.Role != RoleClient && f.Role != RoleWorker && f.Role != RolePeer:
+		return &Error{Code: CodeInvalidRole, Message: "role must be client, worker, or peer"}
 	}
 	return nil
 }
@@ -412,6 +442,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		id:              uuid.NewString(),
 		identity:        identity,
 		link:            link,
+		peer:            hello.Role == RolePeer,
 		pending:         make(map[string]pendingRef),
 		subs:            make(map[string]struct{}),
 		instancePrompts: slices.Contains(hello.Operations, OperationInstancePrompts),
@@ -421,14 +452,23 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		replacements:    slices.Contains(hello.Operations, OperationInstanceReplacement),
 	}
 	co.clients[c.id] = c
-	ops := []string{TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch}
-	if co.sessionDir != nil {
-		ops = append(ops, TypeSessionDirectory)
+	var ops []string
+	if !c.peer {
+		ops = []string{
+			TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance,
+			TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch,
+		}
+		if co.sessionDir != nil {
+			ops = append(ops, TypeSessionDirectory)
+		}
+		if co.locateSession != nil {
+			ops = append(ops, TypeLocateSession)
+		}
 	}
-	if co.locateSession != nil {
-		ops = append(ops, TypeLocateSession)
+	if co.localNode != nil {
+		ops = append(ops, TypeListNodes)
 	}
-	send(link, Frame{Type: TypeWelcome, Version: Version, Role: RoleClient, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})
+	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})
 	co.mu.Unlock()
 	defer co.dropClient(c)
 
@@ -437,12 +477,20 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		if err != nil {
 			return
 		}
+		if c.peer && f.Type != TypeListNodes {
+			replyError(c, f, CodeUnauthorized, "not available to peers")
+			continue
+		}
 		if f.Type == TypeSessionDirectory {
 			co.lookupSessionDirectory(c, f)
 			continue
 		}
 		if f.Type == TypeLocateSession {
 			co.lookupSession(c, f)
+			continue
+		}
+		if f.Type == TypeListNodes {
+			co.listNodes(c, f)
 			continue
 		}
 		if c.instanceBuild && (f.Type == TypeListInstances || f.Type == TypeWatchInstances) {
@@ -896,6 +944,70 @@ func (co *coordinator) lookupSession(c *client, f Frame) {
 	case <-ctx.Done():
 		replyError(c, f, CodeUnavailable, "session lookup timed out")
 	}
+}
+
+// listNodes answers off the registry lock because the local node callback
+// can touch the file system. A peer sees only this node, so routing stays
+// one hop.
+func (co *coordinator) listNodes(c *client, f Frame) {
+	if f.ID == "" {
+		replyError(c, f, CodeInvalidFrame, "id required")
+		return
+	}
+	if f.RequestID != "" && !ValidOperationRequestID(f.Type, f.RequestID) {
+		f.RequestID = ""
+		replyError(c, f, CodeInvalidFrame, "invalid request_id for operation")
+		return
+	}
+	co.mu.Lock()
+	_, duplicate := c.pending[f.ID]
+	co.mu.Unlock()
+	if duplicate {
+		replyError(c, f, CodeDuplicateID, "request id already in flight")
+		return
+	}
+	if co.localNode == nil {
+		replyError(c, f, CodeUnavailable, "node listing is unavailable")
+		return
+	}
+	nodes := []Node{co.localNodeStatus()}
+	if !c.peer && co.peers != nil {
+		nodes = append(nodes, co.peers.snapshot()...)
+	}
+	send(c.link, Frame{Type: TypeResponse, ID: f.ID, Nodes: nodes})
+}
+
+func (co *coordinator) localNodeStatus() Node {
+	n := co.localIdentity()
+	var running int
+	co.mu.Lock()
+	for _, w := range co.workers {
+		if w.link != nil && w.instance.LinkState == LinkConnected {
+			running++
+		}
+	}
+	co.mu.Unlock()
+	n.Name = cmp.Or(n.Name, "local")
+	n.State, n.Detail = NodeConnected, ""
+	n.LastContact = time.Now().UTC()
+	n.Instances = running
+	n.Local = true
+	return n
+}
+
+// localIdentity returns the local node callback's answer, or a zero Node
+// without WithLocalNode.
+func (co *coordinator) localIdentity() Node {
+	if co.localNode == nil {
+		return Node{}
+	}
+	co.localMu.Lock()
+	defer co.localMu.Unlock()
+	if co.localAt.IsZero() || time.Since(co.localAt) >= localNodeTTL {
+		co.localCache = boundNode(co.localNode())
+		co.localAt = time.Now()
+	}
+	return co.localCache
 }
 
 func (co *coordinator) refreshLaunchBuild() {
@@ -1584,9 +1696,14 @@ func queueFrame(link *Link, data []byte, err error) {
 // boundedText trims s to valid UTF-8 within maxTextBytes so it survives the
 // peer's frame validation.
 func boundedText(s string) string {
+	return clipText(s, maxTextBytes)
+}
+
+// clipText trims s to valid UTF-8 within limit bytes.
+func clipText(s string, limit int) string {
 	s = strings.ToValidUTF8(s, "")
-	if len(s) > maxTextBytes {
-		s = strings.ToValidUTF8(s[:maxTextBytes], "")
+	if len(s) > limit {
+		s = strings.ToValidUTF8(s[:limit], "")
 	}
 	return s
 }

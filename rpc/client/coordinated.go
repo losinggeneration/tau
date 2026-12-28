@@ -368,6 +368,11 @@ func (c *CoordinatedClient) CanLocateSession() bool {
 	return slices.Contains(c.welcome.Operations, coord.TypeLocateSession)
 }
 
+// CanListNodes reports whether the coordinator reports node status.
+func (c *CoordinatedClient) CanListNodes() bool {
+	return slices.Contains(c.welcome.Operations, coord.TypeListNodes)
+}
+
 // LocateSession asks the coordinator which project owns a session ID or
 // unique prefix. hint is the client's directory and may be empty.
 func (c *CoordinatedClient) LocateSession(ctx context.Context, ref, hint string) (id, project string, err error) {
@@ -392,6 +397,19 @@ func (c *CoordinatedClient) ListInstances(ctx context.Context) ([]coord.Instance
 		return nil, err
 	}
 	return reply.Instances, nil
+}
+
+// ListNodes returns the coordinator's own node, marked Local, then each
+// configured node with its link state.
+func (c *CoordinatedClient) ListNodes(ctx context.Context) ([]coord.Node, error) {
+	if !c.CanListNodes() {
+		return nil, errors.New("this connection does not support listing nodes")
+	}
+	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeListNodes})
+	if err != nil {
+		return nil, err
+	}
+	return reply.Nodes, nil
 }
 
 // WatchInstances subscribes to status and attention without subscribing to
