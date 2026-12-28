@@ -289,6 +289,9 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, m.removeScratch()) }()
+	if err := m.removeStaleLocks(); err != nil {
+		return err
+	}
 	if _, err := m.git.run(ctx, "gc", "--auto", "--quiet"); err != nil {
 		return err
 	}
@@ -312,15 +315,15 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 	if err != nil {
 		return err
 	}
-	var incoming string
-	if req.Snapshot != st.id {
-		incoming = req.Snapshot
-	}
-	current, err := m.stage(ctx, st.meta.Include, incoming)
+	// The collision scan runs even when the snapshot is already applied,
+	// because the node may have put ignored files where it writes. On an
+	// untouched mirror the index tracks every snapshot path, so the scan
+	// finds nothing.
+	current, err := m.stage(ctx, st.meta.Include, req.Snapshot)
 	if err != nil {
 		return err
 	}
-	if incoming == "" && current == snap.tree {
+	if req.Snapshot == st.id && current == snap.tree {
 		return s.pushUnchanged(ctx, p, m, snap.parents[0], meta.Branch, req.Exclude)
 	}
 
@@ -366,8 +369,8 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 
 // pushUnchanged answers a push whose snapshot is already applied and whose
 // work tree still matches it. Only when the mirror's .git no longer says
-// what the last export wrote, or has something that redirects git, does it
-// export again. An export that only removed what redirects git and kept
+// what the last export wrote, or holds something an export removes or moves
+// aside, does it export again. An export that only did that and kept
 // nothing still reports the push as unchanged.
 func (s *Server) pushUnchanged(ctx context.Context, p *peer, m *mirror, commit, branch, exclude string) error {
 	status, err := m.exportState(commit, branch)
@@ -413,25 +416,18 @@ func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, m.removeScratch()) }()
-	st, err := m.readApplied(ctx)
-	if err != nil {
+	if err := m.removeStaleLocks(); err != nil {
 		return err
 	}
-	current, err := m.stage(ctx, st.meta.Include, "")
-	if err != nil {
-		return err
+	var (
+		chosen  captureResult
+		dropped []string
+	)
+	if req.Name != "" {
+		chosen, err = m.findCapture(ctx, req.Name)
+	} else {
+		chosen, dropped, err = s.captureNewest(ctx, m)
 	}
-	var dropped []string
-	if st.needsCapture(current, "") {
-		c, err := m.capture(ctx, current, st.captureParents(), s.clock())
-		if err != nil {
-			return err
-		}
-		if dropped, err = m.dropOldCaptures(ctx, c.name); err != nil {
-			return err
-		}
-	}
-	chosen, err := m.findCapture(ctx, req.Name)
 	if err != nil {
 		return err
 	}
@@ -453,6 +449,32 @@ func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
 	}
 	_, err = sendPack(ctx, m.git, p.w, chosen.id, bases)
 	return err
+}
+
+// captureNewest captures the mirror's changes, if it has any, and returns
+// the newest captured snapshot, or none, with the names of the captured
+// snapshots it dropped to make room.
+func (s *Server) captureNewest(ctx context.Context, m *mirror) (captureResult, []string, error) {
+	st, err := m.readApplied(ctx)
+	if err != nil {
+		return captureResult{}, nil, err
+	}
+	current, err := m.stage(ctx, st.meta.Include, "")
+	if err != nil {
+		return captureResult{}, nil, err
+	}
+	var dropped []string
+	if st.needsCapture(current, "") {
+		c, err := m.capture(ctx, current, st.captureParents(), s.clock())
+		if err != nil {
+			return captureResult{}, nil, err
+		}
+		if dropped, err = m.dropOldCaptures(ctx, c.name); err != nil {
+			return captureResult{}, nil, err
+		}
+	}
+	chosen, err := m.findCapture(ctx, "")
+	return chosen, dropped, err
 }
 
 func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
@@ -607,6 +629,68 @@ func (m *mirror) removeScratch() error {
 		removeIfExists(m.captureIndex()),
 		removeIfExists(m.exportIndex()),
 	)
+}
+
+// removeStaleLocks removes the lock files a sync killed while git held them
+// leaves behind: index*.lock in the state directory, and *.lock in the
+// state repository and under its refs. They are stale by construction,
+// because the caller holds the mirror's lock for the whole request and git
+// here never runs detached, so no live process owns them.
+func (m *mirror) removeStaleLocks() error {
+	if err := removeLockFiles(m.state, "index*.lock"); err != nil {
+		return err
+	}
+	if err := removeLockFiles(m.repo, "*.lock"); err != nil {
+		return err
+	}
+	refs := filepath.Join(m.repo, "refs")
+	// WalkDir doesn't follow symlinks, so a symlinked lock is removed and a
+	// symlinked directory isn't entered.
+	err := filepath.WalkDir(refs, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == refs && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		ok, err := filepath.Match("*.lock", d.Name())
+		if err != nil || !ok {
+			return err
+		}
+		return removeIfExists(p)
+	})
+	if err != nil {
+		return fmt.Errorf("remove stale locks in %s: %w", refs, err)
+	}
+	return nil
+}
+
+// removeLockFiles removes the entries directly in dir, other than
+// directories, whose names match pattern.
+func removeLockFiles(dir, pattern string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ok, err := filepath.Match(pattern, e.Name())
+		if err != nil {
+			return fmt.Errorf("match %s: %w", pattern, err)
+		}
+		if !ok {
+			continue
+		}
+		if err := removeIfExists(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // promoteStage makes the staged index the sync index.
@@ -791,7 +875,8 @@ func (m *mirror) readApplied(ctx context.Context) (appliedState, error) {
 // stage records the work tree in a fresh copy of the sync index and returns
 // its tree, leaving the sync index alone. The copy also records the
 // included paths that exist and, when incoming isn't empty, what on disk
-// applying incoming would replace, so that a capture keeps it.
+// applying incoming would replace, so that a capture keeps it. A fetch,
+// which applies nothing, passes an empty incoming.
 func (m *mirror) stage(ctx context.Context, includes []string, incoming string) (string, error) {
 	if err := copyFile(m.syncIndex(), m.stageIndex()); err != nil {
 		return "", err

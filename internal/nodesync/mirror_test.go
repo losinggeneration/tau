@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -633,6 +634,161 @@ func TestPushCapturesVisibleAndIgnoredFilesInReplacedDirectory(t *testing.T) {
 	assert.Equal(t, treeFiles(t, src), treeFiles(t, target))
 }
 
+func TestRepeatPushCapturesIgnoredFilesItReplaces(t *testing.T) {
+	cases := map[string]struct {
+		setup func(t *testing.T, src string)
+		node  func(t *testing.T, target string)
+		// want maps each path the capture must hold to its content.
+		want map[string]string
+	}{
+		"directory where the snapshot has a file": {
+			setup: func(t *testing.T, src string) {},
+			node: func(t *testing.T, target string) {
+				require.NoError(t, os.Remove(filepath.Join(target, "README.md")))
+				writeFile(t, target, "README.md/a.txt", "visible\n")
+				writeFile(t, target, "README.md/x.log", "ignored\n")
+			},
+			want: map[string]string{"README.md/a.txt": "visible\n", "README.md/x.log": "ignored\n"},
+		},
+		"ignored file where the snapshot has a directory": {
+			setup: func(t *testing.T, src string) {
+				writeFile(t, src, ".gitignore", "*.log\nbuild/\ngen\n")
+				writeFile(t, src, "gen/x", "origin gen\n")
+				runGit(t, src, "add", "-f", ".gitignore", "gen/x")
+				runGit(t, src, "commit", "-q", "-m", "add gen/x")
+			},
+			node: func(t *testing.T, target string) {
+				require.NoError(t, os.RemoveAll(filepath.Join(target, "gen")))
+				writeFile(t, target, "gen", "node gen\n")
+			},
+			want: map[string]string{"gen": "node gen\n"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			src := newOriginRepo(t)
+			tc.setup(t, src)
+			target := newTarget(t)
+			root := Root{Dir: src, Target: target}
+			first := h.mustPush(root)
+			tc.node(t, target)
+
+			reports := h.mustPush(root)
+
+			require.Equal(t, first[0].Snapshot, reports[0].Snapshot, "the origin didn't change")
+			assert.False(t, reports[0].Unchanged)
+			captured := reports[0].Captured
+			require.Regexp(t, capturePattern, captured)
+			for rel, content := range tc.want {
+				assert.Equal(t, content, runState(t, h, target, "show", capturedPrefix+captured+":"+rel), rel)
+			}
+			assert.Equal(t, treeFiles(t, src), treeFiles(t, target))
+		})
+	}
+}
+
+func TestInterruptedPushIsRecovered(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	applied := runState(t, h, target, "rev-parse", appliedRef)
+	writeFile(t, target, "local.txt", "node work\n")
+	writeFile(t, src, "README.md", "changed\n")
+	serveCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.serveCtx = serveCtx
+	// The push reads the clock for its export after it applied the
+	// snapshot, which removed local.txt. Cancelling then interrupts the push
+	// before refs/tau/applied moves.
+	h.server.now = func() time.Time {
+		if _, err := os.Lstat(filepath.Join(target, "local.txt")); errors.Is(err, fs.ErrNotExist) {
+			cancel()
+		}
+		return time.Now()
+	}
+
+	out := h.push(t.Context(), root)
+
+	require.Error(t, out.err)
+	assert.ErrorIs(t, out.serveErr, context.Canceled)
+	assert.Equal(t, applied, runState(t, h, target, "rev-parse", appliedRef))
+	assert.Equal(t, "changed\n", readFile(t, target, "README.md"))
+	captured := capturedRefs(t, h, target)
+	require.Len(t, captured, 1)
+	h.serveCtx = nil
+	h.server.now = nil
+
+	reports := h.mustPush(root)
+
+	assert.False(t, reports[0].Unchanged)
+	assert.Empty(t, reports[0].Captured)
+	assert.Equal(t, reports[0].Snapshot+"\n", runState(t, h, target, "rev-parse", appliedRef))
+	assert.Equal(t, treeFiles(t, src), treeFiles(t, target))
+	assert.Equal(t, captured, capturedRefs(t, h, target))
+	assert.Equal(t, "node work\n", runState(t, h, target, "show", captured[0]+":local.txt"))
+}
+
+func TestPushRemovesStaleLocks(t *testing.T) {
+	state := func(m *mirror) string { return m.state }
+	repo := func(m *mirror) string { return m.repo }
+	cases := []struct {
+		rel string
+		dir func(m *mirror) string
+	}{
+		{"index.lock", state},
+		{"index.stage.lock", state},
+		{"index.export.lock", state},
+		{"index.capture.lock", state},
+		{"refs/tau/applied.lock", repo},
+		{"packed-refs.lock", repo},
+	}
+	for _, tc := range cases {
+		t.Run(tc.rel, func(t *testing.T) {
+			h := newHarness(t)
+			src := newOriginRepo(t)
+			target := newTarget(t)
+			root := Root{Dir: src, Target: target}
+			h.mustPush(root)
+			dir := tc.dir(stateMirror(t, h, target))
+			writeFile(t, dir, tc.rel, "")
+			writeFile(t, src, "README.md", "changed\n")
+
+			reports := h.mustPush(root)
+
+			assert.False(t, reports[0].Unchanged)
+			assert.Equal(t, "changed\n", readFile(t, target, "README.md"))
+			assert.Equal(t, reports[0].Snapshot+"\n", runState(t, h, target, "rev-parse", appliedRef))
+			assert.NoFileExists(t, filepath.Join(dir, tc.rel))
+		})
+	}
+}
+
+func TestFetchRemovesStaleLockSymlink(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	outside := t.TempDir()
+	writeFile(t, outside, "file", "not a lock\n")
+	lock := filepath.Join(stateMirror(t, h, target).state, "index.stage.lock")
+	require.NoError(t, os.Symlink(filepath.Join(outside, "file"), lock))
+	writeFile(t, target, "result.txt", "node work\n")
+
+	out := h.fetch(root)
+
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	require.NotEmpty(t, out.report.Fetched)
+	assert.Equal(t, "node work\n", runGit(t, src, "show", out.report.Fetched+":result.txt"))
+	_, err := os.Lstat(lock)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	assert.Equal(t, "not a lock\n", readFile(t, outside, "file"))
+}
+
 func TestPushCapturesFilesTheOldRulesIgnored(t *testing.T) {
 	h := newHarness(t)
 	src := newOriginRepo(t)
@@ -755,6 +911,47 @@ func TestServeFetchByName(t *testing.T) {
 
 	_, err = serveFetch(t, h.server, request{Op: opFetch, Dir: target, Name: "../../heads/main"})
 	requireCode(t, err, CodeInvalidRequest)
+}
+
+func TestNamedFetchOnlyReads(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	h.mustPush(Root{Dir: src, Target: target})
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	names := fiveCaptures(t, h, target, base)
+	before := capturedRefs(t, h, target)
+	writeFile(t, target, "scratch.txt", "last version\n")
+	h.server.now = func() time.Time { return base.Add(time.Hour) }
+
+	resp, err := serveFetch(t, h.server, request{Op: opFetch, Dir: target, Name: names[0]})
+
+	require.NoError(t, err)
+	assert.Equal(t, names[0], resp.Name)
+	assert.Equal(t, runState(t, h, target, "rev-parse", capturedPrefix+names[0]), resp.Snapshot+"\n")
+	assert.Empty(t, resp.Dropped)
+	assert.Equal(t, before, capturedRefs(t, h, target))
+	assert.Equal(t, "last version\n", readFile(t, target, "scratch.txt"))
+}
+
+func TestFetchOfUnknownNameChangesNothing(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	h.mustPush(Root{Dir: src, Target: target})
+	writeFile(t, target, "scratch.txt", "captured\n")
+	kept := captureState(t, stateMirror(t, h, target), time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	writeFile(t, target, "scratch.txt", "not captured\n")
+	before := capturedRefs(t, h, target)
+	unknown := "20000101T000000Z-0123abcd"
+
+	resp, err := serveFetch(t, h.server, request{Op: opFetch, Dir: target, Name: unknown})
+
+	e := requireCode(t, err, CodeInvalidRequest)
+	require.NotNil(t, resp.Error)
+	assert.Contains(t, e.Message, unknown)
+	assert.Contains(t, e.Message, "the captured snapshots it keeps are: "+kept)
+	assert.Equal(t, before, capturedRefs(t, h, target))
 }
 
 func TestFetchReportsDroppedCaptures(t *testing.T) {
