@@ -173,5 +173,10 @@ func TestDefaultScriptRefusesPathsThatSplitABind(t *testing.T) {
 		require.GreaterOrEqual(t, at, 0, "add no longer refuses a tab or a line break in %s", checked)
 		require.Less(t, at, record, "add records a bind before it checks %s", checked)
 	}
-	require.NotContains(t, body, `"$(readlink "$path")")`, "a link's target is recorded without the check")
+	for _, tool := range []string{"readlink", "realpath"} {
+		require.Contains(t, body, `="$(`+tool+` -- "$path" && printf x)"`, "%s's output loses the line breaks at its end, so a name that ends in one is read as another", tool)
+		require.NotContains(t, body, `"$(`+tool+` "$path")"`)
+	}
+	require.Contains(t, body, `target="${target%$'\n'x}"`)
+	require.Contains(t, body, `add "$mode" "${real%$'\n'x}"`)
 }

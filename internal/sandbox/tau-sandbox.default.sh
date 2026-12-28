@@ -78,18 +78,23 @@ declare -A seen=()
 #
 # A bind is kept as one line of tab-separated fields, so a path or a link
 # target with a tab or a line break in it would be read back as other binds.
+# A command substitution drops the line breaks at the end of its output, and
+# a name that ends in one would then be read as another name. So each one
+# here appends an x, which is cut off again with the tool's own line break.
 add() {
-	local mode="$1" path="$2" target
+	local mode="$1" path="$2" target real
 	[[ -e "$path" ]] || return 0
 	[[ "$path" != *[$'\t\n\r']* ]] || die "refusing to bind $(printf %q "$path"): its path holds a tab or a line break"
 	if [[ -L "$path" ]]; then
-		target="$(readlink "$path")"
+		target="$(readlink -- "$path" && printf x)"
+		target="${target%$'\n'x}"
 		[[ "$target" != *[$'\t\n\r']* ]] || die "refusing to bind $(printf %q "$path"): it links to $(printf %q "$target"), which holds a tab or a line break"
 		if [[ -z "${seen[link$'\t'$path]:-}" ]]; then
 			seen[link$'\t'$path]=1
 			binds+=(link$'\t'"$path"$'\t'"$target")
 		fi
-		add "$mode" "$(realpath "$path")"
+		real="$(realpath -- "$path" && printf x)"
+		add "$mode" "${real%$'\n'x}"
 		return
 	fi
 	[[ -z "${seen[$mode$'\t'$path]:-}" ]] || return 0
