@@ -508,6 +508,56 @@ func TestCheckSavedSessionReportsWriterBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
+	cfg, sessions := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", sessions)
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	storage, err := session.NewStorageAt(sessions)
+	require.NoError(t, err)
+	create := func(h session.Header) session.Header {
+		t.Helper()
+		w, err := storage.Create(h)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return h
+	}
+	first := create(session.NewHeader(project, nil, nil, "first"))
+	second := create(session.NewHeader(project, &first.ID, nil, "second"))
+	create(session.NewHeader(other, nil, nil, "elsewhere"))
+	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonSessionDirectory(ctx, cfg, cwd)
+	}
+
+	got, err := listDaemonSessions(t.Context(), sessionDirectory, project)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	byID := make(map[string]coord.SessionSummary, len(got))
+	for _, s := range got {
+		byID[s.ID] = s
+	}
+	for _, want := range []coord.SessionSummary{
+		{ID: first.ID, Name: "first", CWD: project, Created: first.Timestamp, LastModified: first.Timestamp, Status: "waiting"},
+		{ID: second.ID, Name: "second", CWD: project, Created: second.Timestamp, LastModified: second.Timestamp, Status: "waiting", ParentID: first.ID},
+	} {
+		require.Equal(t, want, byID[want.ID])
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = listDaemonSessions(canceled, func(context.Context, string) (string, error) { return sessions, nil }, project)
+	require.ErrorIs(t, err, context.Canceled)
+
+	absent := filepath.Join(t.TempDir(), "absent")
+	got, err = listDaemonSessions(t.Context(), func(context.Context, string) (string, error) { return absent, nil }, project)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoDirExists(t, absent, "listing created a session store")
+}
+
 func TestCheckSavedSessionUsesFiledProjectForRelativeHeader(t *testing.T) {
 	dir := t.TempDir()
 	cwd, err := filepath.EvalSymlinks(t.TempDir())

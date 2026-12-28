@@ -285,11 +285,12 @@ func mirrorInUse(socket string) func(ctx context.Context, dir string) error {
 	}
 }
 
-// instanceUsing returns an error naming the first instance that hasn't
-// exited whose project contains dir or lies inside it.
+// instanceUsing returns an error naming the first instance on this machine
+// that hasn't exited whose project contains dir or lies inside it.
 func instanceUsing(instances []coord.Instance, dir, home string) error {
 	for _, inst := range instances {
-		if inst.LinkState == coord.LinkExited {
+		// An instance on another node uses that machine's copy of the path.
+		if inst.LinkState == coord.LinkExited || inst.Node != "" {
 			continue
 		}
 		name := cmp.Or(inst.Name, inst.ID)

@@ -194,6 +194,9 @@ func TestInstanceUsing(t *testing.T) {
 		{name: "directory gone at the target", dir: filepath.Join(base, "gone"), instances: []coord.Instance{{ID: "i10", CWD: filepath.Join(base, "gone")}}, want: "instance i10 is running in " + filepath.Join(base, "gone")},
 		{name: "directory gone is compared cleaned", dir: filepath.Join(base, "gone"), instances: []coord.Instance{{ID: "i11", CWD: base + "/elsewhere/../gone/wt"}}, want: "instance i11 is running in"},
 		{name: "directory unresolvable", dir: mirror, instances: []coord.Instance{{ID: "i12", CWD: loop}}, want: errInstancesUnchecked.Error()},
+		{name: "on another node", dir: mirror, instances: []coord.Instance{{ID: "i13", CWD: mirror, Node: "n64"}}},
+		{name: "same instance on this machine", dir: mirror, instances: []coord.Instance{{ID: "i13", CWD: mirror}}, want: "instance i13 is running in " + mirror},
+		{name: "another node's instance doesn't hide this one", dir: mirror, instances: []coord.Instance{{ID: "i14", CWD: mirror, Node: "n64"}, {ID: "i15", CWD: mirror}}, want: "instance i15 is running in " + mirror},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := instanceUsing(tc.instances, tc.dir, home)

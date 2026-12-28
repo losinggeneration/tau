@@ -93,6 +93,9 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		coord.WithSessionLocator(func(ctx context.Context, ref, hint string) (string, string, error) {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
 		}),
+		coord.WithSessionList(func(ctx context.Context, cwd string) ([]coord.SessionSummary, error) {
+			return listDaemonSessions(ctx, sessionDirectory, cwd)
+		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: sandboxUsable}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
@@ -204,6 +207,55 @@ func locateDaemonSession(ctx context.Context, sessionDirectory coord.SessionDire
 		return header.ID, project, nil
 	}
 	return "", "", fmt.Errorf("session %q %w", ref, sessionpkg.ErrSessionNotFound)
+}
+
+// listDaemonSessions lists the sessions saved for the project at cwd in the
+// storage the daemon uses for it, newest first.
+func listDaemonSessions(ctx context.Context, sessionDirectory coord.SessionDirectoryFunc, cwd string) ([]coord.SessionSummary, error) {
+	dir, err := sessionDirectory(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Listing never creates a session store that doesn't exist yet.
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("inspect session storage: %w", err)
+	}
+	storage, err := sessionpkg.NewStorageAt(dir)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := storage.ListCWD(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("list saved sessions: %w", err)
+	}
+	sessions := make([]coord.SessionSummary, 0, len(saved))
+	for _, s := range saved {
+		var parent string
+		if s.ParentID != nil {
+			parent = *s.ParentID
+		}
+		sessions = append(sessions, coord.SessionSummary{
+			ID:           s.ID,
+			Name:         s.Name,
+			CWD:          s.CWD,
+			Created:      s.Created,
+			LastModified: s.LastModified,
+			Model:        s.Model,
+			Status:       s.Status,
+			MessageCount: s.MessageCount,
+			FirstPrompt:  s.FirstPrompt,
+			Pinned:       s.Pinned,
+			PinnedAt:     s.PinnedAt,
+			Tokens:       coord.SessionTokens{Input: s.Tokens.Input, Output: s.Tokens.Output, CachedInput: s.Tokens.CachedInput},
+			ParentID:     parent,
+		})
+	}
+	return coord.BoundSessions(sessions), nil
 }
 
 func checkSavedSession(dir, cwd, id string) error {
