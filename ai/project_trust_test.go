@@ -174,6 +174,60 @@ func TestResolveProjectTrustPrecedence(t *testing.T) {
 	require.True(t, trusted)
 }
 
+func TestProjectTrustUndecided(t *testing.T) {
+	protectedProject := func(t *testing.T) string {
+		t.Helper()
+		cwd := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(cwd, ".tau"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "settings.json"), nil, 0o600))
+		return cwd
+	}
+	t.Run("no protected resources", func(t *testing.T) {
+		undecided, err := ProjectTrustUndecided(t.Context(), t.TempDir(), t.TempDir(), t.TempDir())
+		require.NoError(t, err)
+		require.False(t, undecided)
+	})
+	t.Run("nothing saved", func(t *testing.T) {
+		undecided, err := ProjectTrustUndecided(t.Context(), t.TempDir(), protectedProject(t), t.TempDir())
+		require.NoError(t, err)
+		require.True(t, undecided)
+	})
+	for _, decision := range []bool{true, false} {
+		t.Run(fmt.Sprint("saved ", decision), func(t *testing.T) {
+			global, cwd := t.TempDir(), protectedProject(t)
+			require.NoError(t, ProjectTrustStore{Path: filepath.Join(global, "trust.json")}.Set(t.Context(), cwd, new(decision)))
+			undecided, err := ProjectTrustUndecided(t.Context(), global, cwd, t.TempDir())
+			require.NoError(t, err)
+			require.False(t, undecided)
+		})
+	}
+	t.Run("ancestor saved", func(t *testing.T) {
+		global, parent := t.TempDir(), t.TempDir()
+		cwd := filepath.Join(parent, "project")
+		require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "SYSTEM.md"), nil, 0o600))
+		require.NoError(t, ProjectTrustStore{Path: filepath.Join(global, "trust.json")}.Set(t.Context(), parent, new(true)))
+		undecided, err := ProjectTrustUndecided(t.Context(), global, cwd, t.TempDir())
+		require.NoError(t, err)
+		require.False(t, undecided)
+	})
+	for _, policy := range []string{"always", "never"} {
+		t.Run("default "+policy, func(t *testing.T) {
+			global := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"defaultProjectTrust":"`+policy+`"}`), 0o600))
+			undecided, err := ProjectTrustUndecided(t.Context(), global, protectedProject(t), t.TempDir())
+			require.NoError(t, err)
+			require.False(t, undecided)
+		})
+	}
+	t.Run("invalid trust file", func(t *testing.T) {
+		global := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(global, "trust.json"), []byte("[]"), 0o600))
+		_, err := ProjectTrustUndecided(t.Context(), global, protectedProject(t), t.TempDir())
+		require.ErrorContains(t, err, "resolve project trust")
+	})
+}
+
 func TestLoadTrustedSettingsNeverOpensDeniedProjectSettings(t *testing.T) {
 	global, cwd, home := t.TempDir(), t.TempDir(), t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"defaultProjectTrust":"never","theme":"global","skills":["global-skills"]}`), 0o600))
