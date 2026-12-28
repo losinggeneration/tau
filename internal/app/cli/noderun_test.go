@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1016,12 +1017,28 @@ func TestNodeRunArgsStart(t *testing.T) {
 	}
 }
 
-// heldMirrorLocks returns, for each sync lock file under stateDir, whether
-// something else holds it now: whether an exclusive lock on it fails.
+// mirrorLockPaths returns the lock file of each mirror under stateDir. A
+// mirror's lock is named by its key, which is hexadecimal; the lock that
+// serializes the creation of mirrors isn't one of them.
+func mirrorLockPaths(t *testing.T, stateDir string) []string {
+	t.Helper()
+	all, err := filepath.Glob(filepath.Join(stateDir, "*.lock"))
+	require.NoError(t, err)
+	var paths []string
+	for _, path := range all {
+		if _, err := hex.DecodeString(strings.TrimSuffix(filepath.Base(path), ".lock")); err == nil {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// heldMirrorLocks returns, for each mirror's lock file under stateDir,
+// whether something else holds it now: whether an exclusive lock on it
+// fails.
 func heldMirrorLocks(t *testing.T, stateDir string) map[string]bool {
 	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(stateDir, "*.lock"))
-	require.NoError(t, err)
+	paths := mirrorLockPaths(t, stateDir)
 	held := make(map[string]bool, len(paths))
 	for _, path := range paths {
 		lock := flock.New(path)
@@ -1039,8 +1056,8 @@ func TestNodeCommandRunnerLeaseRefusesUnsyncedDirectories(t *testing.T) {
 	require.NotEmpty(t, before)
 
 	for dir, want := range unsyncedDirectories(t, base, mirror) {
-		release, err := r.lease(t.Context(), dir)
-		assert.Nil(t, release)
+		lease, err := r.lease(t.Context(), dir)
+		assert.Zero(t, lease)
 		e, ok := errors.AsType[*coord.Error](err)
 		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
 		assert.Equal(t, coord.CodeNotFound, e.Code)
@@ -1064,20 +1081,60 @@ func TestNodeCommandRunnerRunsInMirrorSubdirectory(t *testing.T) {
 	free := heldMirrorLocks(t, r.stateDir)
 	require.Len(t, free, 2, "the mirror and its extra root each have a lock")
 
-	release, err := r.lease(t.Context(), sub)
+	lease, err := r.lease(t.Context(), sub)
 	require.NoError(t, err)
+	assert.Equal(t, mirror, lease.Root)
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
 		assert.True(t, held, "%s could be synced during the lease", name)
 	}
 	var stdout bytes.Buffer
-	code, err := r.run(t.Context(), coord.NodeCommand{Directory: sub, Command: "pwd"}, &stdout, io.Discard)
-	release()
+	code, err := r.run(t.Context(), coord.NodeCommand{Directory: sub, Root: lease.Root, Command: "pwd"}, &stdout, io.Discard)
+	lease.Release()
 
 	require.NoError(t, err)
 	assert.Equal(t, 0, code)
 	assert.Equal(t, sub+"\n", stdout.String(), "the command didn't run in the subdirectory")
 	assert.Equal(t, sub, wrappedDir)
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
+}
+
+func TestNodeCommandRunnerRefusesDirectoryOutsideLeasedMirror(t *testing.T) {
+	r, base, mirror, wrapped := testNodeRunner(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, r.stateDir, lib)
+	sub := filepath.Join(mirror, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+
+	for _, root := range []string{lib, base, sub} {
+		for _, dir := range []string{mirror, sub} {
+			code, err := r.run(t.Context(), coord.NodeCommand{Directory: dir, Root: root, Command: "true"}, io.Discard, io.Discard)
+			assert.Equal(t, -1, code)
+			e, ok := errors.AsType[*coord.Error](err)
+			require.True(t, ok, "%s leased as %s: error %v isn't a coordinator error", dir, root, err)
+			assert.Equal(t, coord.CodeNotFound, e.Code)
+			assert.Equal(t, dir+" isn't in a directory Tau synced to this node; sync the project first", e.Message)
+		}
+	}
+	assert.Zero(t, *wrapped, "a command ran in a mirror its lease didn't hold")
+
+	code, err := r.run(t.Context(), coord.NodeCommand{Directory: sub, Root: mirror, Command: "exit 4"}, io.Discard, io.Discard)
+	require.NoError(t, err)
+	assert.Equal(t, 4, code)
+	assert.Equal(t, 1, *wrapped)
+}
+
+func TestNodeCommandRunnerLeaseReturnsMirror(t *testing.T) {
+	r, _, mirror, _ := testNodeRunner(t)
+	sub := filepath.Join(mirror, "a", "b")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+
+	for _, dir := range []string{mirror, sub} {
+		lease, err := r.lease(t.Context(), dir)
+		require.NoError(t, err, dir)
+		assert.Equal(t, mirror, lease.Root, "the lease of %s", dir)
+		require.NotNil(t, lease.Release)
+		lease.Release()
+	}
 }
 
 func TestNodeCommandRunnerLeaseChecksAgainOnceHeld(t *testing.T) {
@@ -1102,10 +1159,10 @@ func TestNodeCommandRunnerLeaseChecksAgainOnceHeld(t *testing.T) {
 		return grantedRoots(policyDir, stateDir, project)
 	}
 
-	release, err := r.lease(t.Context(), sub)
+	lease, err := r.lease(t.Context(), sub)
 
 	require.True(t, swapped)
-	assert.Nil(t, release)
+	assert.Zero(t, lease)
 	e, ok := errors.AsType[*coord.Error](err)
 	require.True(t, ok, "error %v isn't a coordinator error", err)
 	assert.Equal(t, coord.CodeNotFound, e.Code)
@@ -1118,9 +1175,9 @@ func TestNodeCommandRunnerLeaseRefusesWithoutSandbox(t *testing.T) {
 	r.sandbox = &sandboxCheck{probe: func(context.Context) bool { return false }, now: time.Now}
 	before := heldMirrorLocks(t, r.stateDir)
 
-	release, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), mirror)
 
-	assert.Nil(t, release)
+	assert.Zero(t, lease)
 	e, ok := errors.AsType[*coord.Error](err)
 	require.True(t, ok, "error %v isn't a coordinator error", err)
 	assert.Equal(t, coord.CodeUnavailable, e.Code)
@@ -1145,13 +1202,13 @@ func TestNodeCommandRunnerLeaseHoldsProjectAndGrantedRoots(t *testing.T) {
 		require.False(t, held, "%s is held before the lease", name)
 	}
 
-	release, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), mirror)
 	require.NoError(t, err)
 
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
 		assert.True(t, held, "%s could be synced during the lease", name)
 	}
-	release()
+	lease.Release()
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
 }
 
@@ -1186,13 +1243,13 @@ func TestNodeCommandRunnerLeaseHoldsRootsGrantedWhileLocking(t *testing.T) {
 		return roots, err
 	}
 
-	release, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), mirror)
 	require.NoError(t, err)
 
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
 		assert.True(t, held, "%s could be synced during the lease", name)
 	}
-	release()
+	lease.Release()
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
 }
 
@@ -1214,9 +1271,9 @@ func TestNodeCommandRunnerLeaseGivesUpWhileRootsKeepChanging(t *testing.T) {
 		return roots, writeGrants(policyDir, project, next)
 	}
 
-	release, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), mirror)
 
-	assert.Nil(t, release)
+	assert.Zero(t, lease)
 	require.ErrorContains(t, err, "the extra roots synced with "+mirror+" kept changing")
 	assert.Equal(t, 2*nodeLeaseAttempts, reads)
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "a lease that gave up still holds a lock")

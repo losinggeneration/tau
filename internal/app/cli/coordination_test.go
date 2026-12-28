@@ -715,8 +715,7 @@ func TestLaunchHoldSkipsDirectoriesSyncDoesNotManage(t *testing.T) {
 
 func TestLaunchHoldWaitsForSync(t *testing.T) {
 	h, _, mirror := testLaunchHold(t)
-	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
-	require.NoError(t, err)
+	paths := mirrorLockPaths(t, h.stateDir)
 	require.Len(t, paths, 1)
 	syncing := flock.New(paths[0])
 	locked, err := syncing.TryLock()
@@ -734,8 +733,7 @@ func TestLaunchHoldWaitsForSync(t *testing.T) {
 
 func TestLaunchHoldKeepsMirrorUntilLaunchReturns(t *testing.T) {
 	h, _, mirror := testLaunchHold(t)
-	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
-	require.NoError(t, err)
+	paths := mirrorLockPaths(t, h.stateDir)
 	require.Len(t, paths, 1)
 
 	started, finish, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
@@ -779,8 +777,7 @@ func TestLaunchHoldKeepsMirrorUntilLaunchReturns(t *testing.T) {
 
 func TestLaunchHoldRefusedSkipsLaunch(t *testing.T) {
 	h, _, mirror := testLaunchHold(t)
-	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
-	require.NoError(t, err)
+	paths := mirrorLockPaths(t, h.stateDir)
 	require.Len(t, paths, 1)
 	syncing := flock.New(paths[0])
 	locked, err := syncing.TryLock()

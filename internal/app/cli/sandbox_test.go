@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -578,6 +579,39 @@ func TestNodeCommandMountsProtectLinksThatStayInMirror(t *testing.T) {
 		assert.NotContains(t, mounts.ReadOnly, leaked)
 	}
 	assert.Equal(t, []string{mirror}, mounts.ReadWrite)
+}
+
+func TestNodeCommandMountsRefuseLinkToPathWithLineBreak(t *testing.T) {
+	base, state, mirror := testMirrorMounts(t)
+	// Written as a bind line, the target reads as the mirror's x followed by a
+	// read-write bind of /home/someone/.ssh.
+	target := filepath.Join(mirror, "x\n3\trw\t", "home", "someone", ".ssh")
+	require.NoError(t, os.MkdirAll(target, 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(mirror, ".tau"), 0o700))
+	require.NoError(t, os.Symlink(target, filepath.Join(mirror, ".tau", "skills")))
+
+	_, _, err := nodeCommandMounts(sandboxTarget{cwd: mirror, home: filepath.Join(base, "home"), stateDir: state})
+
+	require.EqualError(t, err, fmt.Sprintf("the sandbox can't mount %q: its path holds a tab or a line break", target))
+}
+
+func TestFinishMountsRefusesTabsAndLineBreaks(t *testing.T) {
+	tree := workTree{root: "/work"}
+	for _, c := range []string{"\t", "\n", "\r"} {
+		path := "/work/a" + c + "b"
+		for _, mounts := range []sandbox.Mounts{
+			{ReadOnly: []string{"/work/c", path}, ReadWrite: []string{"/work"}},
+			{ReadOnly: []string{"/work/c"}, ReadWrite: []string{"/work", path}},
+		} {
+			_, _, err := finishMounts(mounts, sandboxTarget{}, tree)
+			require.EqualError(t, err, fmt.Sprintf("the sandbox can't mount %q: its path holds a tab or a line break", path), "%+v", mounts)
+		}
+	}
+
+	mounts, _, err := finishMounts(sandbox.Mounts{ReadOnly: []string{"/work/a b"}, ReadWrite: []string{"/work"}}, sandboxTarget{}, tree)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/work/a b"}, mounts.ReadOnly)
+	assert.Equal(t, []string{"/work"}, mounts.ReadWrite)
 }
 
 func TestNodeCommandMountsFollowGitFileOutsideMirrors(t *testing.T) {

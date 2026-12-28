@@ -281,6 +281,37 @@ func TestInstanceUsingMirrorUnderGitFile(t *testing.T) {
 	require.ErrorContains(t, err, "instance fixer in "+mirror+" uses "+lib+" as an extra root; stop it before syncing")
 }
 
+func TestInstanceUsingRecordedMirror(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, sub, other string)
+	}{
+		{"its directory became a link into another mirror", func(t *testing.T, sub, other string) {
+			require.NoError(t, os.RemoveAll(sub))
+			require.NoError(t, os.Symlink(other, sub))
+		}},
+		{"its directory is gone", func(t *testing.T, sub, _ string) {
+			require.NoError(t, os.RemoveAll(sub))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, base, mirror, _ := testNodeRunner(t)
+			other := filepath.Join(base, "other")
+			syncMirror(t, r.stateDir, other)
+			sub := filepath.Join(mirror, "sub")
+			require.NoError(t, os.Mkdir(sub, 0o700))
+			home := filepath.Join(base, "home")
+			instances := []coord.Instance{{ID: "i1", Name: "fixer", CWD: sub}}
+			tc.change(t, sub, other)
+
+			err := instanceUsing(instances, mirror, home, r.policyDir, r.stateDir)
+			require.ErrorContains(t, err, "instance fixer is running in "+mirror+"; stop it before syncing")
+			require.NoError(t, instanceUsing(instances, other, home, r.policyDir, r.stateDir),
+				"the mirror the instance's directory now leads to was counted as in use")
+		})
+	}
+}
+
 func TestMirrorInUseFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	err := mirrorInUse(filepath.Join(dir, "missing.sock"), filepath.Join(dir, "policy"), filepath.Join(dir, "state"))(t.Context(), "/work/app")

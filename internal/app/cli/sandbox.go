@@ -222,7 +222,10 @@ func addAgentMounts(mounts *sandbox.Mounts, global *ai.Settings, target sandboxT
 
 // finishMounts adds the granted roots and the policy directory's
 // protection, refuses mounts that expose the coordinator's client socket,
-// and sorts the result. It must see every read-write mount.
+// and sorts the result. It must see every read-write mount. It also refuses
+// any path holding a tab or a line break: the launcher keeps each bind as a
+// line of tab-separated fields, so such a path, which a link in a mirror may
+// name, could add binds of its own.
 func finishMounts(mounts sandbox.Mounts, target sandboxTarget, tree workTree) (sandbox.Mounts, workTree, error) {
 	if target.policyDir != "" {
 		if target.stateDir != "" {
@@ -239,6 +242,9 @@ func finishMounts(mounts sandbox.Mounts, target sandboxTarget, tree workTree) (s
 		mounts.ReadOnly = append(mounts.ReadOnly, protected...)
 	}
 	for _, mount := range slices.Concat(mounts.ReadOnly, mounts.ReadWrite) {
+		if strings.ContainsAny(mount, "\t\n\r") {
+			return mounts, tree, fmt.Errorf("the sandbox can't mount %q: its path holds a tab or a line break", mount)
+		}
 		if within(target.clientSocket, mount) {
 			return mounts, tree, fmt.Errorf("the sandbox would expose the coordinator socket %s through %s", target.clientSocket, mount)
 		}

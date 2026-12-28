@@ -329,9 +329,15 @@ func instanceUsing(instances []coord.Instance, dir, home, policyDir, stateDir st
 }
 
 // instanceProject returns the real path of the project an instance in cwd
-// uses, and the project as the instance names it. The project of a cwd that
-// resolves into a mirror under stateDir is the mirror.
+// uses, and the project as the instance names it. cwd was the instance's real
+// path when it started, but programs in its mirror may since have replaced
+// parts of it with symlinks or removed them, so its project is first the
+// mirror recordedMirror finds on cwd as written. Failing that, the project of
+// a cwd that resolves into a mirror under stateDir is the mirror.
 func instanceProject(cwd, home, stateDir string) (root, project string, err error) {
+	if mirror, ok := recordedMirror(stateDir, cwd); ok {
+		return mirror, mirror, nil
+	}
 	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
 		if mirror, ok := syncedRoot(stateDir, resolved); ok {
 			return mirror, mirror, nil
@@ -354,6 +360,25 @@ func instanceProject(cwd, home, stateDir string) (root, project string, err erro
 		return "", "", fmt.Errorf("resolve the directory %s: %w", tree.root, err)
 	}
 	return root, tree.root, nil
+}
+
+// recordedMirror returns the nearest of cwd and its parents that is its own
+// real path and a mirror under stateDir. One that has become a symlink, or
+// is gone, is skipped.
+func recordedMirror(stateDir, cwd string) (string, bool) {
+	if stateDir == "" {
+		return "", false
+	}
+	for d := filepath.Clean(cwd); ; d = filepath.Dir(d) {
+		if nodesync.IsMirror(stateDir, d) {
+			if resolved, err := filepath.EvalSymlinks(d); err == nil && resolved == d {
+				return d, true
+			}
+		}
+		if d == filepath.Dir(d) {
+			return "", false
+		}
+	}
 }
 
 func runNodeSync(ctx context.Context, cmd *cli.Command) error {

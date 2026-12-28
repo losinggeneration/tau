@@ -113,14 +113,15 @@ func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeComman
 // lease satisfies coord.NodeLeaseFunc. It refuses a directory outside the
 // mirrors sync made, and any command while the sandbox doesn't work here,
 // then keeps the directory's mirror and the extra roots sync granted it from
-// being synced until the release it returns is called.
-func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), error) {
+// being synced until the lease's Release is called. The lease's Root is that
+// mirror.
+func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (coord.NodeLease, error) {
 	mirror, err := r.checkDirectory(dir)
 	if err != nil {
-		return nil, err
+		return coord.NodeLease{}, err
 	}
 	if r.sandbox == nil || !r.sandbox.usable() {
-		return nil, &coord.Error{
+		return coord.NodeLease{}, &coord.Error{
 			Code:    coord.CodeUnavailable,
 			Message: "the sandbox isn't usable on this node, and commands from other machines run only inside it",
 		}
@@ -134,12 +135,15 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), erro
 	}
 	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots, check: check}, mirror)
 	if err != nil {
-		return nil, err
+		return coord.NodeLease{}, err
 	}
-	return func() {
-		if err := release(); err != nil {
-			slog.Warn("node command: release the synced directories", "directory", mirror, "error", err)
-		}
+	return coord.NodeLease{
+		Root: mirror,
+		Release: func() {
+			if err := release(); err != nil {
+				slog.Warn("node command: release the synced directories", "directory", mirror, "error", err)
+			}
+		},
 	}, nil
 }
 
@@ -230,11 +234,17 @@ func notSynced(dir string) error {
 	return &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't in a directory Tau synced to this node; sync the project first"}
 }
 
-// run satisfies coord.NodeCommandFunc.
+// run satisfies coord.NodeCommandFunc. When cmd.Root is set, it runs the
+// command only while its directory still lies in that mirror, the one its
+// lease holds, so that it never mounts a mirror nobody holds.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
-	if _, err := r.checkDirectory(dir); err != nil {
+	mirror, err := r.checkDirectory(dir)
+	if err != nil {
 		return -1, err
+	}
+	if cmd.Root != "" && mirror != cmd.Root {
+		return -1, notSynced(dir)
 	}
 	// "--" keeps a command line that starts with "-" from being read as the
 	// shell's own options.
