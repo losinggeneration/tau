@@ -797,24 +797,25 @@ func TestParseBrowserFrameCommands(t *testing.T) {
 		"role": "worker", "token": "t", "session_id": "s", "name": "n", "instance_id": "inst",
 		"action": "push", "capture": "c", "client_id": "other", "command": map[string]any{"type": "x"},
 	}
+	requestID := uuid.NewString()
 	for name, tc := range map[string]struct {
 		in   map[string]any
 		want coord.Frame
 	}{
 		"run": {
-			in: map[string]any{"type": coord.TypeRunCommand, "id": "r1", "node": "n64", "cwd": "/work/a", "acked": 3, "run": map[string]any{
+			in: map[string]any{"type": coord.TypeRunCommand, "id": "r1", "request_id": requestID, "node": "n64", "cwd": "/work/a", "acked": 3, "run": map[string]any{
 				"command": "make test", "timeout_ms": 1500, "results": []string{"out/report.txt"}, "no_sync": true, "merge": true, "extra": "dropped",
 			}},
-			want: coord.Frame{Type: coord.TypeRunCommand, ID: "r1", Node: "n64", CWD: "/work/a", Run: &coord.CommandRun{
+			want: coord.Frame{Type: coord.TypeRunCommand, ID: "r1", RequestID: requestID, Node: "n64", CWD: "/work/a", Run: &coord.CommandRun{
 				Command: "make test", TimeoutMS: 1500, Results: []string{"out/report.txt"}, NoSync: true, Merge: true,
 			}},
 		},
 		"cancel": {
-			in:   map[string]any{"type": coord.TypeCancelCommand, "id": "r1", "node": "n64", "cwd": "/work/a", "acked": 2, "run": map[string]any{"command": "x"}},
+			in:   map[string]any{"type": coord.TypeCancelCommand, "id": "r1", "request_id": requestID, "node": "n64", "cwd": "/work/a", "acked": 2, "run": map[string]any{"command": "x"}},
 			want: coord.Frame{Type: coord.TypeCancelCommand, ID: "r1"},
 		},
 		"ack": {
-			in:   map[string]any{"type": coord.TypeCommandAck, "id": "r1", "acked": coord.CommandWindow, "node": "n64", "cwd": "/work/a", "run": map[string]any{"command": "x"}},
+			in:   map[string]any{"type": coord.TypeCommandAck, "id": "r1", "request_id": requestID, "acked": coord.CommandWindow, "node": "n64", "cwd": "/work/a", "run": map[string]any{"command": "x"}},
 			want: coord.Frame{Type: coord.TypeCommandAck, ID: "r1", Acked: coord.CommandWindow},
 		},
 		"zero ack": {

@@ -123,6 +123,7 @@ type coordinator struct {
 	projectSync ProjectSyncFunc
 	syncTimeout time.Duration
 
+	nodeLease   NodeLeaseFunc
 	nodeCommand NodeCommandFunc
 	nodeDir     func(Peer, string) string
 
@@ -504,7 +505,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 	if !c.peer && co.projectSync != nil && co.peers != nil {
 		ops = append(ops, TypeSyncProject)
 	}
-	if (c.peer && co.nodeCommand != nil) || (!c.peer && co.peers != nil) {
+	if (c.peer && co.runsNodeCommands()) || (!c.peer && co.peers != nil) {
 		ops = append(ops, TypeRunCommand)
 	}
 	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})

@@ -2,6 +2,7 @@ package coord
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +17,8 @@ import (
 	"time"
 )
 
-// maxNodeCommands bounds the commands a node runs for all peers together.
-const maxNodeCommands = 4
+// MaxNodeCommands bounds the commands a node runs for all peers together.
+const MaxNodeCommands = 4
 
 var (
 	// commandPingInterval and commandPongTimeout pace the heartbeat on a
@@ -28,6 +29,11 @@ var (
 	// them.
 	resultFileLimit  int64 = MaxResultFileBytes
 	resultTotalLimit int64 = MaxResultTotalBytes
+	// resultStatHook runs after a result file to send is examined and before
+	// it is read. Tests use it to change the file in between.
+	resultStatHook = func(*os.Root, string) {}
+	// commandLogf writes the node's command log. Tests capture it.
+	commandLogf = logf
 )
 
 var (
@@ -50,15 +56,30 @@ type NodeCommand struct {
 // NodeCommandFunc runs cmd for another machine, inside the sandbox, with
 // Directory as its working directory. It writes the command's output to
 // stdout and stderr as it is produced; a write blocks while the requester is
-// behind and fails once ctx is done. When ctx ends it terminates the
-// command's whole process group and returns. It returns the command's exit
-// code, or -1 when a signal ended it. To refuse with a specific code it
-// returns an *Error; any other error is reported as command_failed.
+// behind and fails once ctx is done. It returns the command's exit code, or
+// -1 when a signal ended it. When ctx ends it terminates the command's whole
+// process group and returns -1 with a nil error; an error returned after ctx
+// has ended means that cleanup failed and processes may be left behind, and
+// the coordinator logs it. To refuse with a specific code it returns an
+// *Error; any other error is reported as command_failed.
 type NodeCommandFunc func(ctx context.Context, cmd NodeCommand, stdout, stderr io.Writer) (exitCode int, err error)
 
+// NodeLeaseFunc checks that dir may run commands for other machines and
+// keeps it from being synced until release is called. It waits while a sync
+// of dir is in progress, until ctx ends. To refuse with a specific code it
+// returns an *Error; any other error is reported as command_failed.
+type NodeLeaseFunc func(ctx context.Context, dir string) (release func(), err error)
+
 // WithNodeCommands lets other machines' coordinators run commands here.
-func WithNodeCommands(fn NodeCommandFunc) RecoverableOption {
-	return func(co *coordinator) { co.nodeCommand = fn }
+// lease runs first and is held until the command's process group is gone
+// and its result files are sent; run executes the command.
+func WithNodeCommands(lease NodeLeaseFunc, run NodeCommandFunc) RecoverableOption {
+	return func(co *coordinator) { co.nodeLease, co.nodeCommand = lease, run }
+}
+
+// runsNodeCommands reports whether other machines may run commands here.
+func (co *coordinator) runsNodeCommands() bool {
+	return co.nodeLease != nil && co.nodeCommand != nil
 }
 
 // peerCommand is a command running here for a peer.
@@ -121,7 +142,7 @@ func (co *coordinator) runPeerCommand(c *client, f Frame) {
 	case !filepath.IsAbs(f.CWD) || filepath.Clean(f.CWD) != f.CWD:
 		replyError(c, f, CodeInvalidFrame, "clean absolute project directory required")
 		return
-	case co.nodeCommand == nil:
+	case !co.runsNodeCommands():
 		replyError(c, f, CodeUnavailable, "this node doesn't run remote commands")
 		return
 	}
@@ -146,8 +167,8 @@ func (co *coordinator) reserveCommand(c *client, id string, cmd *peerCommand) *E
 	if e := admit(c, id); e != nil {
 		return e
 	}
-	if co.runningCommands >= maxNodeCommands {
-		return &Error{Code: CodeLimitExceeded, Message: fmt.Sprintf("this node already runs %d commands", maxNodeCommands)}
+	if co.runningCommands >= MaxNodeCommands {
+		return &Error{Code: CodeLimitExceeded, Message: fmt.Sprintf("this node already runs %d commands", MaxNodeCommands)}
 	}
 	if c.commands == nil {
 		c.commands = make(map[string]*peerCommand)
@@ -167,38 +188,12 @@ func (co *coordinator) reserveCommand(c *client, id string, cmd *peerCommand) *E
 }
 
 // runCommand runs one admitted command and replies. life ends when the
-// command is cancelled or its connection is gone; the command's own context
-// also ends at its timeout, after which output and result files are still
-// delivered.
+// command is cancelled or its connection is gone.
 func (co *coordinator) runCommand(life context.Context, c *client, f Frame, cmd *peerCommand) {
-	var (
-		run  context.Context
-		stop context.CancelFunc
-	)
-	if f.Run.TimeoutMS > 0 {
-		timeout := time.Duration(min(f.Run.TimeoutMS, math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
-		run, stop = context.WithTimeoutCause(life, timeout, errCommandTimeout)
-	} else {
-		run, stop = context.WithCancel(life)
-	}
-	defer stop()
 	s := cmd.stream
-	stopRunWake, stopLifeWake := s.wakeOn(run), s.wakeOn(life)
-	defer stopRunWake()
+	stopLifeWake := s.wakeOn(life)
 	defer stopLifeWake()
-
-	res := nodeResult{err: s.update(life, CommandUpdate{Stage: CommandRunning})}
-	if res.err == nil {
-		start := time.Now()
-		res.code, res.err = co.nodeCommand(run, NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge}, s.writer(run, stdoutStream), s.writer(run, stderrStream))
-		res.elapsed = time.Since(start)
-	}
-	var lost bool
-	res.interrupted, lost = interruption(run)
-	var reply Frame
-	if !lost {
-		reply = finishCommand(life, f, s, res)
-	}
+	reply, lost := co.leasedCommand(life, f, s)
 	s.close()
 
 	co.mu.Lock()
@@ -213,6 +208,69 @@ func (co *coordinator) runCommand(life context.Context, c *client, f Frame, cmd 
 	if !lost && c.ctx.Err() == nil {
 		send(c.link, reply)
 	}
+}
+
+// leasedCommand takes the lease on the command's directory, runs the command
+// under it, and returns the reply, or reports lost when the command's
+// connection is gone and nothing can be reported. The lease is released
+// before it returns. The command's timeout starts once the lease is granted;
+// output and result files are still delivered after it.
+func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandStream) (Frame, bool) {
+	reply := Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID}
+	release, err := co.nodeLease(life, f.CWD)
+	if err == nil && release == nil {
+		release = func() {}
+	}
+	if life.Err() != nil {
+		if err == nil {
+			release()
+		}
+		reason, lost := interruption(life)
+		reply.Outcome = &CommandOutcome{ExitCode: -1, Interrupted: reason}
+		return reply, lost
+	}
+	if err != nil {
+		reply.Error = commandError(err)
+		return reply, false
+	}
+	defer release()
+
+	var (
+		run  context.Context
+		stop context.CancelFunc
+	)
+	if f.Run.TimeoutMS > 0 {
+		run, stop = context.WithTimeoutCause(life, millis(f.Run.TimeoutMS), errCommandTimeout)
+	} else {
+		run, stop = context.WithCancel(life)
+	}
+	defer stop()
+	stopRunWake := s.wakeOn(run)
+	defer stopRunWake()
+
+	res := nodeResult{err: s.update(life, CommandUpdate{Stage: CommandRunning})}
+	if res.err == nil {
+		start := time.Now()
+		res.code, res.err = co.nodeCommand(run, NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge}, s.writer(run, stdoutStream), s.writer(run, stderrStream))
+		res.elapsed = time.Since(start)
+		if res.err != nil && run.Err() != nil {
+			// The outcome reports the interruption; this is the only trace of
+			// a command that may have left processes behind.
+			commandLogf("command in %q failed after it was interrupted: %v", f.CWD, res.err)
+		}
+	}
+	var lost bool
+	res.interrupted, lost = interruption(run)
+	if lost {
+		return Frame{}, true
+	}
+	return finishCommand(life, f, s, res), false
+}
+
+// millis converts a timeout in milliseconds, saturating instead of
+// overflowing.
+func millis(ms int64) time.Duration {
+	return time.Duration(min(ms, math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
 }
 
 // interruption says why ctx ended early, or reports lost when the command's
@@ -499,12 +557,17 @@ func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, 
 	case total+info.Size() > resultTotalLimit:
 		return CommandFile{Path: p, Error: fmt.Sprintf("would take this command's result files past %s", humanSize(resultTotalLimit))}
 	}
-	// A file that grows after Stat is cut at the limit.
-	r := io.LimitReader(f, min(resultFileLimit, resultTotalLimit-total))
+	resultStatHook(root, p)
+	// One byte past the size Stat reported shows that the file grew, so a
+	// file still being written isn't reported as complete.
+	r := io.LimitReader(f, info.Size()+1)
 	buf := make([]byte, CommandChunkBytes)
 	var size int64
 	for first := true; ; first = false {
 		n, err := io.ReadFull(r, buf)
+		if size+int64(n) > info.Size() {
+			return CommandFile{Path: p, Error: "changed while it was read"}
+		}
 		if n > 0 || first {
 			if sendErr := s.update(ctx, CommandUpdate{File: p, Data: buf[:n]}); sendErr != nil {
 				return CommandFile{Path: p, Error: notSent(ctx)}
@@ -560,115 +623,271 @@ func humanSize(n int64) string {
 	return strings.TrimSuffix(strconv.FormatFloat(v, 'f', 1, 64), ".0") + " " + units[i]
 }
 
+// partSuffix ends the name of a result file that is still arriving.
+const partSuffix = ".tau-part"
+
+var errResultFilesClosed = errors.New("result files are closed")
+
 // ResultFiles writes the result files a command sends back under one
-// directory. Paths are confined to that directory.
+// directory. Each file is staged beside its destination and moved into place
+// only once the node confirms it, so an incomplete transfer leaves what was
+// there. Paths are confined to that directory.
 type ResultFiles struct {
-	root     *os.Root
-	expected map[string]struct{}
-	saved    []string
-	file     *os.File
-	current  string
-	size     int64
-	total    int64
+	root *os.Root
+	// expected lists the paths that may arrive, in the order requested.
+	expected []string
+	want     map[string]struct{}
+	// staged holds each expected path that started arriving.
+	staged  map[string]*stagedResult
+	current *stagedResult
+	total   int64
+
+	committed  []CommandFile
+	commitDone bool
+	closed     bool
+	// cleanupErr joins failures to remove staged files during Commit.
+	cleanupErr error
 }
 
-// NewResultFiles returns a sink that accepts only the paths in expected.
+// stagedResult is one result file arriving under a temporary name.
+type stagedResult struct {
+	path string
+	// part is the staged copy's path, empty once it is moved or removed.
+	part string
+	file *os.File
+	size int64
+	// err is the first thing that went wrong with this file.
+	err error
+}
+
+// NewResultFiles returns a sink for the result files named in expected,
+// which arrive under dir.
 func NewResultFiles(dir string, expected []string) (*ResultFiles, error) {
 	want := make(map[string]struct{}, len(expected))
+	order := make([]string, 0, len(expected))
 	for _, p := range expected {
 		if !ValidResultPath(p) {
 			return nil, fmt.Errorf("result file %q isn't a clean relative path inside the project", p)
 		}
+		if _, dup := want[p]; dup {
+			continue
+		}
 		want[p] = struct{}{}
+		order = append(order, p)
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open result directory: %w", err)
 	}
-	return &ResultFiles{root: root, expected: want}, nil
+	return &ResultFiles{root: root, expected: order, want: want, staged: make(map[string]*stagedResult)}, nil
 }
 
-// Write appends data to path, creating it and its parent directories when
-// path is first named and replacing what was there. It refuses a path that
-// wasn't expected and data past MaxResultFileBytes or MaxResultTotalBytes.
+// Write appends data to the staged copy of path, starting it when path is
+// first named. Nothing at path itself changes until Commit. It refuses a
+// path that wasn't expected and data past the size limits. The first error
+// for a path is remembered, later data for that path is dropped, and Commit
+// reports it.
 func (r *ResultFiles) Write(path string, data []byte) error {
-	if _, ok := r.expected[path]; !ok {
+	switch {
+	case r.closed:
+		return errResultFilesClosed
+	case r.commitDone:
+		return fmt.Errorf("result file %s arrived after the outcome", path)
+	}
+	if _, ok := r.want[path]; !ok {
 		return fmt.Errorf("result file %s wasn't requested", path)
 	}
-	if path != r.current {
-		if err := r.open(path); err != nil {
-			return err
+	sf := r.staged[path]
+	switch {
+	case sf == nil:
+		sf = r.start(path)
+	case sf.err == nil && sf != r.current:
+		// A node sends each file once, in one piece.
+		r.fail(sf, fmt.Errorf("result file %s was already received", path))
+	}
+	if sf.err != nil {
+		return sf.err
+	}
+	n := int64(len(data))
+	switch {
+	case sf.size+n > resultFileLimit:
+		r.fail(sf, fmt.Errorf("result file %s is larger than %s", path, humanSize(resultFileLimit)))
+	case r.total+n > resultTotalLimit:
+		r.fail(sf, fmt.Errorf("result file %s takes this command's result files past %s", path, humanSize(resultTotalLimit)))
+	default:
+		if _, err := sf.file.Write(data); err != nil {
+			r.fail(sf, fmt.Errorf("write result file %s: %w", path, err))
+			break
 		}
+		sf.size += n
+		r.total += n
 	}
-	size := int64(len(data))
-	if r.size+size > resultFileLimit {
-		return fmt.Errorf("result file %s is larger than %s", path, humanSize(resultFileLimit))
-	}
-	if r.total+size > resultTotalLimit {
-		return fmt.Errorf("result file %s takes this command's result files past %s", path, humanSize(resultTotalLimit))
-	}
-	if _, err := r.file.Write(data); err != nil {
-		return fmt.Errorf("write result file %s: %w", path, err)
-	}
-	r.size += size
-	r.total += size
-	return nil
+	return sf.err
 }
 
-// open starts path, closing the file before it. A node sends each file
-// once, in one piece.
-func (r *ResultFiles) open(path string) error {
-	if slices.Contains(r.saved, path) {
-		return fmt.Errorf("result file %s was already received", path)
-	}
-	if err := r.closeFile(); err != nil {
-		return err
-	}
+// start stages path, which becomes the file later data continues, and
+// closes the staged copy before it.
+func (r *ResultFiles) start(path string) *stagedResult {
+	r.finishCurrent()
+	sf := &stagedResult{path: path}
+	r.staged[path] = sf
 	if dir := filepath.Dir(path); dir != "." {
 		if err := r.root.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create the directory for result file %s: %w", path, err)
+			sf.err = fmt.Errorf("create the directory for result file %s: %w", path, err)
+			return sf
 		}
 	}
-	f, err := r.root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNonblock, 0o644)
+	part, f, err := r.createPart(path)
 	if err != nil {
-		return fmt.Errorf("create result file %s: %w", path, err)
+		sf.err = fmt.Errorf("stage result file %s: %w", path, err)
+		return sf
 	}
-	info, err := f.Stat()
-	if err == nil && !info.Mode().IsRegular() {
-		err = errors.New("not a regular file")
-	}
-	if err != nil {
-		if closeErr := f.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-		return fmt.Errorf("create result file %s: %w", path, err)
-	}
-	r.saved = append(r.saved, path)
-	r.file, r.current, r.size = f, path, 0
-	return nil
+	sf.part, sf.file = part, f
+	r.current = sf
+	return sf
 }
 
-func (r *ResultFiles) closeFile() error {
-	if r.file == nil {
+// createPart creates a new, empty staged copy beside path.
+func (r *ResultFiles) createPart(path string) (string, *os.File, error) {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	var err error
+	for range 3 {
+		part := filepath.Join(dir, "."+clipText(base, 64)+"."+rand.Text()+partSuffix)
+		var f *os.File
+		f, err = r.root.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return part, f, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			break
+		}
+	}
+	return "", nil, err
+}
+
+// finishCurrent closes the staged copy that data was continuing.
+func (r *ResultFiles) finishCurrent() {
+	sf := r.current
+	if sf == nil {
+		return
+	}
+	r.current = nil
+	if err := sf.closeFile(); err != nil {
+		r.fail(sf, err)
+	}
+}
+
+// fail remembers err as sf's error unless it already has one, and closes its
+// staged copy, which Commit or Close removes.
+func (r *ResultFiles) fail(sf *stagedResult, err error) {
+	if sf.err == nil {
+		sf.err = err
+	}
+	if sf == r.current {
+		r.current = nil
+	}
+	if closeErr := sf.closeFile(); closeErr != nil {
+		sf.err = errors.Join(sf.err, closeErr)
+	}
+}
+
+// discard removes sf's staged copy, if it still has one.
+func (r *ResultFiles) discard(sf *stagedResult) error {
+	err := sf.closeFile()
+	if sf.part != "" {
+		if rmErr := r.root.Remove(sf.part); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove staged result file %s: %w", sf.part, rmErr))
+		}
+		sf.part = ""
+	}
+	return err
+}
+
+func (sf *stagedResult) closeFile() error {
+	if sf.file == nil {
 		return nil
 	}
-	err := r.file.Close()
-	r.file = nil
+	err := sf.file.Close()
+	sf.file = nil
 	if err != nil {
-		return fmt.Errorf("close result file %s: %w", r.current, err)
+		return fmt.Errorf("close result file %s: %w", sf.path, err)
 	}
 	return nil
 }
 
-// Saved returns the paths written so far, in the order they were first named.
-func (r *ResultFiles) Saved() []string {
-	return slices.Clone(r.saved)
+// Commit moves into place each staged file that files confirms: the node
+// reported no error for it and the size it reported equals the bytes that
+// arrived. Every other staged file is discarded and whatever was at its
+// path stays. It returns one entry for each expected path, in the order
+// they were expected: Size for a file that was saved, Error otherwise (the
+// node's error when it reported one, else what went wrong here). Later
+// calls return the first result.
+func (r *ResultFiles) Commit(files []CommandFile) []CommandFile {
+	if r.commitDone {
+		return slices.Clone(r.committed)
+	}
+	r.commitDone = true
+	r.finishCurrent()
+	reported := make(map[string]CommandFile, len(files))
+	for _, f := range files {
+		if _, ok := r.want[f.Path]; !ok {
+			continue
+		}
+		if _, dup := reported[f.Path]; !dup {
+			reported[f.Path] = f
+		}
+	}
+	r.committed = make([]CommandFile, 0, len(r.expected))
+	for _, p := range r.expected {
+		rep, ok := reported[p]
+		r.committed = append(r.committed, r.commitOne(p, rep, ok))
+	}
+	return slices.Clone(r.committed)
 }
 
-// Close closes the open file and the directory.
+// commitOne moves path's staged copy into place when rep confirms it, and
+// otherwise discards it.
+func (r *ResultFiles) commitOne(path string, rep CommandFile, reported bool) CommandFile {
+	sf := r.staged[path]
+	var problem string
+	switch {
+	case reported && rep.Error != "":
+		problem = rep.Error
+	case sf == nil:
+		problem = "no data arrived"
+	case sf.err != nil:
+		problem = sf.err.Error()
+	case !reported:
+		problem = "wasn't confirmed by the node"
+	case rep.Size != sf.size:
+		problem = fmt.Sprintf("arrived incomplete: %d of %d bytes", sf.size, rep.Size)
+	default:
+		err := r.root.Rename(sf.part, path)
+		if err == nil {
+			sf.part = ""
+			return CommandFile{Path: path, Size: sf.size}
+		}
+		problem = "couldn't be moved into place: " + err.Error()
+	}
+	if sf != nil {
+		r.cleanupErr = errors.Join(r.cleanupErr, r.discard(sf))
+	}
+	return CommandFile{Path: path, Error: boundedText(problem)}
+}
+
+// Close discards what is still staged and closes the directory.
 func (r *ResultFiles) Close() error {
-	err := r.closeFile()
-	r.current = ""
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.current = nil
+	err := r.cleanupErr
+	for _, p := range r.expected {
+		if sf := r.staged[p]; sf != nil {
+			err = errors.Join(err, r.discard(sf))
+		}
+	}
 	if closeErr := r.root.Close(); closeErr != nil {
 		err = errors.Join(err, fmt.Errorf("close result directory: %w", closeErr))
 	}

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -331,10 +332,10 @@ func TestNodeRunFullRun(t *testing.T) {
 	h.update(t, id, coord.CommandUpdate{File: "logs/run.log", Data: []byte("log ")})
 	h.update(t, id, coord.CommandUpdate{File: "logs/run.log", Data: []byte("line\n")})
 	call.noUpdate(t)
-	h.respond(t, id, coord.CommandOutcome{DurationMS: 1234, Files: []coord.CommandFile{{Path: "shot.png", Size: 3}, {Path: "logs/run.log", Size: 1400}}})
+	h.respond(t, id, coord.CommandOutcome{DurationMS: 1234, Files: []coord.CommandFile{{Path: "shot.png", Size: 3}, {Path: "logs/run.log", Size: 9}}})
 
 	res := call.result(t)
-	want := "out1\nerr1\nout2\n\n[n64: exit 0 after 1.2s]\n[result files saved here: shot.png (3 B), logs/run.log (1.4 kB)]"
+	want := "out1\nerr1\nout2\n\n[n64: exit 0 after 1.2s]\n[result files saved here: shot.png (3 B), logs/run.log (9 B)]"
 	if res.IsError || res.Content != want {
 		t.Fatalf("result = %q (error %v), want %q", res.Content, res.IsError, want)
 	}
@@ -354,7 +355,7 @@ func TestNodeRunFullRun(t *testing.T) {
 		}
 	}
 	files, ok := details["files"].([]map[string]any)
-	if !ok || len(files) != 2 || files[0]["path"] != "shot.png" || files[0]["saved"] != true || files[1]["size"] != int64(1400) {
+	if !ok || len(files) != 2 || files[0]["path"] != "shot.png" || files[0]["saved"] != true || files[1]["size"] != int64(9) {
 		t.Fatalf("files = %#v", details["files"])
 	}
 	h.quiet(t)
@@ -372,7 +373,7 @@ func TestNodeRunOutcomes(t *testing.T) {
 		{"signal", coord.CommandOutcome{ExitCode: -1, DurationMS: 500}, "[n64: ended by a signal after 0.5s]", true},
 		{"timeout", coord.CommandOutcome{ExitCode: -1, DurationMS: 30000, Interrupted: coord.InterruptTimeout}, "[n64: timed out after 30s and was stopped]", true},
 		{"cancelled", coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptCancelled}, "[n64: cancelled and stopped]", true},
-		{"link lost", coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptLinkLost}, "[n64: the link to the node was lost; the command was stopped there and its exit status is unknown]", true},
+		{"link lost", coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptLinkLost}, "[n64: the link to the node was lost; the node stops the command when it notices, and its exit status is unknown]", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make", "timeout": float64(30)})
@@ -426,7 +427,7 @@ func TestNodeRunResultFileFailures(t *testing.T) {
 	}
 	lines := strings.Split(res.Content, "\n")
 	if len(lines) != 4 || lines[0] != "[n64: exit 0 after 0.0s]" || lines[1] != "[result files saved here: ok.txt (0 B)]" ||
-		lines[2] != "[result file missing.log: not found]" || !strings.HasPrefix(lines[3], "[result file logs/run.log: couldn't be saved here: ") {
+		lines[2] != "[result file missing.log: not found]" || !strings.HasPrefix(lines[3], "[result file logs/run.log: ") {
 		t.Fatalf("result = %q", res.Content)
 	}
 	if info, err := os.Stat(filepath.Join(h.dir, "ok.txt")); err != nil || info.Size() != 0 {
@@ -483,8 +484,114 @@ func TestNodeRunLinkLost(t *testing.T) {
 	if !res.IsError || res.Content != want {
 		t.Fatalf("result = %q (error %v), want %q", res.Content, res.IsError, want)
 	}
-	if !strings.Contains(res.Content, "coordinator was lost") || !strings.Contains(res.Content, "stopped on the node") {
-		t.Fatalf("result doesn't explain the lost link: %q", res.Content)
+	if !strings.Contains(res.Content, "coordinator was lost") || !strings.Contains(res.Content, "exit status is unknown") || strings.Contains(res.Content, "was stopped") {
+		t.Fatalf("result doesn't explain the lost link without claiming the command stopped: %q", res.Content)
+	}
+}
+
+func TestNodeRunTimeouts(t *testing.T) {
+	h := startNodeCommands(t, []string{coord.TypeRunCommand})
+	for _, seconds := range []float64{0.001, 0, -1, 0.5, 1.9} {
+		res, err := h.nodes.Tool().Execute(agent.ToolContext{Context: t.Context(), Args: map[string]any{"node": "n64", "command": "make", "timeout": seconds}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError || !strings.Contains(res.Content, "timeout") {
+			t.Fatalf("timeout %v: result = %+v, want an error naming timeout", seconds, res)
+		}
+	}
+	h.quiet(t)
+	for seconds, want := range map[float64]int64{1: 1000, 90: 90000} {
+		call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make", "timeout": seconds})
+		req := h.request(t)
+		if req.Run.TimeoutMS != want {
+			t.Fatalf("timeout %v sent timeout_ms %d, want %d", seconds, req.Run.TimeoutMS, want)
+		}
+		h.send(t, coord.Frame{Type: coord.TypeResponse, ID: req.ID, Error: &coord.Error{Code: coord.CodeUnavailable, Message: "not now"}})
+		call.result(t)
+	}
+}
+
+func TestNodeRunIncompleteResultFileKeepsExisting(t *testing.T) {
+	h := startNodeCommands(t, []string{coord.TypeRunCommand})
+	path := filepath.Join(h.dir, "big.bin")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make", "result_files": []any{"big.bin"}})
+	id := h.request(t).ID
+	h.update(t, id, coord.CommandUpdate{File: "big.bin", Data: []byte("0123456789")})
+	h.respond(t, id, coord.CommandOutcome{Files: []coord.CommandFile{{Path: "big.bin", Size: 20}}})
+	res := call.result(t)
+	want := "[n64: exit 0 after 0.0s]\n[result file big.bin: arrived incomplete: 10 of 20 bytes]"
+	if res.IsError || res.Content != want {
+		t.Fatalf("result = %q (error %v), want %q", res.Content, res.IsError, want)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatalf("big.bin = %q, %v; want the file that was already there", data, err)
+	}
+	files, ok := nodeDetails(t, res)["files"].([]map[string]any)
+	if !ok || len(files) != 1 || files[0]["error"] != "arrived incomplete: 10 of 20 bytes" || files[0]["saved"] != nil {
+		t.Fatalf("files = %#v", files)
+	}
+}
+
+func TestNodeRunLinkLostLeavesResultFilesAlone(t *testing.T) {
+	h := startNodeCommands(t, []string{coord.TypeRunCommand})
+	path := filepath.Join(h.dir, "shot.png")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make", "result_files": []any{"shot.png"}})
+	id := h.request(t).ID
+	h.update(t, id, coord.CommandUpdate{File: "shot.png", Data: []byte("half of a new")})
+	if err := h.peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res := call.result(t)
+	if !res.IsError || !strings.Contains(res.Content, errNodeLinkLost.Error()) {
+		t.Fatalf("result = %q (error %v)", res.Content, res.IsError)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatalf("shot.png = %q, %v; want the file that was already there", data, err)
+	}
+	err := filepath.WalkDir(h.dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(d.Name(), ".tau-part") || (d.Type().IsRegular() && p != path) {
+			t.Errorf("left behind %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNodeRunKeepsNoStateForUnrequestedFiles(t *testing.T) {
+	r := &nodeRun{node: "n64", results: []string{"a.log"}, dir: t.TempDir()}
+	r.openFiles()
+	if r.filesErr != nil || r.files == nil {
+		t.Fatalf("sink = %v, %v", r.files, r.filesErr)
+	}
+	before := *r
+	data := []byte(strings.Repeat("x", 1024))
+	for i := range 100 {
+		r.handle(&coord.CommandUpdate{File: fmt.Sprintf("other/%d.log", i), Data: data})
+	}
+	if !reflect.DeepEqual(*r, before) {
+		t.Fatalf("unrequested chunks changed the tool's state: %+v, was %+v", *r, before)
+	}
+	if res := r.closeFiles(&agent.ToolResult{}); res.Content != "" || r.files != nil {
+		t.Fatalf("closing the sink = %q, sink %v", res.Content, r.files)
+	}
+
+	none := &nodeRun{node: "n64", dir: t.TempDir()}
+	none.openFiles()
+	none.handle(&coord.CommandUpdate{File: "a.log", Data: data})
+	if none.files != nil || none.filesErr != nil {
+		t.Fatalf("a sink was opened with no result files requested: %v, %v", none.files, none.filesErr)
 	}
 }
 

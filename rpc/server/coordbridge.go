@@ -355,7 +355,8 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 
 // parseCommandFrame builds a run_command, cancel_command or command_ack
 // frame. Like a malformed sync_project, a frame the coordinator would reject
-// costs the browser its whole connection, so it is refused here.
+// costs the browser its whole connection, so it is refused here. Only
+// run_command keeps request_id: the other two get no reply to echo it on.
 func parseCommandFrame(in browserFrame) (coord.Frame, *coord.Error) {
 	refuse := func(msg string) (coord.Frame, *coord.Error) {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: msg}
@@ -366,7 +367,7 @@ func parseCommandFrame(in browserFrame) (coord.Frame, *coord.Error) {
 		if msg := commandRunProblem(in.Run); msg != "" {
 			return refuse(msg)
 		}
-		f.Node, f.CWD, f.Run = in.Node, in.CWD, in.Run
+		f.RequestID, f.Node, f.CWD, f.Run = in.RequestID, in.Node, in.CWD, in.Run
 	case coord.TypeCommandAck:
 		if in.Acked < 0 || in.Acked > coord.CommandWindow {
 			return refuse(fmt.Sprintf("acked must be between 0 and %d", coord.CommandWindow))

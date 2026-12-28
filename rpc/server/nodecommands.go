@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,9 +29,9 @@ const (
 )
 
 var (
-	errNodeLinkLost       = errors.New("the link to the coordinator was lost; the command was stopped on the node and its exit status is unknown")
-	errNodeWorkerStopping = errors.New("this instance is stopping; the command was stopped on the node and its exit status is unknown")
-	errNodeWindow         = errors.New("the coordinator sent more updates than the flow-control window allows; the command was stopped on the node")
+	errNodeLinkLost       = errors.New("the link to the coordinator was lost; the coordinator stops the command, and its exit status is unknown")
+	errNodeWorkerStopping = errors.New("this instance is stopping; the command was cancelled and the coordinator stops it, but its exit status is unknown")
+	errNodeWindow         = errors.New("the coordinator sent more updates than the flow-control window allows; the command was cancelled, and its exit status is unknown")
 )
 
 // NodeCommands lets an agent run commands on nodes through its worker's
@@ -72,7 +73,7 @@ func (n *NodeCommands) Tool() agent.Tool {
 				},
 				"timeout": map[string]any{
 					"type":        "integer",
-					"description": "Maximum run time in seconds (default 600, max 3600).",
+					"description": "Maximum run time in whole seconds, at least 1 (default 600, max 3600).",
 				},
 				"sync": map[string]any{
 					"type":        "boolean",
@@ -250,35 +251,38 @@ func (n *NodeCommands) execute(tc agent.ToolContext) (*agent.ToolResult, error) 
 		return nodeToolError("Remote commands aren't available from this instance right now: " + err.Error() + "."), nil
 	}
 	defer n.forget(c)
-	run := &nodeRun{
-		node: req.node, timeoutSeconds: req.timeoutSeconds, results: req.run.Results,
-		onUpdate: tc.OnUpdate, fileErrs: make(map[string]error),
-	}
+	run := &nodeRun{node: req.node, timeoutSeconds: req.timeoutSeconds, results: req.run.Results, onUpdate: tc.OnUpdate}
 	if c.writer.server != nil {
 		run.dir = c.writer.server.projectCWD
 	}
+	run.openFiles()
+	return run.closeFiles(run.follow(ctx, c)), nil
+}
+
+// follow handles c's frames until the command ends or can't continue.
+func (r *nodeRun) follow(ctx context.Context, c *nodeCommand) *agent.ToolResult {
 	ctxDone := ctx.Done()
 	var expired <-chan time.Time
 	for {
 		select {
 		case f := <-c.frames:
 			if f.Type == coord.TypeResponse {
-				return run.finish(f), nil
+				return r.finish(f)
 			}
-			run.handle(f.Update)
+			r.handle(f.Update)
 			c.send(coord.Frame{Type: coord.TypeCommandAck, ID: c.id, Acked: 1})
 		case <-c.done:
 			c.cancel()
-			if f, ok := run.drain(c.frames); ok {
-				return run.finish(f), nil
+			if f, ok := r.drain(c.frames); ok {
+				return r.finish(f)
 			}
-			return run.failed(c.failure.Error()), nil
+			return r.failed(c.failure.Error())
 		case <-ctxDone:
 			ctxDone = nil
 			c.cancel()
 			expired = time.After(nodeCancelWait)
 		case <-expired:
-			return run.failed("cancelled, but the coordinator didn't report how the command ended, so its outcome is unknown"), nil
+			return r.failed("cancelled, but the coordinator didn't report how the command ended, so it may still be running and its outcome is unknown")
 		}
 	}
 }
@@ -286,7 +290,7 @@ func (n *NodeCommands) execute(tc agent.ToolContext) (*agent.ToolResult, error) 
 type nodeRequest struct {
 	node           string
 	run            coord.CommandRun
-	timeoutSeconds float64
+	timeoutSeconds int64
 }
 
 func (n *NodeCommands) parse(args map[string]any) (nodeRequest, string) {
@@ -302,13 +306,13 @@ func (n *NodeCommands) parse(args map[string]any) (nodeRequest, string) {
 	if len(command) > coord.MaxCommandBytes {
 		return req, fmt.Sprintf("command must be at most %d bytes", coord.MaxCommandBytes)
 	}
-	timeout := float64(nodeDefaultTimeoutSeconds)
+	timeout := int64(nodeDefaultTimeoutSeconds)
 	if v, present := args["timeout"]; present && v != nil {
 		seconds, ok := nodeNumber(v)
-		if !ok || !(seconds > 0) {
-			return req, "timeout must be a positive number of seconds"
+		if !ok || !(seconds >= 1) || seconds != math.Trunc(seconds) {
+			return req, "timeout must be a whole number of seconds, at least 1"
 		}
-		timeout = min(seconds, nodeMaxTimeoutSeconds)
+		timeout = int64(min(seconds, nodeMaxTimeoutSeconds))
 	}
 	syncFirst := true
 	if v, present := args["sync"]; present && v != nil {
@@ -326,7 +330,7 @@ func (n *NodeCommands) parse(args map[string]any) (nodeRequest, string) {
 	req.timeoutSeconds = timeout
 	// The agent reads both streams as one text, so they keep the order the
 	// command wrote them in.
-	req.run = coord.CommandRun{Command: command, TimeoutMS: int64(timeout * 1000), Results: results, NoSync: !syncFirst, Merge: true}
+	req.run = coord.CommandRun{Command: command, TimeoutMS: timeout * 1000, Results: results, NoSync: !syncFirst, Merge: true}
 	return req, ""
 }
 
@@ -380,17 +384,17 @@ func nodeResultFiles(v any) ([]string, string) {
 // nodeRun gathers what one command sends back.
 type nodeRun struct {
 	node           string
-	timeoutSeconds float64
+	timeoutSeconds int64
 	results        []string
 	dir            string
 	onUpdate       func(*agent.ToolResult)
 
 	output      []byte
 	queuedShown bool
-	files       *coord.ResultFiles
-	filesErr    error
-	fileErrs    map[string]error
-	saved       []string
+	// files stages the requested result files; filesErr says why it
+	// couldn't be opened.
+	files    *coord.ResultFiles
+	filesErr error
 }
 
 func (r *nodeRun) report(text string) {
@@ -443,36 +447,56 @@ func (r *nodeRun) drain(frames <-chan coord.Frame) (coord.Frame, bool) {
 	}
 }
 
-// writeFile keeps the first error for each file and drops its later chunks.
-func (r *nodeRun) writeFile(path string, data []byte) {
-	if _, failed := r.fileErrs[path]; failed {
+// openFiles opens the sink for the requested result files, if any.
+func (r *nodeRun) openFiles() {
+	if len(r.results) == 0 {
 		return
 	}
-	if r.files == nil && r.filesErr == nil {
-		r.files, r.filesErr = coord.NewResultFiles(r.dir, r.results)
+	r.files, r.filesErr = coord.NewResultFiles(r.dir, r.results)
+}
+
+// writeFile stages a chunk of a requested result file. Chunks for any other
+// path are dropped without a trace.
+func (r *nodeRun) writeFile(path string, data []byte) {
+	if r.files == nil || !slices.Contains(r.results, path) {
+		return
 	}
-	err := r.filesErr
-	if err == nil {
-		err = r.files.Write(path, data)
-	}
-	if err != nil {
-		r.fileErrs[path] = err
+	// The sink remembers the first error for a path, drops its later data,
+	// and Commit reports it.
+	if err := r.files.Write(path, data); err != nil {
+		return
 	}
 }
 
-func (r *nodeRun) closeFiles() {
+// commitFiles moves into place the result files the node confirmed and
+// returns the fate of each requested file, in the order requested.
+func (r *nodeRun) commitFiles(reported []coord.CommandFile) []coord.CommandFile {
+	if r.files != nil {
+		return r.files.Commit(reported)
+	}
+	files := make([]coord.CommandFile, 0, len(r.results))
+	for _, path := range r.results {
+		f := coord.CommandFile{Path: path, Error: fmt.Sprintf("couldn't be saved here: %v", r.filesErr)}
+		if i := slices.IndexFunc(reported, func(c coord.CommandFile) bool { return c.Path == path }); i >= 0 && reported[i].Error != "" {
+			f.Error = reported[i].Error
+		}
+		files = append(files, f)
+	}
+	return files
+}
+
+// closeFiles discards whatever is still staged. A failure is added to res as
+// one more line.
+func (r *nodeRun) closeFiles(res *agent.ToolResult) *agent.ToolResult {
 	if r.files == nil {
-		return
+		return res
 	}
 	err := r.files.Close()
-	r.saved = r.files.Saved()
 	r.files = nil
-	if err != nil && len(r.saved) > 0 {
-		last := r.saved[len(r.saved)-1]
-		if _, failed := r.fileErrs[last]; !failed {
-			r.fileErrs[last] = err
-		}
+	if err != nil {
+		res.Content += fmt.Sprintf("\n[result files: cleaning up failed: %v]", err)
 	}
+	return res
 }
 
 // text finishes the output like the bash tool and appends facts after it.
@@ -486,7 +510,6 @@ func (r *nodeRun) text(facts ...string) (content, fullOutputPath string) {
 }
 
 func (r *nodeRun) failed(reason string) *agent.ToolResult {
-	r.closeFiles()
 	content, full := r.text(fmt.Sprintf("[%s: %s]", r.node, reason))
 	details := map[string]any{"node": r.node, "error": reason}
 	if full != "" {
@@ -496,7 +519,6 @@ func (r *nodeRun) failed(reason string) *agent.ToolResult {
 }
 
 func (r *nodeRun) finish(f coord.Frame) *agent.ToolResult {
-	r.closeFiles()
 	o := f.Outcome
 	if o == nil {
 		message := "the coordinator replied without an outcome"
@@ -514,14 +536,18 @@ func (r *nodeRun) finish(f coord.Frame) *agent.ToolResult {
 		}
 		return &agent.ToolResult{Content: content, IsError: true, Details: details}
 	}
-	facts := append([]string{r.endLine(o)}, r.fileLines(o.Files)...)
+	var files []coord.CommandFile
+	if len(r.results) > 0 {
+		files = r.commitFiles(o.Files)
+	}
+	facts := append([]string{r.endLine(o)}, nodeFileLines(files)...)
 	content, full := r.text(facts...)
 	details := map[string]any{"node": r.node, "exit_code": o.ExitCode, "duration_ms": o.DurationMS}
 	if o.Interrupted != "" {
 		details["interrupted"] = o.Interrupted
 	}
 	if len(r.results) > 0 {
-		details["files"] = r.fileDetails(o.Files)
+		details["files"] = nodeFileDetails(files)
 	}
 	if full != "" {
 		details["full_output_path"] = full
@@ -538,34 +564,23 @@ func (r *nodeRun) endLine(o *coord.CommandOutcome) string {
 		}
 		return fmt.Sprintf("[%s: exit %d after %s]", r.node, o.ExitCode, duration)
 	case coord.InterruptTimeout:
-		return fmt.Sprintf("[%s: timed out after %ss and was stopped]", r.node, strconv.FormatFloat(r.timeoutSeconds, 'f', -1, 64))
+		return fmt.Sprintf("[%s: timed out after %ds and was stopped]", r.node, r.timeoutSeconds)
 	case coord.InterruptCancelled:
 		return fmt.Sprintf("[%s: cancelled and stopped]", r.node)
 	case coord.InterruptLinkLost:
-		return fmt.Sprintf("[%s: the link to the node was lost; the command was stopped there and its exit status is unknown]", r.node)
+		return fmt.Sprintf("[%s: the link to the node was lost; the node stops the command when it notices, and its exit status is unknown]", r.node)
 	default:
 		return fmt.Sprintf("[%s: stopped early (%s)]", r.node, o.Interrupted)
 	}
 }
 
-// fileProblem says why a reported file isn't here, or "" when it was saved.
-func (r *nodeRun) fileProblem(f coord.CommandFile) string {
-	switch {
-	case f.Error != "":
-		return f.Error
-	case r.fileErrs[f.Path] != nil:
-		return "couldn't be saved here: " + r.fileErrs[f.Path].Error()
-	case !slices.Contains(r.saved, f.Path):
-		return "couldn't be saved here: no data arrived"
-	}
-	return ""
-}
-
-func (r *nodeRun) fileLines(files []coord.CommandFile) []string {
+// nodeFileLines describes the committed result files: an entry with an
+// Error wasn't saved here, any other was.
+func nodeFileLines(files []coord.CommandFile) []string {
 	var saved, lines []string
 	for _, f := range files {
-		if problem := r.fileProblem(f); problem != "" {
-			lines = append(lines, fmt.Sprintf("[result file %s: %s]", f.Path, problem))
+		if f.Error != "" {
+			lines = append(lines, fmt.Sprintf("[result file %s: %s]", f.Path, f.Error))
 			continue
 		}
 		saved = append(saved, fmt.Sprintf("%s (%s)", f.Path, decimalSize(f.Size)))
@@ -576,12 +591,12 @@ func (r *nodeRun) fileLines(files []coord.CommandFile) []string {
 	return lines
 }
 
-func (r *nodeRun) fileDetails(files []coord.CommandFile) []map[string]any {
+func nodeFileDetails(files []coord.CommandFile) []map[string]any {
 	details := make([]map[string]any, 0, len(files))
 	for _, f := range files {
 		entry := map[string]any{"path": f.Path, "size": f.Size}
-		if problem := r.fileProblem(f); problem != "" {
-			entry["error"] = problem
+		if f.Error != "" {
+			entry["error"] = f.Error
 		} else {
 			entry["saved"] = true
 		}

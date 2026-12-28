@@ -54,7 +54,8 @@ type Peer struct {
 	// AgentCommands allows agents on this machine to run commands on the node.
 	AgentCommands bool
 	// MaxCommands bounds the commands this machine runs on the node at once.
-	// Zero or less means one.
+	// Zero or less means one; more than MaxNodeCommands means
+	// MaxNodeCommands.
 	MaxCommands int
 }
 

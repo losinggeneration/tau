@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"path/filepath"
 	"slices"
@@ -20,6 +19,7 @@ const (
 	// maxAgentCommands bounds the commands one worker link has queued or
 	// running.
 	maxAgentCommands       = 4
+	minAgentCommandTimeout = time.Second
 	agentCommandTimeout    = 10 * time.Minute
 	maxAgentCommandTimeout = 60 * time.Minute
 )
@@ -28,8 +28,8 @@ var (
 	// remoteCancelWait bounds the wait for a node to answer a cancelled
 	// command. Tests shorten it.
 	remoteCancelWait = 5 * time.Second
-	// remoteTimeoutGrace is how long past a command's timeout a node may take
-	// to answer. Tests shorten it.
+	// remoteTimeoutGrace is how long past a command's timeout a node may stay
+	// silent before it is given up on. Tests shorten it.
 	remoteTimeoutGrace = 30 * time.Second
 )
 
@@ -165,11 +165,13 @@ func (co *coordinator) startRemoteLocked(f Frame, c *client, w *worker) *Error {
 		return &Error{Code: CodeUnavailable, Message: "remote commands are unavailable"}
 	}
 	peer, node, ok := co.peers.lookup(f.Node)
+	// An agent learns nothing about nodes it may not use, not even whether
+	// they exist.
+	if w != nil && (!ok || !peer.AgentCommands) {
+		return agentsRefused(f.Node)
+	}
 	if !ok {
 		return notConfigured(f.Node)
-	}
-	if w != nil && !peer.AgentCommands {
-		return agentsRefused(f.Node)
 	}
 	if e := admitRemoteLocked(f.ID, c, w); e != nil {
 		return e
@@ -266,16 +268,24 @@ func agentsRefused(name string) *Error {
 		"agents may not run commands on node %s; allow it with: tau node set %s --agent-commands on", name, name))}
 }
 
-// agentTimeout applies an agent's default and ceiling to a timeout in
+// agentTimeout applies an agent's default, floor and ceiling to a timeout in
 // milliseconds.
 func agentTimeout(ms int64) int64 {
 	switch {
 	case ms == 0:
 		return agentCommandTimeout.Milliseconds()
+	case ms < minAgentCommandTimeout.Milliseconds():
+		return minAgentCommandTimeout.Milliseconds()
 	case ms > maxAgentCommandTimeout.Milliseconds():
 		return maxAgentCommandTimeout.Milliseconds()
 	}
 	return ms
+}
+
+// nodeLimit is how many commands this coordinator runs on peer at once. A
+// node runs at most MaxNodeCommands, so more would only be refused there.
+func nodeLimit(peer Peer) int {
+	return min(max(peer.MaxCommands, 1), MaxNodeCommands)
 }
 
 // enqueueLocked gives cmd one of its node's slots or puts it in line, or says
@@ -289,7 +299,7 @@ func (co *coordinator) enqueueLocked(cmd *remoteCommand, peer Peer) *Error {
 		q = &nodeQueue{}
 		co.nodeQueues[cmd.node] = q
 	}
-	q.limit = max(peer.MaxCommands, 1)
+	q.limit = nodeLimit(peer)
 	promoteLocked(q)
 	if q.running < q.limit && len(q.waiting) == 0 {
 		q.running++
@@ -327,7 +337,7 @@ func (co *coordinator) leaveQueueLocked(cmd *remoteCommand) {
 	if cmd.granted {
 		q.running--
 		if peer, _, ok := co.peers.lookup(cmd.node); ok {
-			q.limit = max(peer.MaxCommands, 1)
+			q.limit = nodeLimit(peer)
 		}
 	} else if i := slices.Index(q.waiting, cmd); i >= 0 {
 		q.waiting = slices.Delete(q.waiting, i, i+1)
@@ -477,10 +487,10 @@ func (co *coordinator) syncRemote(cmd *remoteCommand) (*SyncReport, *Error) {
 func (co *coordinator) remotePeer(cmd *remoteCommand) (Peer, *Error) {
 	peer, _, ok := co.peers.lookup(cmd.node)
 	switch {
+	case cmd.worker != nil && (!ok || !peer.AgentCommands):
+		return Peer{}, agentsRefused(cmd.node)
 	case !ok:
 		return Peer{}, notConfigured(cmd.node)
-	case cmd.worker != nil && !peer.AgentCommands:
-		return Peer{}, agentsRefused(cmd.node)
 	}
 	return peer, nil
 }
@@ -548,16 +558,25 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 	send(link, Frame{Type: TypeRunCommand, ID: nodeID, CWD: dir, Run: &CommandRun{Command: cmd.run.Command, TimeoutMS: cmd.run.TimeoutMS, Results: cmd.run.Results, Merge: cmd.run.Merge}})
 	co.mu.Unlock()
 	ended := make(chan nodeEnd, 1)
-	go co.readRemote(cmd, link, nodeID, ended)
+	active := make(chan struct{}, 1)
+	go co.readRemote(cmd, link, nodeID, ended, active)
 
-	var deadline <-chan time.Time
+	// Until the command's timeout has passed the node may take as long as it
+	// needs. After that it is given up on only once it stays silent for
+	// remoteTimeoutGrace, so pending output and result files still arrive
+	// over a slow link.
+	var (
+		timer    *time.Timer
+		deadline <-chan time.Time
+	)
 	if cmd.run.TimeoutMS > 0 {
-		timer := time.NewTimer(remoteDeadline(cmd.run.TimeoutMS))
+		timer = time.NewTimer(millis(cmd.run.TimeoutMS))
 		defer timer.Stop()
 		deadline = timer.C
 	}
 	var (
 		cancelled = cmd.cancelled
+		activity  <-chan struct{}
 		giveUp    *time.Timer
 		expired   <-chan time.Time
 		end       nodeEnd
@@ -574,9 +593,17 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 			giveUp = time.NewTimer(remoteCancelWait)
 			expired = giveUp.C
 		case <-expired:
-			reason = InterruptCancelled
-		case <-deadline:
+			// The node never confirmed that the command stopped.
 			reason = InterruptLinkLost
+		case <-deadline:
+			if activity != nil {
+				reason = InterruptLinkLost
+				break
+			}
+			activity = active
+			timer.Reset(remoteTimeoutGrace)
+		case <-activity:
+			timer.Reset(remoteTimeoutGrace)
 		case <-cmd.ctx.Done():
 			reason = InterruptLinkLost
 		}
@@ -614,22 +641,20 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 	return cmd.failed(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s answered without an outcome", cmd.node))}), true
 }
 
-// remoteDeadline is how long after starting a command with this timeout the
-// node's answer may take.
-func remoteDeadline(timeoutMS int64) time.Duration {
-	limit := (math.MaxInt64 - int64(remoteTimeoutGrace)) / int64(time.Millisecond)
-	return time.Duration(min(timeoutMS, limit))*time.Millisecond + remoteTimeoutGrace
-}
-
 // readRemote reads the node's side of cmd: it answers pings, forwards
 // updates, and hands over the response or the failure, after which it
-// forwards nothing more.
-func (co *coordinator) readRemote(cmd *remoteCommand, link *Link, nodeID string, ended chan<- nodeEnd) {
+// forwards nothing more. It signals active, without blocking, for every
+// frame the node sends.
+func (co *coordinator) readRemote(cmd *remoteCommand, link *Link, nodeID string, ended chan<- nodeEnd, active chan<- struct{}) {
 	for {
 		f, err := link.Read()
 		if err != nil {
 			ended <- nodeEnd{err: err}
 			return
+		}
+		select {
+		case active <- struct{}{}:
+		default:
 		}
 		switch {
 		case f.Type == TypePing:

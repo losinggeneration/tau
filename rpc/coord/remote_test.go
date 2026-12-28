@@ -54,7 +54,7 @@ func newRemoteRig(t *testing.T) *remoteRig {
 		config:   &peerConfig{peers: slices.Clone(remotePeers)},
 		sessions: make(chan *nodeSession, 16),
 	}
-	r.node = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node", Git: true, Sandbox: true}), WithNodeCommands(fakeCommands(r.calls)))
+	r.node = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node", Git: true, Sandbox: true}), WithNodeCommands(grantLease, fakeCommands(r.calls)))
 	return r
 }
 
@@ -421,9 +421,9 @@ func TestRemoteCommandWorkerChecks(t *testing.T) {
 	inst, fw := r.origin.start(c, "start")
 	w := asWorker(t, fw)
 
-	// A node that isn't connected gets the same refusal, so it reveals
-	// nothing about the node.
-	for _, node := range []string{"old", "down"} {
+	// A node that isn't connected or isn't configured gets the same refusal,
+	// so it reveals nothing about the node.
+	for _, node := range []string{"old", "down", "ghost"} {
 		want := fmt.Sprintf("agents may not run commands on node %s; allow it with: tau node set %s --agent-commands on", node, node)
 		wantMessage(t, w.request(noSyncFrame("a-"+node, node, "", "make")), "a-"+node, CodeUnauthorized, want)
 	}
@@ -437,13 +437,16 @@ func TestRemoteCommandWorkerChecks(t *testing.T) {
 		{0, 10 * time.Minute},
 		{(2 * time.Hour).Milliseconds(), time.Hour},
 		{5000, 5 * time.Second},
+		{1, time.Second},
+		{999, time.Second},
 	} {
 		id := fmt.Sprintf("timeout-%d", tc.timeoutMS)
 		f := noSyncFrame(id, "n64", inst.CWD, "make")
 		f.Run.TimeoutMS = tc.timeoutMS
 		call := r.started(w, f)
 		deadline, ok := call.ctx.Deadline()
-		if left := time.Until(deadline); !ok || left > tc.want || left < tc.want-testTimeout {
+		slack := min(testTimeout, tc.want/4)
+		if left := time.Until(deadline); !ok || left > tc.want || left < tc.want-slack {
 			t.Fatalf("timeout %d ms: node's deadline is %v away (set %v), want %v", tc.timeoutMS, left, ok, tc.want)
 		}
 		call.finish(0, nil)
@@ -813,7 +816,9 @@ func TestRemoteCommandCancelUnanswered(t *testing.T) {
 	if f := s.next(t); f.Type != TypeCancelCommand || f.ID != s.run.ID {
 		t.Fatalf("node received %+v, want the cancel for %q", f, s.run.ID)
 	}
-	wantInterrupted(t, rq.read(), "c", InterruptCancelled)
+	// The node never confirmed the command stopped, so it isn't reported
+	// as cancelled.
+	wantInterrupted(t, rq.read(), "c", InterruptLinkLost)
 	s.waitClosed(t)
 }
 
@@ -862,6 +867,127 @@ func TestRemoteCommandNodeMissesTimeout(t *testing.T) {
 		t.Fatalf("node received %+v, want the timeout", s.run.Run)
 	}
 	wantInterrupted(t, rq.read(), "t", InterruptLinkLost)
+}
+
+// sendSpaced sends count stdout updates for s's command, spaced by gap, then
+// end when it is set, and reports the first failure.
+func sendSpaced(s *nodeSession, count int, gap time.Duration, end *Frame) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		for i := range count {
+			time.Sleep(gap)
+			if err := s.link.Send(Frame{Type: TypeCommandUpdate, ID: s.run.ID, Update: &CommandUpdate{Stdout: []byte{byte('a' + i%26)}}}); err != nil {
+				done <- err
+				return
+			}
+		}
+		if end != nil {
+			end.ID = s.run.ID
+			done <- s.link.Send(*end)
+			return
+		}
+		done <- nil
+	}()
+	return done
+}
+
+func TestRemoteCommandSlowNodeOutlastsTimeout(t *testing.T) {
+	shortenRemoteWaits(t)
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run())
+	f := noSyncFrame("t", "script", "/work/a", "make")
+	f.Run.TimeoutMS = 20
+	rq.send(f)
+	s := r.nextSession()
+	// The updates keep arriving well past the timeout plus the grace, but
+	// never with a gap as long as the grace.
+	const count = 20
+	sent := sendSpaced(s, count, remoteTimeoutGrace/3, &Frame{Type: TypeResponse, Outcome: &CommandOutcome{ExitCode: -1, Interrupted: InterruptTimeout, DurationMS: 20}})
+	updates, reply := rq.collect("t")
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	if len(updates) != count {
+		t.Fatalf("got %d updates, want %d", len(updates), count)
+	}
+	if o := wantInterrupted(t, reply, "t", InterruptTimeout); o.DurationMS != 20 {
+		t.Fatalf("outcome = %+v, want the node's", o)
+	}
+}
+
+func TestRemoteCommandNodeSilentAfterTimeout(t *testing.T) {
+	shortenRemoteWaits(t)
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run())
+	f := noSyncFrame("t", "script", "/work/a", "make")
+	f.Run.TimeoutMS = 20
+	rq.send(f)
+	s := r.nextSession()
+	const count = 6
+	sent := sendSpaced(s, count, remoteTimeoutGrace/3, nil)
+	updates, reply := rq.collect("t")
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	if len(updates) != count {
+		t.Fatalf("got %d updates, want %d", len(updates), count)
+	}
+	wantInterrupted(t, reply, "t", InterruptLinkLost)
+	s.waitClosed(t)
+}
+
+func TestRemoteCommandLimitStopsAtNodeCeiling(t *testing.T) {
+	r := newRemoteRig(t)
+	r.config.edit("n64", func(p *Peer) { p.MaxCommands = MaxNodeCommands + 2 })
+	rq := asClient(t, r.run())
+	running := make([]*fakeCall, 0, MaxNodeCommands)
+	for i := range MaxNodeCommands {
+		running = append(running, r.started(rq, noSyncFrame(fmt.Sprintf("c%d", i), "n64", "/work/a", "sleep")))
+	}
+	rq.send(noSyncFrame("extra", "n64", "/work/a", "make"))
+	rq.stage("extra", CommandQueued, MaxNodeCommands)
+	noneWithin(t, r.calls, "node call past the node's ceiling")
+
+	running[0].finish(0, nil)
+	_, reply := rq.collect("c0")
+	wantOutcome(t, reply, "c0")
+	rq.stage("extra", CommandRunning, 0)
+	nextFakeCall(t, r.calls).finish(0, nil)
+	_, reply = rq.collect("extra")
+	wantOutcome(t, reply, "extra")
+	for i, call := range running[1:] {
+		id := fmt.Sprintf("c%d", i+1)
+		call.finish(0, nil)
+		_, reply := rq.collect(id)
+		wantOutcome(t, reply, id)
+	}
+}
+
+func TestRemoteCommandWorkerNodeRemovedWhileQueued(t *testing.T) {
+	r := newRemoteRig(t)
+	r.config.edit("n64", func(p *Peer) { p.AgentCommands, p.MaxCommands = true, 1 })
+	c := r.run()
+	_, fw := r.origin.start(c, "start")
+	w := asWorker(t, fw)
+	rq := asClient(t, c)
+	running := r.started(rq, noSyncFrame("first", "n64", "/work/a", "sleep"))
+	w.send(noSyncFrame("queued", "n64", "", "make"))
+	w.stage("queued", CommandQueued, 1)
+
+	r.config.mu.Lock()
+	r.config.peers = slices.DeleteFunc(r.config.peers, func(p Peer) bool { return p.Name == "n64" })
+	r.config.mu.Unlock()
+	lister, _ := r.origin.client()
+	waitNodes(t, lister, func(nodes []Node) bool {
+		return !slices.ContainsFunc(nodes, func(n Node) bool { return n.Name == "n64" && !n.Local })
+	})
+
+	running.finish(0, nil)
+	_, reply := rq.collect("first")
+	wantOutcome(t, reply, "first")
+	wantMessage(t, w.read(), "queued", CodeUnauthorized,
+		"agents may not run commands on node n64; allow it with: tau node set n64 --agent-commands on")
+	noFakeCalls(t, r.calls)
 }
 
 func TestRemoteCommandEndsWhenRequesterLeaves(t *testing.T) {

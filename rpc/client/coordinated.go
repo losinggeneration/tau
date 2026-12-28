@@ -488,8 +488,9 @@ type CommandHandler struct {
 	Stage  func(stage string, ahead int)
 	Stdout func(data []byte)
 	Stderr func(data []byte)
-	// File receives the next chunk of a result file. An error ends the
-	// command.
+	// File receives the next chunk of a result file. Only paths named in
+	// CommandRequest.Results reach it; chunks for any other path are
+	// acknowledged and dropped. An error ends the command.
 	File func(path string, data []byte) error
 }
 
@@ -727,8 +728,16 @@ func (r *commandRun) handle(f coord.Frame) error {
 	return r.c.sendFrame(coord.Frame{Type: coord.TypeCommandAck, ID: r.sent.ID, Acked: 1})
 }
 
+// deliver passes f's update to the handler. A file chunk for a path the
+// request didn't name is dropped, so h.File only ever sees requested paths.
 func (r *commandRun) deliver(f coord.Frame) {
-	if err := r.h.deliver(f.Update); err != nil {
+	u := f.Update
+	if u != nil && u.File != "" && !slices.Contains(r.sent.Run.Results, u.File) {
+		kept := *u
+		kept.File, kept.Data = "", nil
+		u = &kept
+	}
+	if err := r.h.deliver(u); err != nil {
 		r.failed = err
 		r.h.File = nil
 	}

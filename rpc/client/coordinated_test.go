@@ -1791,7 +1791,9 @@ func TestRunCommandDeliversUpdatesInOrder(t *testing.T) {
 			return nil
 		},
 	}
-	done := startRun(testContext(t), c, testCommand(), h)
+	req := testCommand()
+	req.Results = []string{"out/a.txt", "out/empty.txt"}
+	done := startRun(testContext(t), c, req, h)
 	id := runFrame(t, received)
 
 	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stage: coord.CommandQueued, Ahead: 2}))
@@ -1827,6 +1829,50 @@ func TestRunCommandDeliversUpdatesInOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("handler calls = %q, want %q", calls, wantCalls)
+	}
+	noFrame(t, received, 20*time.Millisecond)
+}
+
+func TestRunCommandDropsUnrequestedFiles(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	var (
+		files  []string
+		stdout []string
+	)
+	h := CommandHandler{
+		Stdout: func(data []byte) { stdout = append(stdout, string(data)) },
+		File: func(path string, data []byte) error {
+			files = append(files, fmt.Sprintf("%s %q", path, data))
+			return nil
+		},
+	}
+	req := testCommand()
+	req.Results = []string{"out/a.txt"}
+	done := startRun(testContext(t), c, req, h)
+	id := runFrame(t, received)
+	updates := []coord.CommandUpdate{
+		{File: "out/a.txt", Data: []byte("part1")},
+		{File: ".bashrc", Data: []byte("evil")},
+		{File: "out/b.txt", Data: []byte("other"), Stdout: []byte("kept\n")},
+		{File: "out/a.txt", Data: []byte("part2")},
+	}
+	for _, u := range updates {
+		sendFrames(t, srv, commandUpdate(id, u))
+	}
+	for range updates {
+		expectAck(t, received, id)
+	}
+	want := coord.CommandOutcome{DurationMS: 7, Files: []coord.CommandFile{{Path: "out/a.txt", Size: 10}}}
+	sendFrames(t, srv, outcomeReply(id, want))
+	r := waitRun(t, done)
+	if r.err != nil || !reflect.DeepEqual(r.outcome, want) {
+		t.Fatalf("RunCommand = %+v, %v; want %+v", r.outcome, r.err, want)
+	}
+	if wantFiles := []string{`out/a.txt "part1"`, `out/a.txt "part2"`}; !reflect.DeepEqual(files, wantFiles) {
+		t.Fatalf("File calls = %q, want only the requested path %q", files, wantFiles)
+	}
+	if !reflect.DeepEqual(stdout, []string{"kept\n"}) {
+		t.Fatalf("stdout = %q, want the output that shared a frame with a dropped chunk", stdout)
 	}
 	noFrame(t, received, 20*time.Millisecond)
 }
@@ -1906,7 +1952,9 @@ func TestRunCommandFileHandlerFailure(t *testing.T) {
 			return errDisk
 		},
 	}
-	done := startRun(testContext(t), c, testCommand(), h)
+	req := testCommand()
+	req.Results = []string{"out/a.txt"}
+	done := startRun(testContext(t), c, req, h)
 	id := runFrame(t, received)
 	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{File: "out/a.txt", Data: []byte("part1")}))
 	expectFrame(t, received, coord.TypeCancelCommand, id)
