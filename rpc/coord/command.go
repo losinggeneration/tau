@@ -548,6 +548,12 @@ func sendResults(ctx context.Context, s *commandStream, dir string, paths []stri
 // many of its bytes were sent, which count toward the total even when the
 // file ends in an error.
 func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, total int64) (CommandFile, int64) {
+	switch linked, err := linkOnPath(root, p); {
+	case err != nil:
+		return CommandFile{Path: p, Error: openError(err)}, 0
+	case linked:
+		return CommandFile{Path: p, Error: "goes through a symbolic link"}, 0
+	}
 	f, err := root.OpenFile(p, os.O_RDONLY|openNonblock, 0)
 	if err != nil {
 		return CommandFile{Path: p, Error: openError(err)}, 0
@@ -596,6 +602,27 @@ func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, 
 	}
 }
 
+// linkOnPath reports whether a component of the result path p under root,
+// the last one included, is a symbolic link. os.Root follows a link that
+// stays inside the root, which could lead into the project's .git. The walk
+// ends at the first component that doesn't exist.
+func linkOnPath(root *os.Root, p string) (bool, error) {
+	var prefix string
+	for part := range strings.SplitSeq(p, "/") {
+		prefix = filepath.Join(prefix, part)
+		info, err := root.Lstat(prefix)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return false, nil
+		case err != nil:
+			return false, err
+		case info.Mode()&fs.ModeSymlink != 0:
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func openError(err error) string {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -639,7 +666,10 @@ func humanSize(n int64) string {
 // partSuffix ends the name of a result file that is still arriving.
 const partSuffix = ".tau-part"
 
-var errResultFilesClosed = errors.New("result files are closed")
+var (
+	errResultFilesClosed = errors.New("result files are closed")
+	errResultLink        = errors.New("goes through a symbolic link here")
+)
 
 // ResultFiles writes the result files a command sends back under one
 // directory. Each file is staged beside its destination and moved into place
@@ -740,12 +770,21 @@ func (r *ResultFiles) Write(path string, data []byte) error {
 
 // start stages path, which becomes the file later data continues, and
 // closes the staged copy before it. Only a missing destination or a regular
-// file its owner may write is replaced; the staged copy of a regular file
-// takes its permissions before any data is written.
+// file its owner may write is replaced, and nothing is staged through a
+// symbolic link; the staged copy of a regular file takes its permissions
+// before any data is written.
 func (r *ResultFiles) start(path string) *stagedResult {
 	r.finishCurrent()
 	sf := &stagedResult{path: path}
 	r.staged[path] = sf
+	switch linked, err := linkOnPath(r.root, path); {
+	case err != nil:
+		sf.err = fmt.Errorf("examine result file %s: %w", path, err)
+		return sf
+	case linked:
+		sf.err = errResultLink
+		return sf
+	}
 	if dir := filepath.Dir(path); dir != "." {
 		if err := r.root.MkdirAll(dir, 0o755); err != nil {
 			sf.err = fmt.Errorf("create the directory for result file %s: %w", path, err)
@@ -899,17 +938,32 @@ func (r *ResultFiles) commitOne(path string, rep CommandFile, reported bool) Com
 	case rep.Size != sf.size:
 		problem = fmt.Sprintf("arrived incomplete: %d of %d bytes", sf.size, rep.Size)
 	default:
-		err := r.root.Rename(sf.part, path)
-		if err == nil {
-			sf.part = ""
+		problem = r.moveIntoPlace(sf)
+		if problem == "" {
 			return CommandFile{Path: path, Size: sf.size}
 		}
-		problem = "couldn't be moved into place: " + err.Error()
 	}
 	if sf != nil {
 		r.cleanupErr = errors.Join(r.cleanupErr, r.discard(sf))
 	}
 	return CommandFile{Path: path, Error: boundedText(problem)}
+}
+
+// moveIntoPlace renames sf's staged copy to its path and returns what went
+// wrong, or "". A directory on the path may have become a symbolic link
+// since the copy was staged, so the path is examined again first.
+func (r *ResultFiles) moveIntoPlace(sf *stagedResult) string {
+	switch linked, err := linkOnPath(r.root, sf.path); {
+	case err != nil:
+		return "couldn't be moved into place: " + err.Error()
+	case linked:
+		return errResultLink.Error()
+	}
+	if err := r.root.Rename(sf.part, sf.path); err != nil {
+		return "couldn't be moved into place: " + err.Error()
+	}
+	sf.part = ""
+	return ""
 }
 
 // Close discards what is still staged and closes the directory.

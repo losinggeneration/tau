@@ -1175,8 +1175,8 @@ func TestNodeCommandResultFiles(t *testing.T) {
 		{Path: "big.bin", Size: int64(len(big))},
 		{Path: "missing.txt", Error: "not found"},
 		{Path: "sub", Error: "not a regular file"},
-		{Path: "inside", Size: 5},
-		{Path: "escape", Error: "outside the project directory"},
+		{Path: "inside", Error: "goes through a symbolic link"},
+		{Path: "escape", Error: "goes through a symbolic link"},
 		{Path: "pipe", Error: "not a regular file"},
 		{Path: "huge.bin", Error: "is 160 KiB; one result file may be at most 128 KiB"},
 	}
@@ -1184,14 +1184,36 @@ func TestNodeCommandResultFiles(t *testing.T) {
 		t.Fatalf("files = %+v, want %+v", o.Files, want)
 	}
 	order, data, frames := fileUpdates(t, updates)
-	if want := []string{"out/small.txt", "empty.txt", "big.bin", "inside"}; !slices.Equal(order, want) {
+	if want := []string{"out/small.txt", "empty.txt", "big.bin"}; !slices.Equal(order, want) {
 		t.Fatalf("files sent = %q, want %q", order, want)
 	}
-	if string(data["out/small.txt"]) != "hello" || string(data["inside"]) != "hello" || !bytes.Equal(data["big.bin"], big) {
+	if string(data["out/small.txt"]) != "hello" || !bytes.Equal(data["big.bin"], big) {
 		t.Fatalf("file data = %q", data)
 	}
 	if len(data["empty.txt"]) != 0 || frames["empty.txt"] != 1 || frames["big.bin"] != 4 {
 		t.Fatalf("frames per file = %v", frames)
+	}
+}
+
+func TestNodeCommandResultFileThroughALinkIsRefused(t *testing.T) {
+	h, calls := startNode(t)
+	dir := h.cwd
+	writeTree(t, dir, map[string][]byte{".git/config": []byte("[core]"), "plain/report.txt": []byte("ok")})
+	if err := os.Symlink(".git", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	p := dialPeer(t, h)
+	f := commandFrame("r", dir, "make")
+	f.Run.Results = []string{"alias/config", "plain/report.txt"}
+	p.start(calls, f).finish(0, nil)
+	updates, reply := p.collect("r")
+	want := []CommandFile{{Path: "alias/config", Error: "goes through a symbolic link"}, {Path: "plain/report.txt", Size: 2}}
+	if o := wantOutcome(t, reply, "r"); !reflect.DeepEqual(o.Files, want) {
+		t.Fatalf("files = %+v, want %+v", o.Files, want)
+	}
+	if order, data, _ := fileUpdates(t, updates); !slices.Equal(order, []string{"plain/report.txt"}) || string(data["plain/report.txt"]) != "ok" {
+		t.Fatalf("files sent = %q with %q, want only plain/report.txt", order, data)
 	}
 }
 
@@ -1664,15 +1686,16 @@ func TestResultFilesStayInsideDirectory(t *testing.T) {
 		}
 	}
 	r := newResultFiles(t, dir, "link/out.txt", "out.txt")
-	if err := r.Write("link/out.txt", []byte("x")); err == nil || !strings.Contains(err.Error(), "link/out.txt") {
+	if err := r.Write("link/out.txt", []byte("x")); !errors.Is(err, errResultLink) {
 		t.Fatalf("write through a symlink leaving the directory: %v", err)
 	}
-	if err := r.Write("out.txt", []byte("new")); err == nil {
-		t.Fatal("write through a symlink succeeded")
+	if err := r.Write("out.txt", []byte("new")); !errors.Is(err, errResultLink) {
+		t.Fatalf("write through a symlink: %v", err)
 	}
 	got := r.Commit([]CommandFile{{Path: "link/out.txt", Size: 1}, {Path: "out.txt", Size: 3}})
-	if len(got) != 2 || got[0].Error == "" || !reflect.DeepEqual(got[1], CommandFile{Path: "out.txt", Error: "isn't a regular file here"}) {
-		t.Fatalf("commit = %+v", got)
+	want := []CommandFile{{Path: "link/out.txt", Error: "goes through a symbolic link here"}, {Path: "out.txt", Error: "goes through a symbolic link here"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
 	}
 	closeResults(t, r, dir)
 	if _, err := os.Stat(filepath.Join(outside, "out.txt")); !errors.Is(err, os.ErrNotExist) {
@@ -1743,10 +1766,10 @@ func TestResultFilesKeepSymlinkDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newResultFiles(t, dir, "report.txt")
-	if err := r.Write("report.txt", []byte("new")); err == nil || err.Error() != "isn't a regular file here" {
+	if err := r.Write("report.txt", []byte("new")); !errors.Is(err, errResultLink) {
 		t.Fatalf("write report.txt: %v", err)
 	}
-	if got, want := r.Commit([]CommandFile{{Path: "report.txt", Size: 3}}), []CommandFile{{Path: "report.txt", Error: "isn't a regular file here"}}; !reflect.DeepEqual(got, want) {
+	if got, want := r.Commit([]CommandFile{{Path: "report.txt", Size: 3}}), []CommandFile{{Path: "report.txt", Error: "goes through a symbolic link here"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("commit = %+v, want %+v", got, want)
 	}
 	closeResults(t, r, dir)
@@ -1755,6 +1778,70 @@ func TestResultFilesKeepSymlinkDestination(t *testing.T) {
 	}
 	if got := readTree(t, dir, "target.txt"); got["target.txt"] != "target" {
 		t.Fatalf("target.txt = %q, want it untouched", got["target.txt"])
+	}
+}
+
+// hookNames lists what dir's .git/hooks holds.
+func hookNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, ".git", "hooks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestResultFilesRefuseALinkedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string][]byte{".git/hooks/README": []byte("hooks")})
+	if err := os.Symlink(filepath.Join(".git", "hooks"), filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	r := newResultFiles(t, dir, "out/pre-commit", "plain/ok.txt")
+	if err := r.Write("out/pre-commit", []byte("#!/bin/sh\n")); !errors.Is(err, errResultLink) {
+		t.Fatalf("write out/pre-commit: %v", err)
+	}
+	writeResults(t, r, [2]string{"plain/ok.txt", "ok"})
+	got := r.Commit([]CommandFile{{Path: "out/pre-commit", Size: 10}, {Path: "plain/ok.txt", Size: 2}})
+	want := []CommandFile{{Path: "out/pre-commit", Error: "goes through a symbolic link here"}, {Path: "plain/ok.txt", Size: 2}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
+	}
+	closeResults(t, r, dir)
+	if names := hookNames(t, dir); !slices.Equal(names, []string{"README"}) {
+		t.Fatalf(".git/hooks holds %q, want only README", names)
+	}
+	if got := readTree(t, dir, "plain/ok.txt"); got["plain/ok.txt"] != "ok" {
+		t.Fatalf("plain/ok.txt = %q", got["plain/ok.txt"])
+	}
+}
+
+func TestResultFilesRefuseADirectorySwappedForALink(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string][]byte{".git/hooks/README": []byte("hooks")})
+	r := newResultFiles(t, dir, "out/pre-commit")
+	writeResults(t, r, [2]string{"out/pre-commit", "#!/bin/sh\n"})
+	if err := os.Rename(filepath.Join(dir, "out"), filepath.Join(dir, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(".git", "hooks"), filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	got := r.Commit([]CommandFile{{Path: "out/pre-commit", Size: 10}})
+	if want := []CommandFile{{Path: "out/pre-commit", Error: "goes through a symbolic link here"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
+	}
+	// The staged copy moved away with its directory, so only Close's own
+	// errors count here.
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if names := hookNames(t, dir); !slices.Equal(names, []string{"README"}) {
+		t.Fatalf(".git/hooks holds %q, want only README", names)
 	}
 }
 
