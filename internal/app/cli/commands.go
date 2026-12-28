@@ -370,8 +370,75 @@ var daemonCmd = &cli.Command{
 				},
 			},
 		},
+		{
+			Name:   "link",
+			Usage:  "Connect standard input and output to the local coordinator, for another node's daemon",
+			Hidden: true,
+			Flags:  []cli.Flag{&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"}},
+			Action: runDaemonLink,
+		},
 	},
 	Action: runDaemon,
+}
+
+var nodeCmd = &cli.Command{
+	Name:  "node",
+	Usage: "Link the daemon to Tau on other machines over SSH",
+	Description: `A node is another machine running Tau. The local daemon runs ssh to
+		reach each node, with your own OpenSSH configuration, keys, agent and
+		known_hosts. Tau stores no credentials and never prompts, so the
+		destination must already work with:
+
+		  ssh -o BatchMode=yes <ssh-destination> true
+
+		The node needs Tau installed and 'tau daemon' running. The daemon runs
+		'tau daemon link' on the node through a non-interactive shell, which
+		doesn't read ~/.profile; Debian's default ~/.bashrc also stops early for
+		it. So a Tau in ~/.local/bin is usually not on that PATH. Name it with
+		--command, quoting a leading ~ so the node expands it:
+
+		  tau node add build user@build.example.com --command '~/.local/bin/tau'
+		  tau node status
+
+		A running daemon picks up changes within a few seconds. Agents in the
+		sandbox can't change the node list.`,
+	Commands: []*cli.Command{
+		{
+			Name:      "add",
+			Usage:     "Add a node",
+			ArgsUsage: "<name> <ssh-destination>",
+			Description: `The name is up to 63 lowercase letters, digits, '.', '_' or '-'.
+				The destination is anything ssh accepts, such as user@host or a Host
+				alias from ~/.ssh/config. To change a node, remove it and add it again.`,
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "command", Usage: "Tau's path on the node, when it isn't on the PATH ssh commands get (default: tau)"},
+			},
+			Action: runNodeAdd,
+		},
+		{
+			Name:      "remove",
+			Aliases:   []string{"rm"},
+			Usage:     "Remove a node",
+			ArgsUsage: "<name>",
+			Action:    runNodeRemove,
+		},
+		{
+			Name:    "list",
+			Aliases: []string{"ls"},
+			Usage:   "List configured nodes",
+			Action:  runNodeList,
+		},
+		{
+			Name:  "status",
+			Usage: "Show each node's link state and details from the running daemon",
+			Description: `Ask the local coordinator for this machine's status and every
+				configured node's: link state, node ID, host, platform, Tau version and
+				build, last contact, running instances, and whether git and the sandbox
+				work there. It never starts a coordinator.`,
+			Flags:  []cli.Flag{&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"}},
+			Action: runNodeStatus,
+		},
+	},
 }
 
 var doctorCmd = &cli.Command{
@@ -487,6 +554,7 @@ var Commands = []*cli.Command{
 	packagesCmd,
 	sessionsCmd,
 	daemonCmd,
+	nodeCmd,
 	workerCmd,
 	sandboxCmd,
 	doctorCmd,

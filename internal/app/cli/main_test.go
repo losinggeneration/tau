@@ -1836,6 +1836,18 @@ func TestDaemonTokenAddListRevoke(t *testing.T) {
 	}
 }
 
+func TestRunDaemonRejectsPositionalArguments(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "c.sock")
+	cmd := newRootCommand()
+	cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	err := cmd.Run(t.Context(), []string{"tau", "daemon", "--socket", socket, "bogus"})
+	require.Error(t, err)
+	assert.Equal(t, ExitUserError, nodeExitCode(t, err))
+	assert.Contains(t, err.Error(), `"bogus"`)
+	_, statErr := os.Lstat(socket)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "an unknown daemon subcommand started a coordinator")
+}
+
 func TestSessionsDirResolution(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("TAU_CONFIG_DIR", cfgDir)

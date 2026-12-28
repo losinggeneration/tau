@@ -69,6 +69,37 @@ Without arguments, tau starts an interactive session in the current directory.
 `tau --help` lists all commands; `--standalone` runs the UI without
 connecting to a running instance.
 
+## Nodes
+
+A node is another machine running tau. `tau daemon` links to each node you
+configure over SSH and reports its status:
+
+```
+tau node add build user@build.example.com
+tau node list
+tau node status
+```
+
+`tau node remove build` drops a node. A running daemon picks up changes
+within a few seconds.
+
+Each node needs tau installed and `tau daemon` running. The link uses your
+own OpenSSH configuration, keys and `known_hosts`. tau stores no credentials
+and never prompts, so `ssh -o BatchMode=yes user@build.example.com true` has
+to work first.
+
+ssh runs the link through a non-interactive shell. That shell doesn't read
+`~/.profile`, and Debian's default `~/.bashrc` returns early for it, so a tau
+installed in `~/.local/bin` isn't found. Give its path with `--command`,
+quoted so the node expands the `~`:
+
+```
+tau node add build user@build.example.com --command '~/.local/bin/tau'
+```
+
+The node's shell startup files must not print anything for non-interactive
+shells, because the link carries tau's protocol over the same stream.
+
 ## Packages
 
 tau can install skills, prompts, themes, and extensions:

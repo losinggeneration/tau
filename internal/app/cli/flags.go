@@ -14,7 +14,11 @@ const (
 	ExitUserError      = 2
 	ExitAuthError      = 3
 	ExitSubsystemError = 4
-	ExitSIGINT         = 130
+	// ExitUnavailable is sysexits' EX_UNAVAILABLE. `tau daemon link` exits
+	// with it when the coordinator isn't running, so another node can tell
+	// that apart from other failures.
+	ExitUnavailable = 69
+	ExitSIGINT      = 130
 )
 
 // RootFlags are global flags available on all commands.

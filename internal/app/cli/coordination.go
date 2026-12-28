@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -90,6 +91,8 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
 		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
+		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe")}.node),
+		coord.WithPeers(newNodeStore(cfgDir).Peers, dialNode),
 	}
 	if !cmd.Bool("restore-instances") {
 		opts = append(opts, coord.WithoutInstanceRestore())
@@ -209,6 +212,36 @@ func serveCoordinator(ctx context.Context, path string, bridge *server.Coordinat
 	err := run(ctx, path, launch)
 	cancel()
 	return errors.Join(err, <-bridgeDone)
+}
+
+// localNodeInfo describes this machine to clients listing nodes.
+type localNodeInfo struct {
+	id, executable string
+	// unsafe reports a daemon started with --unsafe, whose instances run
+	// outside the sandbox.
+	unsafe bool
+}
+
+// node reports this machine's identity. The sandbox counts as usable when
+// the daemon uses it and bwrap is on PATH; asking the launcher would write
+// its files.
+func (l localNodeInfo) node() coord.Node {
+	host, err := os.Hostname()
+	if err != nil {
+		slog.Debug("local node: host name", "error", err)
+	}
+	_, gitErr := exec.LookPath("git")
+	_, bwrapErr := exec.LookPath("bwrap")
+	return coord.Node{
+		NodeID:  l.id,
+		Host:    host,
+		OS:      runtime.GOOS,
+		Arch:    runtime.GOARCH,
+		Version: tauVersion(),
+		BuildID: coord.ExecutableBuildID(l.executable),
+		Git:     gitErr == nil,
+		Sandbox: !l.unsafe && bwrapErr == nil,
+	}
 }
 
 func coordinatorNodeID(dir string) (id string, err error) {

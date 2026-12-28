@@ -2607,6 +2607,11 @@ func choosePrintModeUI() ui.UI {
 }
 
 func runDaemon(ctx context.Context, cmd *cli.Command) error {
+	// Without this, asking a build for a daemon subcommand it lacks would
+	// start a coordinator instead of failing.
+	if cmd.Args().Present() {
+		return cli.Exit(fmt.Sprintf("unknown daemon command %q; see: tau daemon --help", cmd.Args().First()), ExitUserError)
+	}
 	if cmd.Bool("systemd-user-unit") {
 		return printDaemonSystemdUnit(cmd.String("socket"))
 	}

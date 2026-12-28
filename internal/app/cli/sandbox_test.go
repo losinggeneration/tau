@@ -128,6 +128,8 @@ func TestSandboxMounts(t *testing.T) {
 		filepath.Join(base, "src", "AGENTS.md"), executable,
 	})
 	assert.Subset(t, mounts.ReadOnly, daemonState, "the daemon's recovery state is writable from the sandbox")
+	assert.DirExists(t, filepath.Join(cfg, "nodes"), "the node configuration directory must exist before mounting")
+	assert.Contains(t, mounts.ReadOnly, filepath.Join(cfg, "nodes"), "the node configuration is writable from the sandbox")
 	assert.NotContains(t, mounts.ReadOnly, filepath.Dir(executable), "the executable's whole directory is exposed")
 	assert.NotContains(t, mounts.ReadOnly, filepath.Join(cfg, "SYSTEM.md"), "missing files must not be mounted")
 	for _, dir := range protectedConfigDirs {

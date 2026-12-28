@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -86,6 +88,29 @@ func TestCoordinatorNodeIdentityPersists(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("node identity permissions: %v, %v", info, err)
 	}
+}
+
+func TestLocalNodeInfoDescribesThisMachine(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	host, err := os.Hostname()
+	require.NoError(t, err)
+
+	node := localNodeInfo{id: "node-1", executable: executable}.node()
+	require.Equal(t, "node-1", node.NodeID)
+	require.Equal(t, host, node.Host)
+	require.Equal(t, runtime.GOOS, node.OS)
+	require.Equal(t, runtime.GOARCH, node.Arch)
+	require.Equal(t, tauVersion(), node.Version)
+	require.NotEmpty(t, node.BuildID)
+	require.Equal(t, coord.ExecutableBuildID(executable), node.BuildID)
+	_, gitErr := exec.LookPath("git")
+	require.Equal(t, gitErr == nil, node.Git)
+	_, bwrapErr := exec.LookPath("bwrap")
+	require.Equal(t, bwrapErr == nil, node.Sandbox)
+
+	unsafe := localNodeInfo{id: "node-1", executable: executable, unsafe: true}.node()
+	require.False(t, unsafe.Sandbox, "a daemon started with --unsafe reported a usable sandbox")
 }
 
 func TestWorkerLaunchDoesNotInheritTrustOverride(t *testing.T) {

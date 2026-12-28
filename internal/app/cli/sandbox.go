@@ -25,16 +25,16 @@ import (
 // protectedConfigEntries stay read-only inside the sandbox, in tau's config
 // directory and in a project's .tau directory. They hold code, or settings
 // that start code, which only CLI commands change and which tau processes
-// outside the sandbox trust.
+// outside the sandbox trust. nodes names the machines the daemon runs ssh to.
 var protectedConfigEntries = []string{
-	"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim",
+	"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim", "nodes",
 	"models.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md",
 	"remote-tokens.json", "keybindings.json",
 }
 
 // protectedConfigDirs are created before mounting, so an agent can't create
 // one that tau later trusts. Protected files are only covered once they exist.
-var protectedConfigDirs = []string{"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim"}
+var protectedConfigDirs = []string{"packages", "extensions", "skills", "prompts", "themes", "agents", "pi-ext-shim", "nodes"}
 
 // daemonState is the daemon's own state in tau's config directory: launch
 // receipts and running instances, which decide how instances are restored,
