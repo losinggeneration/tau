@@ -1246,15 +1246,15 @@ func TestAttachReplyAfterWaitersLeftDetaches(t *testing.T) {
 var nodeStartOps = []string{TypeListNodes, TypeWatchInstances, OperationNodeStart}
 
 // startableNode links an origin that has the fake sync function to n, which
-// lists listed, and returns a client that sees other nodes once it sees
-// every listed instance.
+// lists listed, and returns a client that sees other nodes and answers
+// trust_required once it sees every listed instance.
 func startableNode(t *testing.T, n *scriptNode, listed []Instance, opts ...RecoverableOption) (*nodeRig, *scriptLink, chan *syncCall, *Link) {
 	t.Helper()
 	syncs := make(chan *syncCall, 16)
 	r := newNodeRig(t, pipeDialer(n.serve), append([]RecoverableOption{WithProjectSync(fakeSync(syncs))}, opts...)...)
 	s := n.next(t)
 	s.list(t, listed...)
-	c := r.client(OperationInstanceNodes)
+	c := r.client(OperationInstanceNodes, OperationNodeStart)
 	for _, inst := range listed {
 		waitInstance(t, c, inst.ID, func(in *Instance) bool { return in != nil })
 	}
@@ -1438,21 +1438,20 @@ func TestNodeStartWithoutSync(t *testing.T) {
 	}
 }
 
-func TestNodeStartIDInProgressDuringSync(t *testing.T) {
-	_, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+func TestNodeStartIDInProgressUntilTheNodeAnswers(t *testing.T) {
+	const inProgress = "launch intent already in progress; check the registry"
+	r, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
 	launchID := newLaunchID()
 	mustSend(t, c, nodeStart("first", launchID, "/work/a"))
 	call := nextCall(t, syncs)
-	wantMessage(t, request(t, c, nodeStart("second", launchID, "/work/a")), "second", CodeOutcomeUnknown, "launch intent already in progress; check the registry")
+	wantMessage(t, request(t, c, nodeStart("second", launchID, "/work/a")), "second", CodeOutcomeUnknown, inProgress)
 	call.finish(SyncReport{}, nil)
 	first := s.expect(t, TypeStartInstance)
 
-	// Once relayed, the start is the node's to deduplicate.
-	mustSend(t, c, nodeStart("third", launchID, "/work/a"))
-	nextCall(t, syncs).finish(SyncReport{}, nil)
-	third := s.expect(t, TypeStartInstance)
-	if first.RequestID != launchID || third.RequestID != launchID {
-		t.Fatalf("relayed request IDs %q and %q, want %q", first.RequestID, third.RequestID, launchID)
+	wantMessage(t, request(t, c, nodeStart("third", launchID, "/work/a")), "third", CodeOutcomeUnknown, inProgress)
+	noCalls(t, syncs)
+	if n := r.count(TypeStartInstance); n > 1 {
+		t.Fatalf("origin relayed %d starts under one launch ID before the node answered", n)
 	}
 	mustSend(t, s.link, Frame{Type: TypeResponse, ID: first.ID, RequestID: launchID, Error: &Error{Code: CodeLaunchFailed, Message: "no room"}})
 	got := readFrame(t, c)
@@ -1460,9 +1459,17 @@ func TestNodeStartIDInProgressDuringSync(t *testing.T) {
 	if got.Sync == nil {
 		t.Fatal("refusal after the sync lacks the sync report")
 	}
-	inst := Instance{ID: "third", SessionID: "third-session", LinkState: LinkConnected, LaunchRequestID: launchID}
-	s.answerStart(t, third, inst)
-	wantStarted(t, readFrame(t, c), "third", inst)
+
+	// Once the node answered, the ID may be sent again.
+	mustSend(t, c, nodeStart("fourth", launchID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	fourth := s.expect(t, TypeStartInstance)
+	if fourth.RequestID != launchID {
+		t.Fatalf("relayed request ID %q, want %q", fourth.RequestID, launchID)
+	}
+	inst := Instance{ID: "fourth", SessionID: "fourth-session", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, fourth, inst)
+	wantStarted(t, readFrame(t, c), "fourth", inst)
 }
 
 func TestNodeStartSyncFailureStartsNothing(t *testing.T) {
@@ -1563,7 +1570,7 @@ func TestNodeStartLinkLostAfterRelay(t *testing.T) {
 
 func TestNodeStartOnAnOlderNode(t *testing.T) {
 	r, s, syncs, c := startableNode(t, newScriptNode("first", TypeListNodes, TypeWatchInstances), nil)
-	const old = "node n64 runs a Tau that can't start new instances for other machines; update it"
+	const old = "node n64 doesn't start new instances for other machines: its Tau is older than this one, or its daemon doesn't isolate instances"
 	wantMessage(t, request(t, c, nodeStart("new", newLaunchID(), "/work/a")), "new", CodeUnavailable, old)
 	trusted := Frame{Type: TypeStartInstance, ID: "trusted", RequestID: newLaunchID(), CWD: "/work/a", Node: "n64", SessionID: uuid.NewString(), Trust: TrustYes}
 	wantMessage(t, request(t, c, trusted), "trusted", CodeUnavailable, old)
@@ -1664,5 +1671,257 @@ func TestNodeStartRespectsTheSyncLimit(t *testing.T) {
 	}
 	if n := r.count(TypeStartInstance); n != 0 {
 		t.Fatalf("origin relayed %d starts past the sync limit", n)
+	}
+}
+
+// startableOrigin is startableNode with nothing listed that also returns
+// the origin's coordinator.
+func startableOrigin(t *testing.T, n *scriptNode) (*nodeRig, *scriptLink, chan *syncCall, *Link, *coordinator) {
+	t.Helper()
+	coordinators := make(chan *coordinator, 1)
+	r, s, syncs, c := startableNode(t, n, nil, func(co *coordinator) { coordinators <- co })
+	return r, s, syncs, c, <-coordinators
+}
+
+// wantNothingHeld fails unless co's project gate is empty and no launch
+// request ID is in progress.
+func wantNothingHeld(t *testing.T, co *coordinator) {
+	t.Helper()
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	if len(co.gate.dirs) != 0 || co.gate.syncs != 0 || len(co.startingIDs) != 0 {
+		t.Fatalf("gate holds %v with %d syncs and launch IDs %v in progress, want nothing", co.gate.dirs, co.gate.syncs, co.startingIDs)
+	}
+}
+
+// pendingClient returns the origin's client with a request id in flight.
+func pendingClient(t *testing.T, co *coordinator, id string) *client {
+	t.Helper()
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	for _, c := range co.clients {
+		if _, ok := c.pending[id]; ok {
+			return c
+		}
+	}
+	t.Fatalf("no client has %s in flight", id)
+	return nil
+}
+
+func TestNodeStartDeclinesTrustForAClientThatCantAnswer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ops   []string
+		hello []string
+		trust string
+	}{
+		"without the opt-in, to a node that reads trust": {ops: nodeStartOps, hello: []string{OperationInstanceNodes}, trust: TrustNo},
+		"without the opt-in, to an older node":           {ops: []string{TypeListNodes, TypeWatchInstances}, hello: []string{OperationInstanceNodes}},
+		"with the opt-in":                                {ops: nodeStartOps, hello: []string{OperationInstanceNodes, OperationNodeStart}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, s, syncs, _ := startableNode(t, newScriptNode("first", tc.ops...), nil)
+			c := r.client(tc.hello...)
+			resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: "/work/a", Node: "n64", SessionID: uuid.NewString()}
+			mustSend(t, c, resume)
+			start := s.expect(t, TypeStartInstance)
+			if start.Trust != tc.trust || start.RequestID != resume.RequestID {
+				t.Fatalf("relayed start = %+v, want trust %q under %s", start, tc.trust, resume.RequestID)
+			}
+			noCalls(t, syncs)
+		})
+	}
+}
+
+func TestNodeStartBehindAnotherJoinsItsInstance(t *testing.T) {
+	_, s, syncs, c, origin := startableOrigin(t, newScriptNode("first", nodeStartOps...))
+	firstID := newLaunchID()
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 5}
+	mustSend(t, c, nodeStart("first", firstID, "/work/a"))
+	nextCall(t, syncs).finish(report, nil)
+	first := s.expect(t, TypeStartInstance)
+
+	secondID := newLaunchID()
+	mustSend(t, c, nodeStart("second", secondID, "/work/a"))
+	noneWithin(t, syncs, "push while the start ahead launches")
+	inst := Instance{ID: "first", SessionID: "first-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: firstID}
+	s.answerStart(t, first, inst)
+	got := readFrame(t, c)
+	wantStarted(t, got, "first", inst)
+	wantReport(t, got, report)
+
+	second := s.expect(t, TypeStartInstance)
+	if second.RequestID != secondID || second.CWD != "/work/a" {
+		t.Fatalf("relayed start = %+v, want /work/a under %s", second, secondID)
+	}
+	noCalls(t, syncs)
+	s.answerStart(t, second, inst)
+	got = readFrame(t, c)
+	wantStarted(t, got, "second", inst)
+	if got.Sync != nil {
+		t.Fatalf("joining start reports sync %+v", got.Sync)
+	}
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeStartBehindARefusedStartPushes(t *testing.T) {
+	_, s, syncs, c, origin := startableOrigin(t, newScriptNode("first", nodeStartOps...))
+	firstID := newLaunchID()
+	mustSend(t, c, nodeStart("first", firstID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	first := s.expect(t, TypeStartInstance)
+
+	mustSend(t, c, nodeStart("second", newLaunchID(), "/work/a"))
+	noneWithin(t, syncs, "push while the start ahead launches")
+	refusal := Error{Code: CodeTrustRequired, Message: "/work/a holds project settings or extensions that this machine hasn't been told to trust"}
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: first.ID, RequestID: firstID, Error: &refusal})
+	wantMessage(t, readFrame(t, c), "first", refusal.Code, refusal.Message)
+
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 6}
+	nextCall(t, syncs).finish(report, nil)
+	second := s.expect(t, TypeStartInstance)
+	inst := Instance{ID: "second", SessionID: "second-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: second.RequestID}
+	s.answerStart(t, second, inst)
+	got := readFrame(t, c)
+	wantStarted(t, got, "second", inst)
+	wantReport(t, got, report)
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeStartHoldsTheDirectoryUntilTheNodeAnswers(t *testing.T) {
+	for name, end := range map[string]func(t *testing.T, r *nodeRig, n *scriptNode, s *scriptLink, c *Link, start Frame){
+		"answered": func(t *testing.T, _ *nodeRig, _ *scriptNode, s *scriptLink, c *Link, start Frame) {
+			inst := Instance{ID: "started", SessionID: "started-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: start.RequestID}
+			s.answerStart(t, start, inst)
+			wantStarted(t, readFrame(t, c), "start", inst)
+		},
+		"link lost": func(t *testing.T, r *nodeRig, n *scriptNode, _ *scriptLink, c *Link, _ Frame) {
+			r.cut()
+			wantError(t, readFrame(t, c), "start", CodeOutcomeUnknown)
+			r.refuse.Store(false)
+			n.next(t).list(t)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newScriptNode("first", nodeStartOps...)
+			r, s, syncs, c, origin := startableOrigin(t, n)
+			mustSend(t, c, nodeStart("start", newLaunchID(), "/work/a"))
+			nextCall(t, syncs).finish(SyncReport{}, nil)
+			start := s.expect(t, TypeStartInstance)
+			other := r.client()
+			wantMessage(t, request(t, other, syncFrame("held", "n64", SyncPush, "/work/a")), "held", CodeBusy, "this directory is already syncing with the node")
+
+			end(t, r, n, s, c, start)
+			wantNothingHeld(t, origin)
+			id, call := syncAccepted(t, other, syncs, "/work/a")
+			call.finish(SyncReport{}, nil)
+			wantSync(t, readFrame(t, other), id)
+		})
+	}
+}
+
+// departedStart relays a start in /work/a for a client that then leaves,
+// and queues a second start in /work/a on c behind it. It returns the
+// relayed start.
+func departedStart(t *testing.T, r *nodeRig, s *scriptLink, syncs chan *syncCall, c *Link, origin *coordinator) Frame {
+	t.Helper()
+	leaving := r.client(OperationInstanceNodes, OperationNodeStart)
+	mustSend(t, leaving, nodeStart("leaving", newLaunchID(), "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	start := s.expect(t, TypeStartInstance)
+	departed := pendingClient(t, origin, "leaving")
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitContextDone(t, departed.ctx, "departed client")
+
+	mustSend(t, c, nodeStart("behind", newLaunchID(), "/work/a"))
+	noneWithin(t, syncs, "push while the departed client's start launches")
+	return start
+}
+
+func TestNodeStartOfADepartedClientIsReleasedWhenAnswered(t *testing.T) {
+	r, s, syncs, c, origin := startableOrigin(t, newScriptNode("first", nodeStartOps...))
+	start := departedStart(t, r, s, syncs, c, origin)
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: start.ID, RequestID: start.RequestID, Error: &Error{Code: CodeLaunchFailed, Message: "no room"}})
+
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	behind := s.expect(t, TypeStartInstance)
+	inst := Instance{ID: "behind", SessionID: "behind-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: behind.RequestID}
+	s.answerStart(t, behind, inst)
+	wantStarted(t, readFrame(t, c), "behind", inst)
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeStartOfADepartedClientIsReleasedWhenTheLinkIsLost(t *testing.T) {
+	r, s, syncs, c, origin := startableOrigin(t, newScriptNode("first", nodeStartOps...))
+	departedStart(t, r, s, syncs, c, origin)
+	r.cut()
+
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	wantMessage(t, readFrame(t, c), "behind", CodeUnavailable, "node n64 became unreachable after the sync; nothing was started")
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeStartRetryAfterALostLinkIsRelayedWithoutAPush(t *testing.T) {
+	for name, relist := range map[string]func(t *testing.T, s *scriptLink, c *Link){
+		"listing without the instance": func(t *testing.T, s *scriptLink, _ *Link) { s.list(t) },
+		"listing not yet arrived": func(t *testing.T, s *scriptLink, c *Link) {
+			s.expect(t, TypeWatchInstances)
+			wantMessage(t, request(t, c, nodeStart("other", newLaunchID(), "/work/a")), "other", CodeUnavailable, "node n64's instances aren't listed yet; try again in a moment")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newScriptNode("first", nodeStartOps...)
+			r, s, syncs, c, origin := startableOrigin(t, n)
+			launchID := newLaunchID()
+			mustSend(t, c, nodeStart("start", launchID, "/work/a"))
+			nextCall(t, syncs).finish(SyncReport{}, nil)
+			s.expect(t, TypeStartInstance)
+			r.cut()
+			wantError(t, readFrame(t, c), "start", CodeOutcomeUnknown)
+			r.refuse.Store(false)
+			s = n.next(t)
+			relist(t, s, c)
+
+			mustSend(t, c, nodeStart("retry", launchID, "/work/a"))
+			retry := s.expect(t, TypeStartInstance)
+			if retry.RequestID != launchID || retry.CWD != "/work/a" {
+				t.Fatalf("relayed retry = %+v, want /work/a under %s", retry, launchID)
+			}
+			noCalls(t, syncs)
+			inst := Instance{ID: "started", SessionID: "started-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
+			s.answerStart(t, retry, inst)
+			got := readFrame(t, c)
+			wantStarted(t, got, "retry", inst)
+			if got.Sync != nil {
+				t.Fatalf("retry reports sync %+v", got.Sync)
+			}
+			origin.mu.Lock()
+			lost := slices.Clone(origin.lostStarts)
+			origin.mu.Unlock()
+			if len(lost) != 0 {
+				t.Fatalf("lost starts after the node answered = %+v, want none", lost)
+			}
+			wantNothingHeld(t, origin)
+		})
+	}
+}
+
+func TestLostStartsAreBounded(t *testing.T) {
+	co := &coordinator{}
+	for i := range maxLostStarts + 1 {
+		co.rememberLostStart("n64", fmt.Sprintf("launch-%d", i))
+	}
+	co.rememberLostStart("pi", "launch-pi")
+	if len(co.lostStarts) != maxLostStarts {
+		t.Fatalf("%d lost starts remembered, want %d", len(co.lostStarts), maxLostStarts)
+	}
+	newest := fmt.Sprintf("launch-%d", maxLostStarts)
+	if co.startLost("n64", "launch-0") || co.startLost("n64", "launch-1") || !co.startLost("n64", newest) || !co.startLost("pi", "launch-pi") || co.startLost("pi", newest) {
+		t.Fatalf("lost starts = %+v, want the newest %d", co.lostStarts, maxLostStarts)
+	}
+	co.forgetNodeLocked("n64")
+	if want := []lostStart{{node: "pi", launchID: "launch-pi"}}; !slices.Equal(co.lostStarts, want) {
+		t.Fatalf("lost starts after forgetting n64 = %+v, want %+v", co.lostStarts, want)
 	}
 }

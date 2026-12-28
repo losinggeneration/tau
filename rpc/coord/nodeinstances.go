@@ -32,9 +32,21 @@ var errNodeUnanswered = errors.New("node stopped answering requests")
 // node again. Tests shorten it.
 var remoteRegisterGrace = 15 * time.Second
 
+// maxLostStarts bounds the launch request IDs remembered from starts whose
+// link was lost before the node answered.
+const maxLostStarts = 64
+
 // peerHelloOperations are the opt-ins a link to a node sends, so the node's
-// summaries carry everything a local client may ask for.
-var peerHelloOperations = []string{OperationInstancePrompts, OperationInstanceNames, OperationInstanceBuild, OperationInstanceRename}
+// summaries carry everything a local client may ask for and the node may
+// refuse a start with trust_required.
+var peerHelloOperations = []string{OperationInstancePrompts, OperationInstanceNames, OperationInstanceBuild, OperationInstanceRename, OperationNodeStart}
+
+// lostStart is a start_instance relayed to node whose link was lost before
+// the node answered.
+type lostStart struct {
+	node     string
+	launchID string
+}
 
 // instanceRoute is a node's long-lived link while it carries instance
 // traffic. name, link, generation, nodeStart and done never change once the
@@ -78,6 +90,12 @@ type nodeRequest struct {
 	// sync reports the push that preceded a start_instance. Every reply to
 	// the start carries it.
 	sync *SyncReport
+	// launchID is a start_instance's launch request ID.
+	launchID string
+	// gateKey is the project gate entry a start that pushed holds, together
+	// with launchID in startingIDs, until the node answers it or the link is
+	// lost.
+	gateKey string
 }
 
 // nodeWaiter is a client's request that a node's reply answers.
@@ -220,6 +238,7 @@ func (co *coordinator) forgetNode(name string) {
 
 func (co *coordinator) forgetNodeLocked(name string) {
 	delete(co.nodeGenerations, name)
+	co.lostStarts = slices.DeleteFunc(co.lostStarts, func(l lostStart) bool { return l.node == name })
 	gone := &Error{Code: CodeNotFound, Message: fmt.Sprintf("node %s is no longer configured", name)}
 	for id, ri := range co.remotes {
 		if ri.node == name {
@@ -249,9 +268,47 @@ func (co *coordinator) closeRouteLocked(r *instanceRoute) bool {
 				send(w.client.link, Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: rq.instanceID, Error: e, Sync: rq.sync})
 			}
 		}
+		if rq.kind == TypeStartInstance && rq.launchID != "" {
+			co.rememberLostStart(r.name, rq.launchID)
+		}
+		co.releaseStart(rq)
 	}
 	clear(r.requests)
 	return true
+}
+
+// releaseStart ends what a start that pushed held until its node answered
+// or its link was lost. It does nothing for any other request, or a second
+// time.
+func (co *coordinator) releaseStart(rq *nodeRequest) {
+	if rq.gateKey == "" {
+		return
+	}
+	co.gate.endSync(rq.gateKey)
+	delete(co.startingIDs, rq.launchID)
+	rq.gateKey = ""
+}
+
+// rememberLostStart records that the start under launchID relayed to node
+// lost its link before the node answered, dropping the oldest record when
+// full.
+func (co *coordinator) rememberLostStart(node, launchID string) {
+	co.forgetLostStart(node, launchID)
+	if len(co.lostStarts) >= maxLostStarts {
+		co.lostStarts = slices.Delete(co.lostStarts, 0, 1)
+	}
+	co.lostStarts = append(co.lostStarts, lostStart{node: node, launchID: launchID})
+}
+
+func (co *coordinator) forgetLostStart(node, launchID string) {
+	want := lostStart{node: node, launchID: launchID}
+	co.lostStarts = slices.DeleteFunc(co.lostStarts, func(l lostStart) bool { return l == want })
+}
+
+// startLost reports whether a start under launchID relayed to node lost its
+// link before the node answered.
+func (co *coordinator) startLost(node, launchID string) bool {
+	return slices.Contains(co.lostStarts, lostStart{node: node, launchID: launchID})
 }
 
 // takeWaiter ends w's request, which waited on routeID, and reports whether
@@ -742,7 +799,11 @@ func (co *coordinator) sendToNode(c *client, f Frame, r *instanceRoute, out Fram
 		}
 		return refuse(code, failure)
 	}
-	r.requests[out.ID] = &nodeRequest{kind: out.Type, instanceID: f.InstanceID, waiters: []nodeWaiter{{client: c, id: f.ID, requestID: f.RequestID}}, sync: report}
+	rq := &nodeRequest{kind: out.Type, instanceID: f.InstanceID, waiters: []nodeWaiter{{client: c, id: f.ID, requestID: f.RequestID}}, sync: report}
+	if out.Type == TypeStartInstance {
+		rq.launchID = out.RequestID
+	}
+	r.requests[out.ID] = rq
 	c.pending[f.ID] = pendingRef{instanceID: f.InstanceID, routeID: out.ID, node: r.name}
 	return out.ID
 }
@@ -764,10 +825,11 @@ func (co *coordinator) nodeRouteFor(c *client, name string) (*instanceRoute, *Er
 }
 
 // startOnNode serves c's start_instance for the node it names. Unless the
-// start resumes a saved session, asks for no_sync, or joins an instance
-// already in the directory, it first pushes the project to the node. The
-// node reconciles a retry under the same launch request ID, so once the
-// start is relayed nothing about the launch is recorded here.
+// start resumes a saved session, asks for no_sync, joins an instance
+// already in the directory, or retries a start whose link was lost after
+// the relay, it first pushes the project to the node. A start that pushes
+// keeps its launch request ID in progress until the node answers it; the
+// node reconciles any other retry under the same ID against its receipt.
 func (co *coordinator) startOnNode(c *client, f Frame) {
 	if f.Type == TypeStartUnsafeInstance {
 		replyError(c, f, CodeUnauthorized, "an instance outside the sandbox can't be started on another node")
@@ -800,7 +862,13 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 			replyError(c, f, CodeInvalidFrame, "clean absolute project directory required")
 			return
 		}
-		peer, _, _ = co.peers.lookup(f.Node)
+		var configured bool
+		peer, _, configured = co.peers.lookup(f.Node)
+		if !configured {
+			e = nodeNotFound()
+			replyError(c, f, e.Code, e.Message)
+			return
+		}
 		if co.nodeDir != nil {
 			target = co.nodeDir(peer, f.CWD)
 		}
@@ -813,8 +881,19 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 		replyError(c, f, CodeOutcomeUnknown, "launch intent already in progress; check the registry")
 		return
 	}
-	if !syncs || co.joinsNodeInstance(f.Node, target, f.RequestID) {
-		co.relayToNode(c, f, r, nodeStartFrame(f, target), "start_instance not delivered")
+	if !syncs || co.startLost(f.Node, f.RequestID) {
+		co.relayToNode(c, f, r, nodeStartFrame(c, r, f, target), "start_instance not delivered")
+		return
+	}
+	// Without the node's listing, a start that should join can't be told
+	// from one that needs a push.
+	if !r.listed {
+		e = instancesNotListed(f.Node)
+		replyError(c, f, e.Code, e.Message)
+		return
+	}
+	if co.joinsNodeInstance(f.Node, target, f.RequestID) {
+		co.relayToNode(c, f, r, nodeStartFrame(c, r, f, target), "start_instance not delivered")
 		return
 	}
 	if e = admit(c, f.ID); e != nil {
@@ -827,14 +906,23 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 	co.wg.Go(func() { co.syncAndStart(c, f, target, req) })
 }
 
-// nodeStartFrame is the start_instance relayed to a node for c's start f in
-// the node's directory target.
-func nodeStartFrame(f Frame, target string) Frame {
-	return Frame{Type: TypeStartInstance, RequestID: f.RequestID, CWD: target, SessionID: f.SessionID, Name: f.Name, Trust: f.Trust}
+// nodeStartFrame is the start_instance relayed to r's node for c's start f
+// in the node's directory target. When c can't answer trust_required and
+// the node reads trust, the start declines trust, so the node never asks.
+func nodeStartFrame(c *client, r *instanceRoute, f Frame, target string) Frame {
+	trust := f.Trust
+	if trust == "" && !c.answersTrust && r.nodeStart {
+		trust = TrustNo
+	}
+	return Frame{Type: TypeStartInstance, RequestID: f.RequestID, CWD: target, SessionID: f.SessionID, Name: f.Name, Trust: trust}
 }
 
 func cannotStartNew(name string) *Error {
-	return &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s runs a Tau that can't start new instances for other machines; update it", name))}
+	return &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s doesn't start new instances for other machines: its Tau is older than this one, or its daemon doesn't isolate instances", name))}
+}
+
+func instancesNotListed(name string) *Error {
+	return &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s's instances aren't listed yet; try again in a moment", name))}
 }
 
 // nodeClockRefusal says why the node named name would refuse a launch
@@ -901,23 +989,34 @@ func pathWithin(path, dir string) bool {
 }
 
 // syncAndStart pushes c's project to the node under the project gate, as a
-// remote command's sync does, then relays the start f. The start counts as
-// in progress until the sync ends; afterwards the node deduplicates it.
+// remote command's sync does, then relays the start f. The start keeps its
+// gate entry and its launch request ID in progress until the node answers
+// it or the link is lost, so a start waiting behind it in the directory
+// can join the instance it starts. A start that joins an instance by the
+// time it gets through the gate is relayed without a push.
 func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncRequest) {
 	key := gateKey(f.Node, f.CWD)
-	var refused *Error
+	var (
+		refused *Error
+		joined  bool
+	)
 	waitErr := co.awaitGate(c.ctx, func() bool {
 		if s := co.gate.state(key); s.syncing || s.commands > 0 {
 			return false
 		}
-		if co.gate.syncs >= maxSyncs {
+		switch r := co.nodeRoutes[f.Node]; {
+		case r != nil && !r.listed:
+			refused = instancesNotListed(f.Node)
+		case co.joinsNodeInstance(f.Node, target, f.RequestID):
+			joined = true
+		case co.gate.syncs >= maxSyncs:
 			refused = syncLimitError()
-			return true
+		default:
+			co.gate.startSync(key)
 		}
-		co.gate.startSync(key)
 		return true
 	})
-	entered := waitErr == nil && refused == nil
+	entered := waitErr == nil && refused == nil && !joined
 	var (
 		report *SyncReport
 		e      = refused
@@ -930,13 +1029,16 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 
 	co.mu.Lock()
 	defer co.mu.Unlock()
-	if entered {
-		co.gate.endSync(key)
+	release := func() {
+		if entered {
+			co.gate.endSync(key)
+		}
+		delete(co.startingIDs, f.RequestID)
 	}
-	delete(co.startingIDs, f.RequestID)
 	// dropClient clears pending, so a client that left gets no reply and
 	// nothing is started for it.
 	if _, waiting := c.pending[f.ID]; !waiting {
+		release()
 		return
 	}
 	if waitErr != nil {
@@ -945,15 +1047,23 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 	if e == nil {
 		r, lost := co.nodeRouteFor(c, f.Node)
 		switch {
-		case lost != nil:
+		case lost != nil && entered:
 			e = &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s became unreachable after the sync; nothing was started", f.Node))}
+		case lost != nil:
+			e = lost
 		case !r.nodeStart:
 			e = cannotStartNew(f.Node)
 		default:
-			co.sendToNode(c, f, r, nodeStartFrame(f, target), "start_instance not delivered", report)
+			routeID := co.sendToNode(c, f, r, nodeStartFrame(c, r, f, target), "start_instance not delivered", report)
+			if routeID != "" && entered {
+				r.requests[routeID].gateKey = key
+				return
+			}
+			release()
 			return
 		}
 	}
+	release()
 	delete(c.pending, f.ID)
 	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e, Sync: report})
 }
@@ -961,7 +1071,8 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 // started answers the start_instance that routeID sent, adding the
 // instance unless the node's update already did. An instance this
 // coordinator can't track is refused: a client attaching by its ID could
-// reach a different worker.
+// reach a different worker. The start's gate entry is released only once
+// the instance is added, so the next start in the directory joins it.
 func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest, f Frame) {
 	var ri *remoteInstance
 	reply := Frame{InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error, Sync: rq.sync}
@@ -989,6 +1100,8 @@ func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest
 		}
 		send(w.client.link, out)
 	}
+	co.forgetLostStart(r.name, rq.launchID)
+	co.releaseStart(rq)
 }
 
 // listSessionsOnNode relays c's list_sessions to the node it names.

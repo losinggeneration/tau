@@ -2332,7 +2332,11 @@ func TestNodeStartAdvertising(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = link.Close() })
+	t.Cleanup(func() {
+		if closeErr := link.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Error(closeErr)
+		}
+	})
 	if !slices.Contains(optedIn.Operations, OperationNodeStart) {
 		t.Fatalf("welcome with the opt-in and nodes lacks %s: %q", OperationNodeStart, optedIn.Operations)
 	}
@@ -2372,6 +2376,16 @@ func (f *fakeTrust) calls() (checked, granted []string) {
 	return slices.Clone(f.checked), slices.Clone(f.granted)
 }
 
+// dialTrustingPeer connects a peer whose hello says it can answer
+// trust_required.
+func dialTrustingPeer(t *testing.T, h *harness) *peerConn {
+	t.Helper()
+	link := dialWith(t, h, Frame{Role: RolePeer, Operations: []string{OperationNodeStart}})
+	p := &peerConn{t: t, link: link, frames: make(chan Frame, 1024)}
+	go p.read()
+	return p
+}
+
 func resolvedDir(t *testing.T, dir string) string {
 	t.Helper()
 	resolved, err := filepath.EvalSymlinks(dir)
@@ -2406,7 +2420,7 @@ func TestPeerStartSettlesProjectTrust(t *testing.T) {
 			ft := &fakeTrust{undecided: tc.undecided, undecidedErr: tc.undecidedErr, grantErr: tc.grantErr}
 			h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
 			dir := resolvedDir(t, h.cwd)
-			got := dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd, Trust: tc.answer})
+			got := dialTrustingPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd, Trust: tc.answer})
 			if tc.code == "" {
 				if got.Error != nil || got.Instance == nil {
 					t.Fatalf("start = %+v (error %v), want a launch", got, got.Error)
@@ -2435,7 +2449,7 @@ func TestPeerTrustRefusalLeavesNoReceipt(t *testing.T) {
 	h := newRecoverableHarness(t)
 	ft := &fakeTrust{undecided: true}
 	h.run(WithIsolatedInstances(), WithProjectTrust(ft.trust()))
-	p := dialPeer(t, &harness{t: t, path: h.path})
+	p := dialTrustingPeer(t, &harness{t: t, path: h.path})
 	start := Frame{Type: TypeStartInstance, ID: "start", RequestID: launchIDAt(time.Now().Add(time.Second)), CWD: h.cwd}
 	wantError(t, p.request(start), "start", CodeTrustRequired)
 	noneWithin(t, h.launches, "launch")
@@ -2451,6 +2465,29 @@ func TestPeerTrustRefusalLeavesNoReceipt(t *testing.T) {
 	if _, granted := ft.calls(); !slices.Equal(granted, []string{resolvedDir(t, h.cwd)}) {
 		t.Fatalf("trust granted for %q, want once for the project", granted)
 	}
+}
+
+func TestPeerThatCantAnswerTrustIsNeverAsked(t *testing.T) {
+	launches := make(chan LaunchRequest, 2)
+	ft := &fakeTrust{undecided: true}
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	older := dialPeer(t, h)
+	for _, f := range []Frame{
+		{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd},
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString()},
+	} {
+		if got := older.request(f); got.Error != nil || got.Instance == nil {
+			t.Fatalf("%s from a peer that can't answer trust = %+v (error %v), want a launch", f.ID, got, got.Error)
+		}
+		<-launches
+	}
+	if _, granted := ft.calls(); len(granted) != 0 {
+		t.Fatalf("trust granted for %q, want none", granted)
+	}
+
+	current := dialTrustingPeer(t, h)
+	wantError(t, current.request(Frame{Type: TypeStartInstance, ID: "asked", RequestID: newLaunchID(), CWD: h.cwd}), "asked", CodeTrustRequired)
+	noneWithin(t, launches, "launch")
 }
 
 func TestLocalStartSkipsProjectTrust(t *testing.T) {

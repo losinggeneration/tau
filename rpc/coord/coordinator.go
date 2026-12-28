@@ -168,6 +168,10 @@ type coordinator struct {
 	// nodeGenerations is each node coordinator's generation as of its last
 	// listing, by node name. It outlives the node's links.
 	nodeGenerations map[string]string
+	// lostStarts holds, oldest first, the starts relayed to a node whose link
+	// was lost before the node answered. A retry of one is relayed without a
+	// push, for the node to reconcile against its receipt.
+	lostStarts []lostStart
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
@@ -193,6 +197,9 @@ type client struct {
 	// instanceNodes marks a local client that asked to see instances on
 	// other nodes.
 	instanceNodes bool
+	// answersTrust marks a client or peer whose hello listed start_on_node:
+	// it can answer a trust_required refusal.
+	answersTrust bool
 	// commands holds the commands a peer runs here, by request ID.
 	commands map[string]*peerCommand
 	// lastHeard is when a frame from a peer was last read, in Unix
@@ -541,6 +548,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		instanceBuild:   slices.Contains(hello.Operations, OperationInstanceBuild),
 		replacements:    !peer && slices.Contains(hello.Operations, OperationInstanceReplacement),
 		instanceNodes:   !peer && slices.Contains(hello.Operations, OperationInstanceNodes),
+		answersTrust:    slices.Contains(hello.Operations, OperationNodeStart),
 	}
 	co.clients[c.id] = c
 	if peer {
@@ -1525,7 +1533,12 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		cwd, err = co.projectDir(f.CWD)
 	}
 	if receiptErr == nil && err == nil && c.peer {
-		refusal = co.settleTrust(cwd, f.Trust)
+		answer := f.Trust
+		// A peer that can't answer trust_required is never refused with it.
+		if answer == "" && !c.answersTrust {
+			answer = TrustNo
+		}
+		refusal = co.settleTrust(cwd, answer)
 	}
 	reply := Frame{ID: requestID, RequestID: f.RequestID}
 

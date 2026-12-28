@@ -109,7 +109,9 @@ const OperationInstanceNodes = "instance_nodes"
 // coordinator sends it to a client that opted into instance_nodes: it reads
 // no_sync and trust on a start_instance that names a node and answers with
 // the sync report. A node sends it to a peer: it starts new instances for
-// the peer and reads trust.
+// the peer and reads trust. In a hello, from a client or a peer, it says the
+// sender can answer trust_required; a start from a sender without it that
+// carries no trust is launched as if it had answered TrustNo.
 const OperationNodeStart = "start_on_node"
 
 // Answers to a trust_required refusal.
@@ -203,7 +205,8 @@ const (
 	CodeCommandFailed = "command_failed"
 	// CodeTrustRequired refuses a start on another node whose project holds
 	// resources that need a trust decision that machine hasn't made. Nothing
-	// was launched. Send the start again with trust set.
+	// was launched. Send the start again with trust set. Only a client or
+	// peer whose hello listed start_on_node is ever refused with it.
 	CodeTrustRequired = "trust_required"
 )
 
