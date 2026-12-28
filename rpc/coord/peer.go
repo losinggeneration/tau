@@ -279,6 +279,17 @@ func (m *peerManager) snapshot() []Node {
 	return nodes
 }
 
+// lookup returns the configured node named name and its current status.
+func (m *peerManager) lookup(name string) (Peer, Node, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.links[name]
+	if l == nil {
+		return Peer{}, Node{}, false
+	}
+	return l.peer, l.node, true
+}
+
 // runPeer links to one node until ctx ends, redialing with capped,
 // jittered exponential backoff. The node starts as connecting and, while
 // redialing, keeps its last failure until a session connects or fails

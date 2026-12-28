@@ -420,6 +420,23 @@ func TestPeerReportsConnectedTarget(t *testing.T) {
 	}
 }
 
+func TestPeerLookup(t *testing.T) {
+	want := Peer{Name: "remote", Destination: "remote.example", Command: "tau"}
+	m, _ := startPeers(t, testPeerTiming(), pipeDialer(nodeTarget(Node{NodeID: "target", Git: true, Local: true}, new(atomic.Bool))), want)
+	waitPeer(t, m, inState(NodeConnected))
+
+	peer, node, ok := m.lookup("remote")
+	if !ok || peer != want {
+		t.Fatalf("lookup(remote) = %+v, %v; want %+v", peer, ok, want)
+	}
+	if node.Name != "remote" || node.NodeID != "target" || node.State != NodeConnected || !node.Git || node.Local {
+		t.Fatalf("lookup(remote) status = %+v", node)
+	}
+	if peer, node, ok := m.lookup("missing"); ok || peer != (Peer{}) || node != (Node{}) {
+		t.Fatalf("lookup(missing) = %+v, %+v, %v; want nothing", peer, node, ok)
+	}
+}
+
 func TestPeerDialErrorSetsState(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err    error

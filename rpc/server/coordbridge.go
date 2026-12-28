@@ -307,6 +307,8 @@ type browserFrame struct {
 	InstanceID string          `json:"instance_id"`
 	CWD        string          `json:"cwd"`
 	Command    json.RawMessage `json:"command"`
+	Node       string          `json:"node"`
+	Action     string          `json:"action"`
 }
 
 // parseBrowserFrame turns one browser message into a client operation. On
@@ -316,7 +318,7 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return coord.Frame{}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "message must be one JSON object"}
 	}
-	if len(in.ID) > maxBrowserIDBytes || len(in.InstanceID) > maxBrowserIDBytes {
+	if len(in.ID) > maxBrowserIDBytes || len(in.InstanceID) > maxBrowserIDBytes || len(in.Node) > maxBrowserIDBytes || len(in.Action) > maxBrowserIDBytes {
 		return coord.Frame{}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "identifier exceeds limit"}
 	}
 	if in.RequestID != "" && !coord.ValidOperationRequestID(in.Type, in.RequestID) {
@@ -324,7 +326,7 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	}
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {
-	case coord.TypeListInstances, coord.TypeListNodes, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
+	case coord.TypeListInstances, coord.TypeListNodes, coord.TypeSyncProject, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
 		coord.TypeDetach, coord.TypeCommand, coord.TypeStopInstance:
 	default:
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "unsupported client operation"}
@@ -333,6 +335,9 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "cwd exceeds limit"}
 	}
 	f.CWD, f.Command = in.CWD, in.Command
+	if in.Type == coord.TypeSyncProject {
+		f.Node, f.Action = in.Node, in.Action
+	}
 	return f, nil
 }
 

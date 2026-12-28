@@ -120,6 +120,9 @@ type coordinator struct {
 	peerTiming peerTiming
 	peers      *peerManager
 
+	projectSync ProjectSyncFunc
+	syncTimeout time.Duration
+
 	buildMu          sync.Mutex
 	mu               sync.Mutex
 	launchBuild      string
@@ -129,6 +132,8 @@ type coordinator struct {
 	startingIDs      map[string]struct{}
 	startingSessions map[string]struct{}
 	restarts         map[string]restartWatch // by session ID
+	// syncing holds the node and directory of each running sync.
+	syncing map[string]struct{}
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
@@ -138,6 +143,9 @@ type client struct {
 	id       string
 	identity string
 	link     *Link
+	// ctx ends when the client is dropped or the coordinator stops.
+	ctx    context.Context
+	cancel context.CancelFunc
 	// peer marks another node's coordinator.
 	peer            bool
 	pending         map[string]pendingRef
@@ -309,6 +317,8 @@ func runWithReceipts(ctx context.Context, path string, launch LaunchFunc, timeou
 		startingIDs:      make(map[string]struct{}),
 		startingSessions: make(map[string]struct{}),
 		restarts:         make(map[string]restartWatch),
+		syncing:          make(map[string]struct{}),
+		syncTimeout:      syncTimeout,
 		directoryReads:   make(chan struct{}, maxDirectoryReads),
 		peerTiming:       defaultPeerTiming(),
 	}
@@ -438,10 +448,13 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		reject(link, &Error{Code: CodeLimitExceeded, Message: "too many clients"})
 		return
 	}
+	ctx, cancel := context.WithCancel(co.ctx)
 	c := &client{
 		id:              uuid.NewString(),
 		identity:        identity,
 		link:            link,
+		ctx:             ctx,
+		cancel:          cancel,
 		peer:            hello.Role == RolePeer,
 		pending:         make(map[string]pendingRef),
 		subs:            make(map[string]struct{}),
@@ -468,6 +481,9 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 	if co.localNode != nil {
 		ops = append(ops, TypeListNodes)
 	}
+	if !c.peer && co.projectSync != nil && co.peers != nil {
+		ops = append(ops, TypeSyncProject)
+	}
 	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})
 	co.mu.Unlock()
 	defer co.dropClient(c)
@@ -491,6 +507,10 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		}
 		if f.Type == TypeListNodes {
 			co.listNodes(c, f)
+			continue
+		}
+		if f.Type == TypeSyncProject {
+			co.syncProject(c, f)
 			continue
 		}
 		if c.instanceBuild && (f.Type == TypeListInstances || f.Type == TypeWatchInstances) {
@@ -636,6 +656,7 @@ func (co *coordinator) evictExited() bool {
 func (co *coordinator) dropClient(c *client) {
 	co.mu.Lock()
 	defer co.mu.Unlock()
+	c.cancel()
 	delete(co.clients, c.id)
 	for _, ref := range c.pending {
 		if w := co.workers[ref.instanceID]; w != nil && ref.routeID != "" {

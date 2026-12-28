@@ -683,6 +683,72 @@ func TestCoordinatedBridgeRelaysListNodes(t *testing.T) {
 	}
 }
 
+func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
+	requests := make(chan coord.Frame, 4)
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 2, Bytes: 64, Dropped: []string{"old"}}}, DurationMS: 30}
+	h := startRelayWith(t, func(h *relayHarness) {
+		h.bridge.dial = func(context.Context, string, coord.Frame) (*coord.Link, coord.Frame, error) {
+			local, remote := net.Pipe()
+			go func() {
+				srv := coord.NewLink(remote)
+				defer func() { _ = srv.Close() }()
+				for {
+					f, err := srv.Read()
+					if err != nil {
+						return
+					}
+					select {
+					case requests <- f:
+					default:
+					}
+					if err := srv.Send(coord.Frame{Type: coord.TypeResponse, ID: f.ID, Sync: &report}); err != nil {
+						return
+					}
+				}
+			}()
+			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{coord.TypeListNodes, coord.TypeSyncProject}}
+			return coord.NewLink(local), welcome, nil
+		}
+	})
+	conn := h.dial(t, websocket.DefaultDialer, http.Header{"Authorization": {"Bearer " + h.static}})
+	welcome, _ := relayRead(t, conn)
+	if ops, _ := welcome["operations"].([]any); !slices.Contains(ops, any(coord.TypeSyncProject)) {
+		t.Fatalf("bridged welcome = %v, want %s advertised", welcome, coord.TypeSyncProject)
+	}
+
+	relaySend(t, conn, `{"type":"sync_project","id":"sync","node":"n64","action":"push","cwd":"/work/a","session_id":"s","token":"t","name":"n"}`)
+	resp := relayResponse(t, conn, "sync")
+	sync, _ := resp["sync"].(map[string]any)
+	roots, _ := sync["roots"].([]any)
+	if resp["error"] != nil || len(roots) != 1 || sync["duration_ms"] != float64(30) {
+		t.Fatalf("sync_project = %v", resp)
+	}
+	if root, _ := roots[0].(map[string]any); root["target"] != "/home/u/work/a" || root["files"] != float64(2) || root["snapshot"] != "abc" {
+		t.Fatalf("relayed root = %v", roots[0])
+	}
+	select {
+	case f := <-requests:
+		want := coord.Frame{Type: coord.TypeSyncProject, ID: "sync", Node: "n64", Action: coord.SyncPush, CWD: "/work/a"}
+		if f.Type != want.Type || f.ID != want.ID || f.Node != want.Node || f.Action != want.Action || f.CWD != want.CWD ||
+			f.SessionID != "" || f.Token != "" || f.Name != "" {
+			t.Fatalf("coordinator received %+v, want %+v", f, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive sync_project")
+	}
+
+	relaySend(t, conn, `{"type":"list_instances","id":"plain","node":"n64","action":"push"}`)
+	relayResponse(t, conn, "plain")
+	select {
+	case f := <-requests:
+		if f.Node != "" || f.Action != "" {
+			t.Fatalf("list_instances carried sync fields: %+v", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive list_instances")
+	}
+}
+
 func TestCoordinatedBridgeWithoutCoordinatorRefusesUpgrade(t *testing.T) {
 	bridge, err := NewCoordinatedBridge("127.0.0.1:0", filepath.Join(t.TempDir(), "missing.sock"), "secret", nil)
 	if err != nil {

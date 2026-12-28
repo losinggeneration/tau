@@ -32,7 +32,10 @@ const (
 	TypeListInstances = "list_instances"
 	// TypeListNodes reports the coordinator's own node, then each configured
 	// node. Only a response to it carries Nodes.
-	TypeListNodes        = "list_nodes"
+	TypeListNodes = "list_nodes"
+	// TypeSyncProject pushes a project directory to a node, or fetches the
+	// node's captured changes back. Only a response to it carries Sync.
+	TypeSyncProject      = "sync_project"
 	TypeSessionDirectory = "session_directory"
 	TypeLocateSession    = "locate_session"
 	TypeWatchInstances   = "watch_instances"
@@ -54,6 +57,12 @@ const (
 	TypeRegister            = "register"
 	TypePing                = "ping"
 	TypePong                = "pong"
+)
+
+// Actions a sync_project request may name.
+const (
+	SyncPush  = "push"
+	SyncFetch = "fetch"
 )
 
 // OperationSavedSessionLaunch advertises that start_instance honors session_id.
@@ -142,6 +151,7 @@ const (
 	CodeWorkerLinkLost     = "worker_link_lost"
 	CodeConflict           = "conflict"
 	CodeBusy               = "busy"
+	CodeSyncFailed         = "sync_failed"
 	// CodeClockSkew definitely refuses a launch request ID whose timestamp is
 	// outside the receipt window although it was never recorded. Nothing was
 	// started; a new ID from a corrected clock may be used.
@@ -154,6 +164,8 @@ const (
 	maxInstances       = maxWorkers
 	maxNodes           = maxPeers + 1
 	maxNodeDetailBytes = 256
+	maxSyncRoots       = 16
+	maxSyncDropped     = 16
 )
 
 var (
@@ -221,6 +233,62 @@ type Frame struct {
 	CoordinatorTimeUnixMS int64 `json:"coordinator_time_unix_ms,omitempty"`
 	// Name labels the worker launched by start_instance.
 	Name string `json:"name,omitempty"`
+	// Node is a configured node's name on a sync_project request.
+	Node   string      `json:"node,omitempty"`
+	Action string      `json:"action,omitempty"`
+	Sync   *SyncReport `json:"sync,omitempty"`
+}
+
+// SyncReport is the result of one sync_project request.
+type SyncReport struct {
+	Roots      []SyncRoot `json:"roots"`
+	DurationMS int64      `json:"duration_ms"`
+}
+
+// SyncRoot describes what a sync did for one directory.
+type SyncRoot struct {
+	Directory string   `json:"directory"`
+	Target    string   `json:"target"`
+	Snapshot  string   `json:"snapshot,omitempty"`
+	Files     int      `json:"files,omitempty"`
+	Bytes     int64    `json:"bytes,omitempty"`
+	Unchanged bool     `json:"unchanged,omitempty"`
+	Captured  string   `json:"captured,omitempty"`
+	Dropped   []string `json:"dropped,omitempty"`
+	Fetched   string   `json:"fetched,omitempty"`
+}
+
+func (r *SyncReport) validate() error {
+	if r.DurationMS < 0 {
+		return fmt.Errorf("%w: negative sync duration", ErrInvalidFrame)
+	}
+	if len(r.Roots) > maxSyncRoots {
+		return fmt.Errorf("%w: more than %d sync roots", ErrInvalidFrame, maxSyncRoots)
+	}
+	for i := range r.Roots {
+		if err := r.Roots[i].validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *SyncRoot) validate() error {
+	if r.Files < 0 || r.Bytes < 0 {
+		return fmt.Errorf("%w: negative sync count", ErrInvalidFrame)
+	}
+	if len(r.Directory) > maxTextBytes || len(r.Target) > maxTextBytes {
+		return fmt.Errorf("%w: sync directory exceeds %d bytes", ErrInvalidFrame, maxTextBytes)
+	}
+	if len(r.Dropped) > maxSyncDropped {
+		return fmt.Errorf("%w: more than %d dropped snapshots", ErrInvalidFrame, maxSyncDropped)
+	}
+	for _, s := range append([]string{r.Snapshot, r.Captured, r.Fetched}, r.Dropped...) {
+		if len(s) > maxIDBytes {
+			return fmt.Errorf("%w: sync field exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+		}
+	}
+	return nil
 }
 
 // Position identifies a point in one worker's event stream. Offset zero is
@@ -410,7 +478,7 @@ func decodeFrame(line []byte) (Frame, error) {
 
 func isFrameType(t string) bool {
 	switch t {
-	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
+	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
 		TypeDetach, TypeCommand, TypeStopInstance, TypeResponse, TypeEvent, TypeRegister,
 		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong:
 		return true
@@ -422,7 +490,7 @@ func (f *Frame) validate() error {
 	if !isFrameType(f.Type) {
 		return fmt.Errorf("%w: unknown type %.32q", ErrInvalidFrame, f.Type)
 	}
-	for _, s := range []string{f.ID, f.Role, f.Generation, f.InstanceID, f.SessionID, f.ClientID, f.Token, f.RequestID} {
+	for _, s := range []string{f.ID, f.Role, f.Generation, f.InstanceID, f.SessionID, f.ClientID, f.Token, f.RequestID, f.Node, f.Action} {
 		if len(s) > maxIDBytes {
 			return fmt.Errorf("%w: identifier exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
 		}
@@ -470,6 +538,9 @@ func (f *Frame) validate() error {
 		if err := f.Nodes[i].validate(); err != nil {
 			return err
 		}
+	}
+	if f.Sync != nil {
+		return f.Sync.validate()
 	}
 	return nil
 }

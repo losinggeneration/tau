@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1375,6 +1376,111 @@ func TestListNodes(t *testing.T) {
 	}
 	if _, err := old.ListNodes(testContext(t)); err == nil || !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("ListNodes on an old coordinator = %v, want an unsupported error", err)
+	}
+}
+
+// pipeCoordinator connects a client to a fake coordinator whose welcome
+// offers ops, and hands the server side of the link to the test.
+func pipeCoordinator(t *testing.T, ops ...string) (*CoordinatedClient, *coord.Link) {
+	t.Helper()
+	local, remote := net.Pipe()
+	srv := coord.NewLink(remote)
+	welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "piped", Operations: ops}
+	c := newCoordinatedClient(coord.NewLink(local), welcome, "piped", coordinatedEventBuffer)
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+		if err := srv.Close(); err != nil {
+			t.Errorf("close server link: %v", err)
+		}
+	})
+	return c, srv
+}
+
+func TestSyncProject(t *testing.T) {
+	c, srv := pipeCoordinator(t, coord.TypeListNodes, coord.TypeSyncProject)
+	if !c.CanSyncProjects() {
+		t.Fatalf("CanSyncProjects = false with operations %q", c.welcome.Operations)
+	}
+	want := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1, Fetched: "refs/tau/n64"}}, DurationMS: 20}
+	type result struct {
+		report coord.SyncReport
+		err    error
+	}
+	for name, tc := range map[string]struct {
+		action string
+		call   func(context.Context, string, string) (coord.SyncReport, error)
+	}{
+		"push":  {coord.SyncPush, c.SyncProject},
+		"fetch": {coord.SyncFetch, c.FetchProject},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			call := func() <-chan result {
+				done := make(chan result, 1)
+				go func() {
+					report, err := tc.call(ctx, "n64", "/work/a")
+					done <- result{report, err}
+				}()
+				return done
+			}
+			reply := func(f coord.Frame) {
+				t.Helper()
+				if err := srv.Send(f); err != nil {
+					t.Fatalf("send reply: %v", err)
+				}
+			}
+			wait := func(done <-chan result) result {
+				t.Helper()
+				select {
+				case r := <-done:
+					return r
+				case <-time.After(2 * time.Second):
+					t.Fatal("sync did not return")
+					return result{}
+				}
+			}
+
+			done := call()
+			f := readFrame(t, srv)
+			if f.Type != coord.TypeSyncProject || f.ID == "" || f.Action != tc.action || f.Node != "n64" || f.CWD != "/work/a" {
+				t.Fatalf("coordinator received %+v", f)
+			}
+			reply(coord.Frame{Type: coord.TypeResponse, ID: f.ID, Sync: &want})
+			if r := wait(done); r.err != nil || !reflect.DeepEqual(r.report, want) {
+				t.Fatalf("%s = %+v, %v; want %+v", name, r.report, r.err, want)
+			}
+
+			done = call()
+			f = readFrame(t, srv)
+			reply(coord.Frame{Type: coord.TypeResponse, ID: f.ID, Error: &coord.Error{Code: coord.CodeBusy, Message: "already syncing"}})
+			r := wait(done)
+			if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != coord.CodeBusy || perr.Message != "already syncing" {
+				t.Fatalf("%s error = %v, want busy", name, r.err)
+			}
+
+			done = call()
+			f = readFrame(t, srv)
+			reply(coord.Frame{Type: coord.TypeResponse, ID: f.ID})
+			if r := wait(done); !errors.Is(r.err, coord.ErrInvalidFrame) {
+				t.Fatalf("%s without a report = %v, want an invalid reply", name, r.err)
+			}
+		})
+	}
+}
+
+func TestSyncProjectRequiresAdvertisedSupport(t *testing.T) {
+	// A nil link panics if a sync tries to send.
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeListInstances, coord.TypeListNodes}}}
+	if old.CanSyncProjects() {
+		t.Fatal("CanSyncProjects = true without sync_project advertised")
+	}
+	if _, err := old.SyncProject(testContext(t), "n64", "/work/a"); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("SyncProject on an old coordinator = %v, want an unsupported error", err)
+	}
+	if _, err := old.FetchProject(testContext(t), "n64", "/work/a"); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("FetchProject on an old coordinator = %v, want an unsupported error", err)
 	}
 }
 

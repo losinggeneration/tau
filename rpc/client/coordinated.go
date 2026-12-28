@@ -412,6 +412,37 @@ func (c *CoordinatedClient) ListNodes(ctx context.Context) ([]coord.Node, error)
 	return reply.Nodes, nil
 }
 
+// CanSyncProjects reports whether the coordinator syncs projects with nodes.
+func (c *CoordinatedClient) CanSyncProjects() bool {
+	return slices.Contains(c.welcome.Operations, coord.TypeSyncProject)
+}
+
+// SyncProject makes dir on node equal to the project directory dir. A sync
+// can take minutes; only ctx bounds the wait.
+func (c *CoordinatedClient) SyncProject(ctx context.Context, node, dir string) (coord.SyncReport, error) {
+	return c.syncProject(ctx, coord.SyncPush, node, dir)
+}
+
+// FetchProject brings node's captured changes of dir back as a ref. Only ctx
+// bounds the wait.
+func (c *CoordinatedClient) FetchProject(ctx context.Context, node, dir string) (coord.SyncReport, error) {
+	return c.syncProject(ctx, coord.SyncFetch, node, dir)
+}
+
+func (c *CoordinatedClient) syncProject(ctx context.Context, action, node, dir string) (coord.SyncReport, error) {
+	if !c.CanSyncProjects() {
+		return coord.SyncReport{}, errors.New("this connection does not support syncing projects")
+	}
+	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeSyncProject, Action: action, Node: node, CWD: dir})
+	if err != nil {
+		return coord.SyncReport{}, err
+	}
+	if reply.Sync == nil {
+		return coord.SyncReport{}, fmt.Errorf("sync project: %w: reply missing report", coord.ErrInvalidFrame)
+	}
+	return *reply.Sync, nil
+}
+
 // WatchInstances subscribes to status and attention without subscribing to
 // chat. The initial list is a full baseline for Generation(); replace any
 // older registry view with it before applying subsequent summary frames.

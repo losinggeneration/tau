@@ -3,6 +3,7 @@ package coord
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -85,6 +86,75 @@ func TestListNodesFrameRoundTrip(t *testing.T) {
 	}
 	if len(got.Nodes) != maxNodes || !got.Nodes[0].Local || got.Nodes[1].Local || got.Nodes[0].Instances != 3 || !got.Nodes[0].Git {
 		t.Fatalf("round trip = %+v", got.Nodes)
+	}
+}
+
+func TestSyncProjectFrameRoundTrip(t *testing.T) {
+	req, err := decodeFrame([]byte(`{"type":"sync_project","id":"1","node":"n64","action":"push","cwd":"/work/a"}`))
+	if err != nil {
+		t.Fatalf("decode sync_project: %v", err)
+	}
+	if req.Node != "n64" || req.Action != SyncPush || req.CWD != "/work/a" {
+		t.Fatalf("request = %+v", req)
+	}
+
+	dropped := make([]string, maxSyncDropped)
+	for i := range dropped {
+		dropped[i] = "snap"
+	}
+	roots := make([]SyncRoot, maxSyncRoots)
+	for i := range roots {
+		roots[i] = SyncRoot{
+			Directory: "/work/a", Target: "/home/n64/work/a", Snapshot: "abc", Files: 3, Bytes: 4096,
+			Unchanged: i%2 == 0, Captured: "cap", Dropped: dropped, Fetched: "refs/tau/n64",
+		}
+	}
+	want := SyncReport{Roots: roots, DurationMS: 1500}
+	data, err := json.Marshal(Frame{Type: TypeResponse, ID: "1", Sync: &want})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeFrame(data)
+	if err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if got.Sync == nil || !reflect.DeepEqual(*got.Sync, want) {
+		t.Fatalf("round trip = %+v, want %+v", got.Sync, want)
+	}
+}
+
+func TestSyncReportValidation(t *testing.T) {
+	root := `{"directory":"/a","target":"/b"}`
+	dropName := `"n",`
+	tests := map[string]string{
+		"too many roots":     `{"roots":[` + strings.Repeat(root+",", maxSyncRoots) + root + `]}`,
+		"too many dropped":   `{"roots":[{"directory":"/a","target":"/b","dropped":[` + strings.Repeat(dropName, maxSyncDropped) + `"n"]}]}`,
+		"long directory":     `{"roots":[{"directory":"/` + strings.Repeat("x", maxTextBytes) + `","target":"/b"}]}`,
+		"long target":        `{"roots":[{"directory":"/a","target":"/` + strings.Repeat("x", maxTextBytes) + `"}]}`,
+		"long snapshot":      `{"roots":[{"directory":"/a","target":"/b","snapshot":"` + strings.Repeat("x", maxIDBytes+1) + `"}]}`,
+		"long dropped name":  `{"roots":[{"directory":"/a","target":"/b","dropped":["` + strings.Repeat("x", maxIDBytes+1) + `"]}]}`,
+		"negative files":     `{"roots":[{"directory":"/a","target":"/b","files":-1}]}`,
+		"negative bytes":     `{"roots":[{"directory":"/a","target":"/b","bytes":-1}]}`,
+		"negative duration":  `{"roots":[],"duration_ms":-1}`,
+		"unknown report key": `{"roots":[],"progress":1}`,
+	}
+	for name, report := range tests {
+		t.Run(name, func(t *testing.T) {
+			line := `{"type":"response","id":"1","sync":` + report + `}`
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+	for name, line := range map[string]string{
+		"long node":   `{"type":"sync_project","id":"1","node":"` + strings.Repeat("x", maxIDBytes+1) + `"}`,
+		"long action": `{"type":"sync_project","id":"1","action":"` + strings.Repeat("x", maxIDBytes+1) + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
 	}
 }
 
