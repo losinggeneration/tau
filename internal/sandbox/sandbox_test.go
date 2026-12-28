@@ -126,6 +126,25 @@ func TestDefaultScriptHeader(t *testing.T) {
 	require.Contains(t, string(defaultScript), "sandbox")
 }
 
+func TestDefaultScriptQuietWarnings(t *testing.T) {
+	script := string(defaultScript)
+	require.Contains(t, script, "quiet=\"${"+QuietEnv+":-}\"")
+	require.Contains(t, script, "unset "+QuietEnv)
+	require.Less(t, strings.Index(script, "unset "+QuietEnv), strings.Index(script, "exec "), "the command could inherit "+QuietEnv)
+	require.Contains(t, script, "[[ -n \"$quiet\" ]] || printf")
+	for _, warning := range []string{"unknown mode in", "skipping relative path", "skipping missing"} {
+		var found bool
+		for line := range strings.Lines(script) {
+			if !strings.Contains(line, warning) {
+				continue
+			}
+			found = true
+			require.True(t, strings.HasPrefix(strings.TrimSpace(line), "warn "), "%q is printed even when quiet: %s", warning, line)
+		}
+		require.True(t, found, "the launcher no longer warns %q", warning)
+	}
+}
+
 func TestCommand(t *testing.T) {
 	got := Command([]string{"launch", "-q"}, Mounts{
 		ReadOnly:  []string{"/cfg/packages", "/usr"},

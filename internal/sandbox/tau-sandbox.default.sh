@@ -8,7 +8,8 @@
 #
 # Extra binds live in this directory, one "PATH [ro|rw]" per line. PATH must
 # be absolute (~/ is expanded), the mode defaults to ro, lines starting with #
-# are comments, and missing paths are skipped with a warning.
+# are comments, and missing paths are skipped with a warning unless
+# TAU_SANDBOX_QUIET is set.
 #   common             applies everywhere
 #   projects/<slug>    applies to one project: the git work tree tau runs in,
 #                      or its directory outside a repository. <slug> is the
@@ -23,15 +24,26 @@
 # tau passes the paths it needs itself, sorted so a parent comes before what
 # is nested in it, and sets TAU_SANDBOX_PROJECT to the project directory. In
 # a linked worktree, TAU_SANDBOX_MAIN_PROJECT names the main work tree, or the
-# bare repository. A replacement launcher must run COMMAND in the current
+# bare repository. TAU_SANDBOX_QUIET, when set and not empty, hides the
+# warnings about bind-list entries that are skipped; COMMAND doesn't get it.
+# A replacement launcher must run COMMAND in the current
 # directory with the current environment and leave inherited file descriptors
 # open: daemon workers hold a lock on fd 3. Here, COMMAND also gets a private /tmp and an
 # empty, throwaway $HOME apart from what is bound into it.
 set -euo pipefail
 
+quiet="${TAU_SANDBOX_QUIET:-}"
+unset TAU_SANDBOX_QUIET
+
 die() {
 	printf 'tau-sandbox: %s\n' "$*" >&2
 	exit 1
+}
+
+# warn reports a bind-list entry that is skipped, unless TAU_SANDBOX_QUIET
+# was set.
+warn() {
+	[[ -n "$quiet" ]] || printf 'tau-sandbox: %s\n' "$*" >&2
 }
 
 if [[ "$(uname -s)" != Linux ]]; then
@@ -89,11 +101,11 @@ add_policy() {
 		fi
 		path="${path/#\~/$HOME}"
 		if [[ "$mode" != ro && "$mode" != rw ]]; then
-			printf 'tau-sandbox: %s: unknown mode in %q\n' "$file" "$line" >&2
+			warn "$file: unknown mode in $(printf %q "$line")"
 		elif [[ "$path" != /* ]]; then
-			printf 'tau-sandbox: %s: skipping relative path %s\n' "$file" "$path" >&2
+			warn "$file: skipping relative path $path"
 		elif [[ ! -e "$path" ]]; then
-			printf 'tau-sandbox: %s: skipping missing %s\n' "$file" "$path" >&2
+			warn "$file: skipping missing $path"
 		else
 			path="$(realpath -s "$path")"
 			if [[ "$path" == / ]]; then

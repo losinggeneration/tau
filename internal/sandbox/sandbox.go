@@ -26,6 +26,10 @@ const ProjectEnv = "TAU_SANDBOX_PROJECT"
 // worktree, so the launcher can apply that project's binds too.
 const MainProjectEnv = "TAU_SANDBOX_MAIN_PROJECT"
 
+// QuietEnv, when not empty, asks the default launcher to skip bind-list
+// entries without warning about them. The launcher doesn't pass it on.
+const QuietEnv = "TAU_SANDBOX_QUIET"
+
 const (
 	defaultName  = "tau-sandbox.default.sh"
 	overrideName = "tau-sandbox.sh"
