@@ -32,6 +32,19 @@ var skeletonDirs = []string{
 	"", "objects", "objects/pack", "objects/info", "refs", "refs/heads", "refs/tags", "info", "hooks",
 }
 
+// redirectEntries are entries, relative to .git, each of which makes git
+// read objects, refs, history or configuration from somewhere other than
+// what the export wrote. Every export removes them.
+var redirectEntries = []string{
+	"commondir",
+	"gitdir",
+	"config.worktree",
+	"objects/info/alternates",
+	"objects/info/http-alternates",
+	"info/grafts",
+	"shallow",
+}
+
 // gitPath returns the path in the mirror of rel, a slash-separated path
 // relative to .git.
 func gitPath(rel string) string {
@@ -94,26 +107,71 @@ func (h mirrorHead) says(rec exportRecord) bool {
 	return rec.Commit != "" && h.commit == rec.Commit && h.ref == ref
 }
 
-// exportCurrent reports whether the last export wrote commit and branch and
-// the mirror's .git still says so.
-func (m *mirror) exportCurrent(commit, branch string) (bool, error) {
+// exportStatus is how a mirror's .git compares with what the last export
+// wrote.
+type exportStatus int
+
+const (
+	// exportStale means the last export didn't write the commit and branch,
+	// or the mirror's .git no longer says it did.
+	exportStale exportStatus = iota
+	// exportRedirected means the mirror's .git says what the last export
+	// wrote, but has an entry of redirectEntries.
+	exportRedirected
+	exportCurrent
+)
+
+// exportState reports whether the last export wrote commit and branch, the
+// mirror's .git still says so, and nothing in it redirects git.
+func (m *mirror) exportState(commit, branch string) (exportStatus, error) {
 	rec, err := m.readExportRecord()
 	if err != nil || rec.Commit != commit || rec.Branch != branch {
-		return false, err
+		return exportStale, err
 	}
-	var head mirrorHead
+	var status exportStatus
 	err = m.inRoot(func(root *os.Root) error {
-		var err error
-		head, err = readMirrorHead(root)
-		return err
+		head, err := readMirrorHead(root)
+		if err != nil || !head.says(rec) {
+			return err
+		}
+		redirected, err := hasRedirect(root)
+		switch {
+		case err != nil:
+			return err
+		case redirected:
+			status = exportRedirected
+		default:
+			status = exportCurrent
+		}
+		return nil
 	})
-	return err == nil && head.says(rec), err
+	if err != nil {
+		return exportStale, err
+	}
+	return status, nil
+}
+
+// hasRedirect reports whether an entry of redirectEntries is in the
+// mirror's .git. One under a parent that isn't a real directory counts as
+// there, because git may follow that parent. Nothing is opened.
+func hasRedirect(root *os.Root) (bool, error) {
+	for _, rel := range redirectEntries {
+		_, state, err := lstatPlain(root, gitPath(rel))
+		if err != nil {
+			return false, err
+		}
+		if state != fileMissing {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // export makes the mirror's .git say what the origin's repository says:
 // HEAD at commit, on branch when it isn't empty and detached otherwise,
-// with the index of commit and exclude as its ignore rules. Everything is
-// written through a root opened on the mirror; no git runs in it.
+// with the index of commit and exclude as its ignore rules, and without any
+// of redirectEntries. Everything is written through a root opened on the
+// mirror; no git runs in it.
 //
 // export returns the name under refs/tau/kept/ it wrote, if any.
 func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now time.Time) (string, error) {
@@ -126,6 +184,9 @@ func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now
 		e := &exporter{m: m, root: root, aside: timedName(now, commit)}
 		freshPack, err := e.skeleton()
 		if err != nil {
+			return err
+		}
+		if err := e.dropRedirects(); err != nil {
 			return err
 		}
 		if err := m.writeConfig(root); err != nil {
@@ -186,6 +247,17 @@ func (e *exporter) skeleton() (bool, error) {
 		}
 	}
 	return freshPack, nil
+}
+
+// dropRedirects removes each entry of redirectEntries from .git, whatever
+// it is. skeleton has made their parents real directories.
+func (e *exporter) dropRedirects() error {
+	for _, rel := range redirectEntries {
+		if err := e.clear(gitPath(rel)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureDir makes name a real directory, removing whatever else is there.

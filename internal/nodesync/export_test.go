@@ -1,6 +1,7 @@
 package nodesync
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -110,6 +111,116 @@ func TestPushIgnoresPlantedCommondir(t *testing.T) {
 	assert.Equal(t, "changed\n", readFile(t, target, "README.md"))
 	assert.Equal(t, "forces a capture\n",
 		runState(t, h, target, "show", capturedPrefix+reports[0].Captured+":local.txt"))
+
+	assert.NoFileExists(t, filepath.Join(target, ".git", "commondir"))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+	assert.Equal(t, "main\n", runGit(t, target, "symbolic-ref", "--short", "HEAD"))
+	assert.Equal(t, runGit(t, src, "status", "--porcelain"), runGit(t, target, "status", "--porcelain"))
+	assert.NoFileExists(t, marker, "plain git in the mirror should no longer read the planted configuration")
+	assert.Equal(t, before, treeFiles(t, common))
+}
+
+func TestPushRemovesPlantedAlternates(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	other := newOriginRepo(t)
+	writeFile(t, other, "secret.txt", "the other repository's secret\n")
+	runGit(t, other, "add", "secret.txt")
+	runGit(t, other, "commit", "-q", "-m", "secret")
+	secret := strings.TrimSpace(runGit(t, other, "rev-parse", "HEAD:secret.txt"))
+	writeFile(t, target, ".git/objects/info/alternates", filepath.Join(other, ".git", "objects")+"\n")
+	writeFile(t, src, "README.md", "changed\n")
+
+	h.mustPush(root)
+
+	assert.NoFileExists(t, filepath.Join(target, ".git", "objects", "info", "alternates"))
+	runGit(t, target, "fsck", "--no-progress")
+	_, err := projectGit(target).run(t.Context(), "cat-file", "-e", secret)
+	assert.Error(t, err, "plain git in the mirror should no longer read the other repository's objects")
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+}
+
+func TestPushRemovesEveryRedirectEntry(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	outsideDir := t.TempDir()
+	writeFile(t, outsideDir, "outside", "outside\n")
+	outside := filepath.Join(outsideDir, "outside")
+	plant := map[string]func(rel string){
+		"file": func(rel string) { writeFile(t, target, gitPath(rel), "planted\n") },
+		"symlink": func(rel string) {
+			require.NoError(t, os.Symlink(outside, filepath.Join(target, gitPath(rel))))
+		},
+		"directory": func(rel string) { writeFile(t, target, filepath.Join(gitPath(rel), "inner"), "planted\n") },
+	}
+	// Each case is one push to the same mirror, which keeps the test fast.
+	cases := []struct {
+		kind    string
+		entries []string
+	}{
+		{"file", redirectEntries},
+		{"symlink", []string{"commondir", "objects/info/alternates", "shallow"}},
+		{"directory", []string{"gitdir", "objects/info/alternates", "info/grafts"}},
+	}
+	for _, tc := range cases {
+		for _, rel := range tc.entries {
+			plant[tc.kind](rel)
+		}
+		writeFile(t, src, "README.md", "changed before the "+tc.kind+" push\n")
+
+		reports := h.mustPush(root)
+
+		assert.False(t, reports[0].Unchanged, tc.kind)
+		for _, rel := range redirectEntries {
+			_, err := os.Lstat(filepath.Join(target, gitPath(rel)))
+			assert.ErrorIs(t, err, fs.ErrNotExist, "%s %s", tc.kind, rel)
+		}
+	}
+	assert.Equal(t, map[string]string{"outside": "outside\n"}, treeFiles(t, outsideDir))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+	runGit(t, target, "fsck", "--no-progress")
+}
+
+func TestUnchangedPushRemovesPlantedCommondir(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	common := t.TempDir()
+	writeFile(t, common, "HEAD", "ref: refs/heads/main\n")
+	writeFile(t, common, "objects/info/keep", "\n")
+	writeFile(t, target, ".git/commondir", common+"\n")
+
+	reports := h.mustPush(root)
+
+	assert.True(t, reports[0].Unchanged)
+	assert.Empty(t, reports[0].Kept)
+	assert.NoFileExists(t, filepath.Join(target, ".git", "commondir"))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+	assert.Equal(t, "main\n", runGit(t, target, "symbolic-ref", "--short", "HEAD"))
+}
+
+func TestPushKeepsOtherGitEntries(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	writeFile(t, target, ".git/COMMIT_EDITMSG", "node message\n")
+	writeFile(t, target, ".git/logs/HEAD", "node log\n")
+	writeFile(t, src, "README.md", "changed\n")
+
+	h.mustPush(root)
+
+	assert.Equal(t, "node message\n", readFile(t, target, ".git/COMMIT_EDITMSG"))
+	assert.Equal(t, "node log\n", readFile(t, target, ".git/logs/HEAD"))
 }
 
 func TestPushLeavesSymlinkedRefsTargetAlone(t *testing.T) {

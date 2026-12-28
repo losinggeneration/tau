@@ -366,20 +366,22 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 
 // pushUnchanged answers a push whose snapshot is already applied and whose
 // work tree still matches it. Only when the mirror's .git no longer says
-// what the last export wrote does it export again.
+// what the last export wrote, or has something that redirects git, does it
+// export again. An export that only removed what redirects git and kept
+// nothing still reports the push as unchanged.
 func (s *Server) pushUnchanged(ctx context.Context, p *peer, m *mirror, commit, branch, exclude string) error {
-	current, err := m.exportCurrent(commit, branch)
+	status, err := m.exportState(commit, branch)
 	if err != nil {
 		return err
 	}
-	if current {
+	if status == exportCurrent {
 		return p.send(response{Result: &result{Unchanged: true}})
 	}
 	kept, err := m.export(ctx, commit, branch, exclude, s.clock())
 	if err != nil {
 		return err
 	}
-	return p.send(response{Result: &result{Kept: kept}})
+	return p.send(response{Result: &result{Unchanged: status == exportRedirected && kept == "", Kept: kept}})
 }
 
 func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
