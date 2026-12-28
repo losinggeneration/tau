@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -22,8 +23,11 @@ const (
 	maxPathBytes    = 4096
 	maxExcludeBytes = 256 << 10
 	maxHaves        = 16
-	// maxLayoutBytes bounds a .git or commondir file, which holds one path.
-	maxLayoutBytes = maxPathBytes + 64
+	// maxLayoutBytes bounds a .git, commondir, or HEAD file, which holds one
+	// path or ref.
+	maxLayoutBytes         = maxPathBytes + 64
+	maxWorktreeConfigBytes = 64 << 10
+	privateGitDirPrefix    = "gitdir-"
 
 	appliedRef       = "refs/tau/applied"
 	capturedPrefix   = "refs/tau/captured/"
@@ -36,9 +40,19 @@ var (
 	// maxFetchBytes is a variable so that tests can lower it.
 	maxFetchBytes int64 = 2 << 30
 	// stagingArgs keep git add from rewriting line endings, so that a
-	// snapshot holds the bytes in the working tree. Attributes in the tree
-	// still apply.
-	stagingArgs = []string{"-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}
+	// snapshot holds the bytes in the working tree, and make git write the
+	// temporary index whole rather than as a split index, which would add a
+	// shared index file to the git directory. Attributes in the tree still
+	// apply.
+	stagingArgs = []string{
+		"-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.splitIndex=false",
+	}
+	// worktreeConfigKeys are the settings sync accepts in a config.worktree.
+	// They describe the checkout, which sync checks on its own, rather than
+	// change what git does.
+	worktreeConfigKeys = []string{
+		"core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse", "core.bare", "core.worktree",
+	}
 )
 
 // Root is one directory to sync: a project or another checkout it builds
@@ -147,8 +161,8 @@ func Push(ctx context.Context, conn io.ReadWriter, origin Origin, roots []Root) 
 // state when it differs from the last push. Fetch never changes the origin's
 // working tree, index, branches, or HEAD. When the target has nothing to
 // fetch, the report's Fetched is empty and the error is nil.
-func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, capture string) (RootReport, error) {
-	report := RootReport{Dir: root.Dir, Target: root.Target}
+func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, capture string) (report RootReport, err error) {
+	report = RootReport{Dir: root.Dir, Target: root.Target}
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
@@ -161,10 +175,15 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, ca
 	if capture != "" && !capturePattern.MatchString(capture) {
 		return report, errorf(CodeInvalidRequest, "%q isn't the name of a captured snapshot", clipMessage(capture))
 	}
-	proj, err := openProject(ctx, root.Dir)
+	proj, err := openProject(ctx, origin.StoreDir, root.Dir)
 	if err != nil {
 		return report, err
 	}
+	defer func() {
+		if closeErr := proj.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	st, err := openStore(ctx, origin.StoreDir, proj)
 	if err != nil {
 		return report, err
@@ -222,14 +241,40 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, ca
 	if _, err := st.git.run(ctx, "update-ref", fetchedRefPrefix+origin.Node, reply.Snapshot); err != nil {
 		return report, err
 	}
+	if err := checkFetchDest(proj.commonDir, origin.Node); err != nil {
+		return report, err
+	}
+	// The fetch updates no ref: a fetch into dest would follow dest when
+	// it is a symbolic ref and move whatever it points at.
 	_, err = proj.git.withArgs("-c", "fetch.writeCommitGraph=false").run(ctx, "fetch", "-q", "--no-tags",
 		"--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", st.path,
-		"+"+fetchedRefPrefix+origin.Node+":"+dest)
+		fetchedRefPrefix+origin.Node)
 	if err != nil {
+		return report, err
+	}
+	if _, err := proj.git.run(ctx, "update-ref", "--no-deref", dest, reply.Snapshot); err != nil {
 		return report, err
 	}
 	report.Snapshot, report.Captured, report.Fetched = reply.Snapshot, reply.Name, dest
 	return report, nil
+}
+
+// checkFetchDest refuses a refs/tau or refs/tau/<node> directory in the
+// common directory that is a symlink, through which git would write the
+// fetched ref somewhere else.
+func checkFetchDest(commonDir, node string) error {
+	for _, p := range []string{filepath.Join(commonDir, "refs", "tau"), filepath.Join(commonDir, "refs", "tau", node)} {
+		info, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			return nil
+		case err != nil:
+			return fmt.Errorf("check %s: %w", p, err)
+		case info.Mode()&fs.ModeSymlink != 0:
+			return errorf(CodeUnsupportedProject, "%s is a symlink; sync won't write the fetched ref through it", p)
+		}
+	}
+	return nil
 }
 
 func validateOrigin(ctx context.Context, origin Origin) error {
@@ -328,15 +373,20 @@ type preparedRoot struct {
 	snap snapshot
 }
 
-func prepareRoot(ctx context.Context, origin Origin, root Root) (preparedRoot, error) {
+func prepareRoot(ctx context.Context, origin Origin, root Root) (_ preparedRoot, err error) {
 	includes, err := cleanIncludes(root.Include)
 	if err != nil {
 		return preparedRoot{}, err
 	}
-	proj, err := openProject(ctx, root.Dir)
+	proj, err := openProject(ctx, origin.StoreDir, root.Dir)
 	if err != nil {
 		return preparedRoot{}, err
 	}
+	defer func() {
+		if closeErr := proj.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	st, err := openStore(ctx, origin.StoreDir, proj)
 	if err != nil {
 		return preparedRoot{}, err
@@ -391,18 +441,22 @@ func pushRoot(ctx context.Context, p *peer, origin Origin, prep preparedRoot) (R
 }
 
 // project is a git work tree on the origin that passed the checks sync
-// needs. Its git runs with the git directories pinned.
+// needs. Its git runs with the git directories pinned, the git directory
+// being a private one; see privateGitDir. close removes that directory.
 type project struct {
-	dir       string
-	commonDir string
-	git       *gitRunner
-	objects   string
-	index     string
-	head      string
-	branch    string
+	dir        string
+	commonDir  string
+	privateDir string
+	git        *gitRunner
+	objects    string
+	index      string
+	head       string
+	branch     string
 }
 
-func openProject(ctx context.Context, dir string) (*project, error) {
+// openProject checks the project at dir and creates its private git
+// directory under storeDir. The caller must close the project.
+func openProject(ctx context.Context, storeDir, dir string) (_ *project, err error) {
 	info, err := os.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -416,9 +470,38 @@ func openProject(ctx context.Context, dir string) (*project, error) {
 	if err != nil {
 		return nil, err
 	}
+	gitRoot, err := os.OpenRoot(l.gitDir)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", l.gitDir, err)
+	}
+	defer func() {
+		if closeErr := gitRoot.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", l.gitDir, closeErr))
+		}
+	}()
+	private, err := privateGitDir(ctx, storeDir, l, gitRoot)
+	if err != nil {
+		return nil, err
+	}
+	p := &project{
+		dir:        dir,
+		commonDir:  l.commonDir,
+		privateDir: private,
+		objects:    filepath.Join(l.commonDir, "objects"),
+		index:      filepath.Join(l.gitDir, "index"),
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if closeErr := p.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	// Git otherwise rediscovers the layout itself and follows a commondir
 	// file, core.worktree, or a .git file that changed since findLayout.
-	g := projectGit(dir).with("GIT_DIR="+l.gitDir, "GIT_COMMON_DIR="+l.commonDir, "GIT_WORK_TREE="+dir)
+	g := projectGit(dir).with("GIT_DIR="+private, "GIT_COMMON_DIR="+l.commonDir, "GIT_WORK_TREE="+dir)
+	p.git = g
 	out, err := g.line(ctx, "rev-parse", "--is-shallow-repository", "--show-object-format")
 	if exitCode(err) > 0 {
 		return nil, errorf(CodeUnsupportedProject, "git can't read the repository in %s: %v", l.gitDir, err)
@@ -442,8 +525,10 @@ func openProject(ctx context.Context, dir string) (*project, error) {
 		return nil, err
 	}
 	if sparse == "true" {
-		return nil, errorf(CodeUnsupportedProject,
-			"%s uses sparse checkout, which sync doesn't support; run git sparse-checkout disable there first", dir)
+		return nil, sparseCheckoutError(dir)
+	}
+	if err := p.checkWorktreeConfig(ctx, gitRoot, filepath.Join(l.gitDir, "config.worktree")); err != nil {
+		return nil, err
 	}
 	head, err := resolveCommit(ctx, g, "HEAD")
 	if err != nil {
@@ -456,15 +541,169 @@ func openProject(ctx context.Context, dir string) (*project, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &project{
-		dir:       dir,
-		commonDir: l.commonDir,
-		git:       g,
-		objects:   filepath.Join(l.commonDir, "objects"),
-		index:     filepath.Join(l.gitDir, "index"),
-		head:      head,
-		branch:    branch,
-	}, nil
+	p.head, p.branch = head, branch
+	return p, nil
+}
+
+// close removes the project's private git directory.
+func (p *project) close() error {
+	if err := os.RemoveAll(p.privateDir); err != nil {
+		return fmt.Errorf("remove private git directory: %w", err)
+	}
+	return nil
+}
+
+func sparseCheckoutError(dir string) *Error {
+	return errorf(CodeUnsupportedProject,
+		"%s uses sparse checkout, which sync doesn't support; run git sparse-checkout disable there first", dir)
+}
+
+// privateGitDir creates the git directory that sync's git uses for the
+// project with layout l, in a new directory under storeDir, and returns
+// its path. Git reads config.worktree from the git directory it is given,
+// and the sandbox can write the project's, so sync never hands git the
+// project's git directory. The private one holds a copy of HEAD, a
+// commondir file naming the project's common directory (git's ref code
+// reads that file and ignores GIT_COMMON_DIR), and copies of the shared
+// index files that a split index needs, which git looks for in its git
+// directory. gitRoot is opened on l.gitDir.
+func privateGitDir(ctx context.Context, storeDir string, l layout, gitRoot *os.Root) (_ string, err error) {
+	head, err := readHead(ctx, gitRoot, filepath.Join(l.gitDir, "HEAD"))
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		return "", fmt.Errorf("create store directory: %w", err)
+	}
+	dir, err := os.MkdirTemp(storeDir, privateGitDirPrefix)
+	if err != nil {
+		return "", fmt.Errorf("create private git directory: %w", err)
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove private git directory: %w", rmErr))
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(dir, "HEAD"), head, 0o600); err != nil {
+		return "", fmt.Errorf("write private HEAD: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte(l.commonDir+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write private commondir: %w", err)
+	}
+	entries, err := fs.ReadDir(gitRoot.FS(), ".")
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", l.gitDir, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "sharedindex.") || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, err := copyFileIfExists(filepath.Join(l.gitDir, name), filepath.Join(dir, name)); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// readHead returns the bytes of the HEAD file at display, which gitRoot
+// holds as HEAD, when it holds an object ID or a symbolic ref to a branch,
+// followed by a newline.
+func readHead(ctx context.Context, gitRoot *os.Root, display string) ([]byte, error) {
+	data, err := readRegularIn(gitRoot, "HEAD", display, maxLayoutBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errorf(CodeUnsupportedProject, "%s doesn't exist; sync needs a complete git repository", display)
+	}
+	if err != nil {
+		return nil, err
+	}
+	line, ok := strings.CutSuffix(string(data), "\n")
+	if ok && len(data) <= maxLayoutBytes && !strings.ContainsAny(line, "\x00\n") {
+		if validObjectID(line) {
+			return data, nil
+		}
+		if ref, isRef := strings.CutPrefix(line, "ref: "); isRef && strings.HasPrefix(ref, "refs/heads/") {
+			valid, err := validRefName(ctx, ref)
+			if err != nil {
+				return nil, err
+			}
+			if valid {
+				return data, nil
+			}
+		}
+	}
+	return nil, errorf(CodeUnsupportedProject,
+		"%s holds %s, but sync supports only an object ID or ref: refs/heads/<branch>, followed by a newline",
+		display, clipMessage(strconv.Quote(string(data))))
+}
+
+// checkWorktreeConfig refuses settings in the project's config.worktree at
+// display, which gitRoot holds, when extensions.worktreeConfig makes git
+// read it. Sync's git never reads that file, so a setting there that
+// matters would otherwise be silently dropped. Git lists the settings from
+// a copy read once, with no repository, so that what the file names can't
+// reach the project.
+func (p *project) checkWorktreeConfig(ctx context.Context, gitRoot *os.Root, display string) error {
+	on, err := p.git.line(ctx, "config", "--local", "--type=bool", "--get", "extensions.worktreeConfig")
+	switch {
+	case exitCode(err) == 1:
+		return nil
+	case err != nil:
+		return err
+	case on != "true":
+		return nil
+	}
+	data, err := readRegularIn(gitRoot, "config.worktree", display, maxWorktreeConfigBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(data) > maxWorktreeConfigBytes {
+		return errorf(CodeUnsupportedProject, "%s is longer than %d bytes", display, maxWorktreeConfigBytes)
+	}
+	g := isolatedGit(filepath.Dir(p.privateDir)).with("GIT_DIR=" + filepath.Join(p.privateDir, "no-repository"))
+	out, err := g.runInput(ctx, bytes.NewReader(data), "config", "--file", "-", "--list", "-z")
+	if exitCode(err) > 0 {
+		return errorf(CodeUnsupportedProject, "git can't read %s: %v", display, err)
+	}
+	if err != nil {
+		return err
+	}
+	var keys []string
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		key, _, _ := bytes.Cut(entry, []byte{'\n'})
+		keys = append(keys, string(key))
+	}
+	if slices.Contains(keys, "core.sparsecheckout") {
+		sparse, err := g.lineInput(ctx, bytes.NewReader(data),
+			"config", "--file", "-", "--type=bool", "--get", "core.sparseCheckout")
+		if exitCode(err) > 0 {
+			return errorf(CodeUnsupportedProject, "git can't read %s: %v", display, err)
+		}
+		if err != nil {
+			return err
+		}
+		if sparse == "true" {
+			return sparseCheckoutError(p.dir)
+		}
+	}
+	for _, key := range keys {
+		if !slices.Contains(worktreeConfigKeys, key) {
+			return errorf(CodeUnsupportedProject,
+				"%s sets %q, but sync doesn't read per-worktree git settings; "+
+					"move the setting to the repository's config or remove it",
+				display, clipMessage(key))
+		}
+	}
+	return nil
 }
 
 // layout is where a project's git directory and common directory are.
@@ -874,7 +1113,8 @@ func (s *store) buildSnapshot(ctx context.Context, proj *project, includes []str
 		}
 	}()
 	index := filepath.Join(tmp, "index")
-	if err := copyFileIfExists(proj.index, index); err != nil {
+	copied, err := copyFileIfExists(proj.index, index)
+	if err != nil {
 		return snap, err
 	}
 	g := proj.git.withArgs(stagingArgs...).with(
@@ -882,6 +1122,13 @@ func (s *store) buildSnapshot(ctx context.Context, proj *project, includes []str
 		"GIT_OBJECT_DIRECTORY="+filepath.Join(s.path, "objects"),
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES="+proj.objects,
 	)
+	// From an empty index, git add would treat tracked files as untracked
+	// and leave out those that match an ignore rule.
+	if !copied {
+		if _, err := g.run(ctx, "read-tree", proj.head); err != nil {
+			return snap, err
+		}
+	}
 	if err := clearIndexFlags(ctx, g); err != nil {
 		return snap, err
 	}
@@ -1056,25 +1303,27 @@ func existingPaths(paths []string, lstat func(string) error) ([]string, error) {
 	return present, nil
 }
 
-// copyFileIfExists copies the regular file src to the new file dst, and
-// does nothing when src doesn't exist. Anything other than a regular file
-// at src is refused, so that a FIFO can't block the copy.
-func copyFileIfExists(src, dst string) (err error) {
+// copyFileIfExists copies the regular file src to the new file dst and
+// reports whether it did; it does nothing when src doesn't exist. Anything
+// other than a regular file at src is refused, so that a FIFO can't block
+// the copy.
+func copyFileIfExists(src, dst string) (copied bool, err error) {
 	before, err := os.Lstat(src)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("check %s: %w", src, err)
+		return false, fmt.Errorf("check %s: %w", src, err)
 	case !before.Mode().IsRegular():
-		return errorf(CodeUnsupportedProject, "%s is a %s; sync reads only a regular file there", src, fileKind(before.Mode()))
+		return false, errorf(CodeUnsupportedProject,
+			"%s is a %s; sync reads only a regular file there", src, fileKind(before.Mode()))
 	}
 	in, err := os.Open(src)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("open %s: %w", src, err)
+		return false, fmt.Errorf("open %s: %w", src, err)
 	}
 	defer func() {
 		if closeErr := in.Close(); closeErr != nil {
@@ -1083,14 +1332,14 @@ func copyFileIfExists(src, dst string) (err error) {
 	}()
 	after, err := in.Stat()
 	if err != nil {
-		return fmt.Errorf("check %s: %w", src, err)
+		return false, fmt.Errorf("check %s: %w", src, err)
 	}
 	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
-		return errorf(CodeUnsupportedProject, "%s changed while sync opened it", src)
+		return false, errorf(CodeUnsupportedProject, "%s changed while sync opened it", src)
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", dst, err)
+		return false, fmt.Errorf("create %s: %w", dst, err)
 	}
 	defer func() {
 		if closeErr := out.Close(); closeErr != nil {
@@ -1098,9 +1347,9 @@ func copyFileIfExists(src, dst string) (err error) {
 		}
 	}()
 	if _, err := io.Copy(out, in); err != nil {
-		return fmt.Errorf("copy %s: %w", src, err)
+		return false, fmt.Errorf("copy %s: %w", src, err)
 	}
-	return nil
+	return true, nil
 }
 
 // commonBases returns the commits in haves that the store also has.

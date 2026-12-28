@@ -343,8 +343,7 @@ func TestSnapshotIDIsStable(t *testing.T) {
 	writeFile(t, src, "new.txt", "new\n")
 	storeDir := filepath.Join(t.TempDir(), "store")
 	build := func() string {
-		proj, err := openProject(t.Context(), src)
-		require.NoError(t, err)
+		proj := originOpenProject(t, storeDir, src)
 		st, err := openStore(t.Context(), storeDir, proj)
 		require.NoError(t, err)
 		snap, err := st.buildSnapshot(t.Context(), proj, []string{})
@@ -714,12 +713,22 @@ func pushRefused(t *testing.T, code string, roots ...Root) *Error {
 	return e
 }
 
+// originOpenProject opens the project at dir with its private git
+// directory under storeDir, and closes it when the test ends.
+func originOpenProject(t *testing.T, storeDir, dir string) *project {
+	t.Helper()
+	proj, err := openProject(t.Context(), storeDir, dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, proj.close()) })
+	return proj
+}
+
 // buildTestSnapshot builds a snapshot of dir in a new store.
 func buildTestSnapshot(t *testing.T, dir string) (*store, snapshot) {
 	t.Helper()
-	proj, err := openProject(t.Context(), dir)
-	require.NoError(t, err)
-	st, err := openStore(t.Context(), filepath.Join(t.TempDir(), "store"), proj)
+	storeDir := filepath.Join(t.TempDir(), "store")
+	proj := originOpenProject(t, storeDir, dir)
+	st, err := openStore(t.Context(), storeDir, proj)
 	require.NoError(t, err)
 	snap, err := st.buildSnapshot(t.Context(), proj, nil)
 	require.NoError(t, err)
@@ -809,8 +818,7 @@ func TestExcludeTextPutsRepositoryRulesLast(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, os.Remove(globalIgnore)) })
 	writeFile(t, src, "cache", "cached\n")
 	require.Contains(t, runGit(t, src, "status", "--porcelain", "--ignored", "--", "cache"), "!! cache")
-	proj, err := openProject(t.Context(), src)
-	require.NoError(t, err)
+	proj := originOpenProject(t, filepath.Join(t.TempDir(), "store"), src)
 
 	text, err := proj.excludeText(t.Context())
 
@@ -1069,4 +1077,378 @@ func TestFetchAgainOffersFetchedCapture(t *testing.T) {
 	require.Len(t, reqs, 1)
 	assert.Equal(t, first.report.Captured, reqs[0].Name)
 	assert.Contains(t, reqs[0].Have, first.report.Snapshot)
+}
+
+// originEnableWorktreeConfig turns on extensions.worktreeConfig in repo,
+// which makes git read <git dir>/config.worktree.
+func originEnableWorktreeConfig(t *testing.T, repo string) {
+	t.Helper()
+	runGit(t, repo, "config", "extensions.worktreeConfig", "true")
+}
+
+// originPrivateDirs lists the private git directories left in storeDir.
+func originPrivateDirs(t *testing.T, storeDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(storeDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	var dirs []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), privateGitDirPrefix) {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	return dirs
+}
+
+type originEntryState struct {
+	mode    fs.FileMode
+	size    int64
+	modTime int64
+}
+
+// originGitDirEntries records each entry directly in repo's .git.
+func originGitDirEntries(t *testing.T, repo string) map[string]originEntryState {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(repo, ".git"))
+	require.NoError(t, err)
+	states := map[string]originEntryState{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		require.NoError(t, err)
+		states[entry.Name()] = originEntryState{mode: info.Mode(), size: info.Size(), modTime: info.ModTime().UnixNano()}
+	}
+	return states
+}
+
+func TestPushRefusesWorktreeConfigSettings(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	originEnableWorktreeConfig(t, src)
+	marker := "origin-planted-marker-7c1f"
+	secret := filepath.Join(t.TempDir(), "secret")
+	require.NoError(t, os.WriteFile(secret, []byte(marker+"\n"), 0o600))
+	config := filepath.Join(src, ".git", "config.worktree")
+	writeFile(t, src, ".git/config.worktree", "[core]\n\texcludesFile = "+secret+"\n")
+	origin := Origin{StoreDir: filepath.Join(t.TempDir(), "store"), Node: "node1"}
+	var conn recordingConn
+
+	_, err := Push(t.Context(), &conn, origin, []Root{{Dir: src, Target: newTarget(t)}})
+
+	e := requireCode(t, err, CodeUnsupportedProject)
+	assert.Contains(t, e.Message, config)
+	assert.Contains(t, e.Message, `"core.excludesfile"`)
+	assert.Contains(t, e.Message, "per-worktree git settings")
+	assert.NotContains(t, conn.written.String(), marker)
+	for _, req := range sentRequests(conn.written.Bytes()) {
+		assert.NotContains(t, req.Exclude, marker)
+	}
+	assert.Empty(t, originPrivateDirs(t, origin.StoreDir))
+}
+
+func TestPushRefusesUnreadableWorktreeConfig(t *testing.T) {
+	requireGit(t)
+	cases := map[string]struct {
+		plant func(t *testing.T, path string)
+		cause string
+	}{
+		"include": {
+			plant: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("[include]\n\tpath = /etc/gitconfig\n"), 0o644))
+			},
+			cause: `"include.path"`,
+		},
+		"unparseable": {
+			plant: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("[core\n"), 0o644))
+			},
+			cause: "git can't read",
+		},
+		"symlink": {
+			plant: func(t *testing.T, path string) {
+				clean := filepath.Join(t.TempDir(), "config.worktree")
+				require.NoError(t, os.WriteFile(clean, []byte("[index]\n\tsparse = false\n"), 0o644))
+				require.NoError(t, os.Symlink(clean, path))
+			},
+			cause: "symlink",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			src := newOriginRepo(t)
+			originEnableWorktreeConfig(t, src)
+			config := filepath.Join(src, ".git", "config.worktree")
+			tc.plant(t, config)
+
+			e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+			assert.Contains(t, e.Message, config)
+			assert.Contains(t, e.Message, tc.cause)
+		})
+	}
+}
+
+func TestProjectGitUsesPrivateGitDir(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	originEnableWorktreeConfig(t, src)
+	writeFile(t, src, ".git/config.worktree", "[index]\n\tsparse = false\n")
+	storeDir := filepath.Join(t.TempDir(), "store")
+
+	proj := originOpenProject(t, storeDir, src)
+
+	assert.Equal(t, storeDir, filepath.Dir(proj.privateDir))
+	assert.Contains(t, proj.git.env, "GIT_DIR="+proj.privateDir)
+	assert.NotContains(t, proj.git.env, "GIT_DIR="+filepath.Join(src, ".git"))
+	info, err := os.Stat(proj.privateDir)
+	require.NoError(t, err)
+	assert.Equal(t, fs.FileMode(0o700), info.Mode().Perm())
+	entries, err := os.ReadDir(proj.privateDir)
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.ElementsMatch(t, []string{"HEAD", "commondir"}, names)
+	assert.Equal(t, readFile(t, src, ".git/HEAD"), readFile(t, proj.privateDir, "HEAD"))
+	assert.Equal(t, filepath.Join(src, ".git")+"\n", readFile(t, proj.privateDir, "commondir"))
+
+	st, err := openStore(t.Context(), storeDir, proj)
+	require.NoError(t, err)
+	snap, err := st.buildSnapshot(t.Context(), proj, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "hello\n", snapshotBlob(t, st, snap.id, "README.md"))
+	assert.NoFileExists(t, filepath.Join(proj.privateDir, "config.worktree"))
+}
+
+func TestSnapshotIgnoresWorktreeConfigWrittenAfterCheck(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	originEnableWorktreeConfig(t, src)
+	writeFile(t, src, ".git/config.worktree", "[core]\n\tbare = false\n")
+	storeDir := filepath.Join(t.TempDir(), "store")
+	proj := originOpenProject(t, storeDir, src)
+	rules := filepath.Join(t.TempDir(), "rules")
+	require.NoError(t, os.WriteFile(rules, []byte("planted.txt\n"), 0o600))
+	writeFile(t, src, ".git/config.worktree", "[core]\n\texcludesFile = "+rules+"\n")
+	writeFile(t, src, "planted.txt", "kept\n")
+	st, err := openStore(t.Context(), storeDir, proj)
+	require.NoError(t, err)
+
+	snap, err := st.buildSnapshot(t.Context(), proj, nil)
+
+	require.NoError(t, err)
+	assert.NotContains(t, snap.exclude, "planted.txt")
+	assert.Equal(t, "kept\n", snapshotBlob(t, st, snap.id, "planted.txt"))
+}
+
+func TestSnapshotIgnoresWorktreeConfigWithExtensionOff(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	rules := filepath.Join(t.TempDir(), "rules")
+	require.NoError(t, os.WriteFile(rules, []byte("planted.txt\n"), 0o600))
+	writeFile(t, src, ".git/config.worktree", "[core]\n\texcludesFile = "+rules+"\n")
+	writeFile(t, src, "planted.txt", "kept\n")
+
+	st, snap := buildTestSnapshot(t, src)
+
+	assert.NotContains(t, snap.exclude, "planted.txt")
+	assert.Equal(t, "kept\n", snapshotBlob(t, st, snap.id, "planted.txt"))
+}
+
+func TestPushRefusesSparseCheckoutInWorktreeConfig(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	originEnableWorktreeConfig(t, src)
+	writeFile(t, src, ".git/config.worktree", "[core]\n\tsparseCheckout = true\n")
+
+	e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, "uses sparse checkout")
+}
+
+func TestPushInspectsLinkedWorktreeConfig(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	originEnableWorktreeConfig(t, src)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, src, "worktree", "add", "-q", wt)
+	writeFile(t, src, ".git/config.worktree", "[alias]\n\tmainonly = status\n")
+	wtGitDir := filepath.Join(src, ".git", "worktrees", "wt")
+	writeFile(t, wtGitDir, "config.worktree", "[index]\n\tsparse = false\n")
+	writeFile(t, wt, "wip.txt", "worktree work\n")
+	target := newTarget(t)
+	root := Root{Dir: wt, Target: target}
+
+	h.mustPush(root)
+	assert.Equal(t, "worktree work\n", readFile(t, target, "wip.txt"))
+
+	writeFile(t, wtGitDir, "config.worktree", "[alias]\n\twtonly = status\n")
+	out := h.push(t.Context(), root)
+	e := requireCode(t, out.err, CodeUnsupportedProject)
+	assert.Contains(t, e.Message, filepath.Join("worktrees", "wt", "config.worktree"))
+	assert.Contains(t, e.Message, `"alias.wtonly"`)
+}
+
+func TestPushChecksHeadFile(t *testing.T) {
+	requireGit(t)
+	t.Run("detached", func(t *testing.T) {
+		h := newHarness(t)
+		src := newOriginRepo(t)
+		runGit(t, src, "checkout", "-q", "--detach")
+		target := newTarget(t)
+
+		h.mustPush(Root{Dir: src, Target: target})
+
+		assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+	})
+	cases := map[string]struct {
+		plant func(t *testing.T, head string)
+		cause string
+	}{
+		"symlink": {
+			plant: func(t *testing.T, head string) {
+				require.NoError(t, os.Remove(head))
+				require.NoError(t, os.Symlink("refs/heads/main", head))
+			},
+			cause: "symlink",
+		},
+		"unknown content": {
+			plant: func(t *testing.T, head string) {
+				require.NoError(t, os.WriteFile(head, []byte("ref: refs/heads/main"), 0o644))
+			},
+			cause: `holds "ref: refs/heads/main"`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			src := newOriginRepo(t)
+			head := filepath.Join(src, ".git", "HEAD")
+			tc.plant(t, head)
+
+			e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+			assert.Contains(t, e.Message, head)
+			assert.Contains(t, e.Message, tc.cause)
+		})
+	}
+}
+
+func TestPrivateGitDirIsRemovedAfterEachRequest(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+
+	h.mustPush(root)
+	require.DirExists(t, h.origin.StoreDir)
+	assert.Empty(t, originPrivateDirs(t, h.origin.StoreDir), "after a push")
+
+	writeFile(t, target, "result.txt", "made on the target\n")
+	out := h.fetch(root)
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	require.NotEmpty(t, out.report.Fetched)
+	assert.Empty(t, originPrivateDirs(t, h.origin.StoreDir), "after a fetch")
+
+	writeFile(t, src, ".gitattributes", "*.bin filter=lfs\n")
+	writeFile(t, src, "model.bin", "weights\n")
+	refused := h.push(t.Context(), root)
+	requireCode(t, refused.err, CodeUnsupportedProject)
+	assert.Empty(t, originPrivateDirs(t, h.origin.StoreDir), "after a refused push")
+}
+
+func TestFetchReplacesPlantedSymbolicRef(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	writeFile(t, target, "result.txt", "made on the target\n")
+	pushed := h.mustPush(root)
+	name := pushed[0].Captured
+	require.NotEmpty(t, name)
+	mainID := runGit(t, src, "rev-parse", "refs/heads/main")
+	dest := "refs/tau/node1/" + name
+	runGit(t, src, "symbolic-ref", dest, "refs/heads/main")
+
+	out := h.fetchCapture(root, name)
+
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	assert.Equal(t, dest, out.report.Fetched)
+	assert.Equal(t, mainID, runGit(t, src, "rev-parse", "refs/heads/main"))
+	_, err := projectGit(src).run(t.Context(), "symbolic-ref", "-q", dest)
+	assert.Equal(t, 1, exitCode(err), "%s should no longer be a symbolic ref", dest)
+	assert.Equal(t, out.report.Snapshot+"\n", runGit(t, src, "rev-parse", dest))
+	assert.Equal(t, "made on the target\n", runGit(t, src, "show", out.report.Snapshot+":result.txt"))
+}
+
+func TestFetchRefusesSymlinkedRefDirectory(t *testing.T) {
+	for _, rel := range []string{"refs/tau", "refs/tau/node1"} {
+		t.Run(rel, func(t *testing.T) {
+			h := newHarness(t)
+			src := newOriginRepo(t)
+			target := newTarget(t)
+			root := Root{Dir: src, Target: target}
+			h.mustPush(root)
+			writeFile(t, target, "result.txt", "made on the target\n")
+			outside := t.TempDir()
+			link := filepath.Join(src, ".git", filepath.FromSlash(rel))
+			require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+			require.NoError(t, os.Symlink(outside, link))
+
+			out := h.fetch(root)
+
+			e := requireCode(t, out.err, CodeUnsupportedProject)
+			assert.Contains(t, e.Message, link)
+			assert.Empty(t, out.report.Fetched)
+			entries, err := os.ReadDir(outside)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestPushWithSplitIndexLeavesGitDirectoryAlone(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	runGit(t, src, "config", "core.splitIndex", "true")
+	runGit(t, src, "update-index", "--split-index")
+	writeFile(t, src, "staged.txt", "staged\n")
+	runGit(t, src, "add", "staged.txt")
+	shared, err := filepath.Glob(filepath.Join(src, ".git", "sharedindex.*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, shared)
+	before := originGitDirEntries(t, src)
+	target := newTarget(t)
+
+	h.mustPush(Root{Dir: src, Target: target})
+
+	assert.Equal(t, treeFiles(t, src), treeFiles(t, target))
+	assert.Equal(t, "staged\n", readFile(t, target, "staged.txt"))
+	assert.Equal(t, before, originGitDirEntries(t, src))
+}
+
+func TestPushWithoutIndexKeepsTrackedIgnoredFiles(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	writeFile(t, src, "settings.local", "tracked\n")
+	runGit(t, src, "add", "settings.local")
+	runGit(t, src, "commit", "-q", "-m", "settings")
+	writeFile(t, src, ".gitignore", "*.log\nbuild/\n*.local\n")
+	index := filepath.Join(src, ".git", "index")
+	require.NoError(t, os.Remove(index))
+	target := newTarget(t)
+
+	reports := h.mustPush(Root{Dir: src, Target: target})
+
+	st := isolatedGit(filepath.Join(h.origin.StoreDir, dirKey(src)+".git"))
+	blob, err := st.run(t.Context(), "cat-file", "blob", reports[0].Snapshot+":settings.local")
+	require.NoError(t, err)
+	assert.Equal(t, "tracked\n", string(blob))
+	assert.Equal(t, "tracked\n", readFile(t, target, "settings.local"))
+	assert.NoFileExists(t, index)
 }
