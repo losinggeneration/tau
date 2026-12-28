@@ -390,6 +390,12 @@ func decodeNodes(data []byte) ([]nodeConfig, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("parse: unexpected data after the node list")
 	}
+	// An earlier build accepted more commands at once than a node runs, and
+	// the file may be edited by hand. Such a value means as many as a node
+	// runs, so one entry can't make every node unreadable.
+	for i := range f.Nodes {
+		f.Nodes[i].MaxCommands = min(f.Nodes[i].MaxCommands, maxNodeMaxCommands)
+	}
 	if err := validateNodes(f.Nodes); err != nil {
 		return nil, err
 	}

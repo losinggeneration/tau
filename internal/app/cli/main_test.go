@@ -1184,6 +1184,8 @@ func TestNormalizeOptionalResumeArgs(t *testing.T) {
 		{name: "long_equals_empty", args: []string{"tau", "--resume="}, want: []string{"tau", "--resume="}},
 		{name: "after_delimiter", args: []string{"tau", "--", "-r"}, want: []string{"tau", "--", "-r"}},
 		{name: "node_run_command", args: []string{"tau", "node", "run", "n64", "ls", "-r"}, want: []string{"tau", "node", "run", "n64", "ls", "-r"}},
+		{name: "before_node_run", args: []string{"tau", "-r", "node", "run", "n64", "ls"}, want: []string{"tau", "--resume=", "node", "run", "n64", "ls"}},
+		{name: "session_named_node", args: []string{"tau", "-r", "node", "list"}, want: []string{"tau", "-r", "node", "list"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1979,6 +1981,7 @@ func TestRootPreScansStopAtNodeRunCommand(t *testing.T) {
 		{name: "after the remote command's --", args: []string{"tau", "node", "run", "n64", "--", "mytool", "--config-dir", "/x"}},
 		{name: "before node run", args: []string{"tau", "--config-dir", "/tmp/d", "node", "run", "n64", "ls"}, want: "/tmp/d"},
 		{name: "another node command", args: []string{"tau", "node", "sync", "n64", "--config-dir=/tmp/e"}, want: "/tmp/e"},
+		{name: "node run as a flag's value", args: []string{"tau", "--message", "node", "run", "--config-dir", "/p"}, want: "/p"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TAU_CONFIG_DIR", "")

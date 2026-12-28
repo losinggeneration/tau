@@ -625,7 +625,7 @@ func TestNodeStoreSettingsOnLoad(t *testing.T) {
 	}{
 		{name: "written before the settings", data: `{"nodes":[{"name":"a","destination":"h"}]}`, want: []nodeConfig{{Name: "a", Destination: "h"}}},
 		{name: "both settings", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":true,"max_commands":4}]}`, want: []nodeConfig{{Name: "a", Destination: "h", AgentCommands: true, MaxCommands: 4}}},
-		{name: "more than the node runs", data: `{"nodes":[{"name":"a","destination":"h","max_commands":5}]}`, wantErr: "max_commands"},
+		{name: "more than the node runs", data: `{"nodes":[{"name":"a","destination":"h","max_commands":5}]}`, want: []nodeConfig{{Name: "a", Destination: "h", MaxCommands: 4}}},
 		{name: "negative commands", data: `{"nodes":[{"name":"a","destination":"h","max_commands":-1}]}`, wantErr: "max_commands"},
 		{name: "agent commands not a boolean", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":"on"}]}`, wantErr: "parse"},
 	} {
@@ -641,6 +641,42 @@ func TestNodeStoreSettingsOnLoad(t *testing.T) {
 			assert.Equal(t, tc.want, nodes)
 		})
 	}
+}
+
+func TestNodeCommandsRepairStoredMaxCommandsAboveLimit(t *testing.T) {
+	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	policy, err := sandbox.Dir()
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(policy, 0o700))
+	path := filepath.Join(policy, "nodes.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"nodes":[{"name":"big","destination":"big","max_commands":8},{"name":"web","destination":"web"}]}`), 0o600))
+
+	nodes, err := newNodeStore(policy).List()
+	require.NoError(t, err, "one node's setting made the whole list unreadable")
+	assert.Equal(t, []nodeConfig{{Name: "big", Destination: "big", MaxCommands: 4}, {Name: "web", Destination: "web"}}, nodes)
+	peers, err := newNodeStore(policy).Peers()
+	require.NoError(t, err)
+	assert.Equal(t, []coord.Peer{{Name: "big", Destination: "big", MaxCommands: 4}, {Name: "web", Destination: "web"}}, peers)
+
+	out, err := runNodeCommand(t, "list")
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 3)
+	assert.Equal(t, []string{"big", "big", "tau", "off", "4"}, strings.Fields(lines[1]))
+	assert.Equal(t, []string{"web", "web", "tau", "off", "1"}, strings.Fields(lines[2]))
+
+	out, err = runNodeCommand(t, "set", "big", "--max-commands", "2")
+	require.NoError(t, err)
+	assert.Equal(t, "big: agent commands off, at most 2 commands at once\n", out)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"max_commands": 2`)
+	assert.NotContains(t, string(data), `"max_commands": 8`)
+
+	_, err = runNodeCommand(t, "set", "big", "--max-commands", "8")
+	require.Error(t, err)
+	assert.Equal(t, ExitUserError, nodeExitCode(t, err), "set accepted more commands than a node runs")
 }
 
 func TestNodeSettingsText(t *testing.T) {

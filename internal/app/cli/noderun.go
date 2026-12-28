@@ -36,6 +36,9 @@ const (
 	// processGroupPoll is how often a stopping command's process group is
 	// checked for processes left.
 	processGroupPoll = 20 * time.Millisecond
+	// nodeLeaseAttempts bounds how often a lease starts over because a sync
+	// granted the directory other extra roots while it was being locked.
+	nodeLeaseAttempts = 3
 )
 
 var errProcessesRemain = errors.New("processes of the command are still running")
@@ -71,6 +74,9 @@ type nodeCommandRunner struct {
 	reap time.Duration
 	// signalGroup sends sig to the process group whose ID is group.
 	signalGroup func(group int, sig syscall.Signal) error
+	// extraRoots returns the extra roots sync granted project that are still
+	// mirrors, as grantedRoots does.
+	extraRoots func(policyDir, stateDir, project string) ([]string, error)
 }
 
 // signalProcessGroup sends sig to the process group whose ID is group.
@@ -100,6 +106,7 @@ func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeComman
 		grace:       nodeCommandGrace,
 		reap:        nodeCommandReap,
 		signalGroup: signalProcessGroup,
+		extraRoots:  grantedRoots,
 	}, nil
 }
 
@@ -117,19 +124,45 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), erro
 			Message: "the sandbox isn't usable on this node, and commands from other machines run only inside it",
 		}
 	}
-	roots, err := grantedRoots(r.policyDir, r.stateDir, dir)
-	if err != nil {
-		return nil, err
-	}
-	release, err := nodesync.HoldMirrors(ctx, r.stateDir, append([]string{dir}, roots...)...)
-	if err != nil {
-		return nil, fmt.Errorf("keep %s from being synced: %w", dir, err)
-	}
-	return func() {
-		if err := release(); err != nil {
-			slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
+	for range nodeLeaseAttempts {
+		roots, err := r.extraRoots(r.policyDir, r.stateDir, dir)
+		if err != nil {
+			return nil, err
 		}
-	}, nil
+		release, err := nodesync.HoldMirrors(ctx, r.stateDir, append([]string{dir}, roots...)...)
+		if err != nil {
+			return nil, fmt.Errorf("keep %s from being synced: %w", dir, err)
+		}
+		// A grant for dir is written under dir's lock, taken exclusively, so
+		// none completes while dir is held: the roots read now are the ones
+		// run mounts.
+		held, err := r.extraRoots(r.policyDir, r.stateDir, dir)
+		if err == nil {
+			err = r.checkDirectory(dir)
+		}
+		if err == nil && sameRoots(roots, held) {
+			return func() {
+				if err := release(); err != nil {
+					slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
+				}
+			}, nil
+		}
+		if releaseErr := release(); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("release the synced directories of %s: %w", dir, releaseErr))
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("the extra roots synced with %s kept changing while the command started; try again", dir)
+}
+
+// sameRoots reports whether a and b hold the same roots, in any order.
+func sameRoots(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }
 
 // checkDirectory refuses dir unless it is its own real path and a mirror
@@ -353,19 +386,53 @@ func nodeCommandEnvironment(env []string) []string {
 }
 
 // nodeRunArgsStart returns the index in args, a whole command line, of the
-// first argument after the words "node run", or len(args) when they don't
-// come before any "--". What follows belongs to `tau node run` and to the
-// command it runs on a node, so the scans of the root's arguments stop there.
+// first argument after the subcommand words "node run", or len(args) when
+// the subcommand is something else. What follows belongs to `tau node run`
+// and to the command it runs on a node, so the scans of the root's arguments
+// stop there. The subcommand is the first word that is neither a flag nor a
+// root flag's value, before any "--". A flag the root doesn't know, such as
+// a plugin's, is taken to have no value.
 func nodeRunArgsStart(args []string) int {
-	for i := 2; i < len(args); i++ {
-		if args[i-1] == "--" {
-			break
-		}
-		if args[i-1] == "node" && args[i] == "run" {
-			return i + 1
+	valued := rootValueFlags()
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return len(args)
+		case len(arg) > 1 && arg[0] == '-':
+			name := strings.TrimPrefix(arg[1:], "-")
+			if _, ok := valued[name]; ok {
+				i++
+			}
+		case arg == "node" && i+1 < len(args) && args[i+1] == "run":
+			return i + 2
+		default:
+			return len(args)
 		}
 	}
 	return len(args)
+}
+
+// rootValueFlags returns the names of the root's flags that take the next
+// argument as their value when written without "=". A name a boolean flag
+// also uses counts as taking none. So do -r and --resume, whose value is
+// optional: a word after them is more likely the subcommand than a session.
+func rootValueFlags() map[string]struct{} {
+	valued := make(map[string]struct{})
+	noValue := []string{"resume", "r"}
+	for _, flag := range slices.Concat(RootFlags, ConversationFlags) {
+		if _, ok := flag.(*cli.BoolFlag); ok {
+			noValue = append(noValue, flag.Names()...)
+			continue
+		}
+		for _, name := range flag.Names() {
+			valued[name] = struct{}{}
+		}
+	}
+	for _, name := range noValue {
+		delete(valued, name)
+	}
+	return valued
 }
 
 const nodeRunUsage = "usage: tau node run [flags] <node> [flags] [--] <command> [args...]; flags: [--project DIR] [--no-sync] [--timeout DURATION] [--result PATH]... [--socket PATH]"
@@ -474,8 +541,15 @@ func nodeRunTimeout(s string) (time.Duration, error) {
 	return d, nil
 }
 
-// nodeRunResults checks the --result paths.
-func nodeRunResults(paths []string) ([]string, error) {
+// nodeRunResults checks the --result paths and drops repeats, keeping the
+// first of each, since the node sends a file once for each time it is named.
+func nodeRunResults(named []string) ([]string, error) {
+	var paths []string
+	for _, p := range named {
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
 	if len(paths) > coord.MaxCommandResults {
 		return nil, fmt.Errorf("at most %d result files are supported", coord.MaxCommandResults)
 	}

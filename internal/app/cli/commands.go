@@ -782,7 +782,10 @@ func normalizeOptionalResumeArgs(args []string) []string {
 		}
 		switch out[i] {
 		case "--resume", "-r":
-			if i+1 >= len(out) || strings.HasPrefix(out[i+1], "-") {
+			// nodeRunArgsStart reads "node run" right after it as the
+			// subcommand, not a session.
+			subcommand := i+3 == end && out[i+1] == "node" && out[i+2] == "run"
+			if i+1 >= len(out) || strings.HasPrefix(out[i+1], "-") || subcommand {
 				out[i] = "--resume="
 			}
 		}

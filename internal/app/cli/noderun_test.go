@@ -57,6 +57,7 @@ func testNodeRunner(t *testing.T) (r *nodeCommandRunner, base, mirror string, wr
 		grace:       time.Second,
 		reap:        time.Second,
 		signalGroup: signalProcessGroup,
+		extraRoots:  grantedRoots,
 	}
 	return r, base, mirror, wrapped
 }
@@ -800,8 +801,32 @@ func TestNodeRunFlags(t *testing.T) {
 		require.Error(t, err, "result %q was accepted", bad)
 		assert.Contains(t, err.Error(), fmt.Sprintf("%q", bad), "the refusal doesn't name the path")
 	}
-	_, err = nodeRunResults(make([]string, coord.MaxCommandResults+1))
+	tooMany := make([]string, coord.MaxCommandResults+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("f%d.txt", i)
+	}
+	_, err = nodeRunResults(tooMany)
 	require.ErrorContains(t, err, "at most 16")
+	results, err = nodeRunResults(append(tooMany[1:], tooMany[1]))
+	require.NoError(t, err, "a repeated path counted against the limit")
+	assert.Equal(t, tooMany[1:], results)
+}
+
+func TestNodeRunDropsRepeatedResults(t *testing.T) {
+	root := newRootCommand()
+	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	var results []string
+	nodeRunSubcommand(t, root).Action = func(_ context.Context, cmd *cli.Command) error {
+		if _, _, err := nodeRunArgs(cmd); err != nil {
+			return err
+		}
+		var err error
+		results, err = nodeRunResults(cmd.StringSlice("result"))
+		return err
+	}
+	args := []string{"tau", "node", "run", "n64", "--result", "a", "--result", "a", "--result", "b", "--", "make"}
+	require.NoError(t, root.Run(t.Context(), args))
+	assert.Equal(t, []string{"a", "b"}, results)
 }
 
 func TestNodeRunExitCode(t *testing.T) {
@@ -933,10 +958,20 @@ func TestNodeRunArgsStart(t *testing.T) {
 	}{
 		{[]string{"tau"}, 1},
 		{[]string{"tau", "node", "run"}, 3},
-		{[]string{"tau", "node", "run", "n64", "mytool", "--config-dir", "/x"}, 3},
-		{[]string{"tau", "--config-dir", "/c", "node", "run", "n64", "ls"}, 5},
+		{[]string{"tau", "node", "run", "n64", "x", "--config-dir", "/x"}, 3},
+		{[]string{"tau", "--config-dir", "/c", "node", "run", "n64", "x"}, 5},
+		{[]string{"tau", "--model=x", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "--message", "node", "run", "--config-dir", "/p"}, 6},
+		{[]string{"tau", "--model", "node", "run"}, 4},
+		{[]string{"tau", "review", "the", "node", "run", "output"}, 6},
+		{[]string{"tau", "--", "node", "run"}, 4},
+		{[]string{"tau", "node", "list"}, 3},
+		{[]string{"tau", "-r", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "--resume", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "--verbose", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "--plugin-flag", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "-session", "s1", "node", "run", "n64", "x"}, 5},
 		{[]string{"tau", "node", "sync", "n64"}, 4},
-		{[]string{"tau", "--", "node", "run", "n64"}, 5},
 		{[]string{"tau", "run", "node"}, 3},
 	} {
 		assert.Equal(t, tc.want, nodeRunArgsStart(tc.args), "%q", tc.args)
@@ -1020,4 +1055,71 @@ func TestNodeCommandRunnerLeaseHoldsProjectAndGrantedRoots(t *testing.T) {
 	}
 	release()
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
+}
+
+// leaseRootsMirrors makes two mirrors, a and b, beside the project of r,
+// grants the project a, and returns the lock files, none of them held.
+func leaseRootsMirrors(t *testing.T, r *nodeCommandRunner, base, mirror string) (a, b string, free map[string]bool) {
+	t.Helper()
+	a, b = filepath.Join(base, "a"), filepath.Join(base, "b")
+	syncMirror(t, r.stateDir, a)
+	syncMirror(t, r.stateDir, b)
+	require.NoError(t, writeGrants(r.policyDir, mirror, []string{a}))
+	free = heldMirrorLocks(t, r.stateDir)
+	require.Len(t, free, 3, "the project and both roots each have a lock")
+	for name, held := range free {
+		require.False(t, held, "%s is held before the lease", name)
+	}
+	return a, b, free
+}
+
+func TestNodeCommandRunnerLeaseHoldsRootsGrantedWhileLocking(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	a, b, free := leaseRootsMirrors(t, r, base, mirror)
+	var reads int
+	// The grant gains b after the lease first reads the grants, before it
+	// takes the locks.
+	r.extraRoots = func(policyDir, stateDir, project string) ([]string, error) {
+		reads++
+		roots, err := grantedRoots(policyDir, stateDir, project)
+		if err == nil && reads == 1 {
+			err = writeGrants(policyDir, project, []string{a, b})
+		}
+		return roots, err
+	}
+
+	release, err := r.lease(t.Context(), mirror)
+	require.NoError(t, err)
+
+	for name, held := range heldMirrorLocks(t, r.stateDir) {
+		assert.True(t, held, "%s could be synced during the lease", name)
+	}
+	release()
+	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
+}
+
+func TestNodeCommandRunnerLeaseGivesUpWhileRootsKeepChanging(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	a, b, free := leaseRootsMirrors(t, r, base, mirror)
+	var reads int
+	// Every read finds the grant changed since the one before.
+	r.extraRoots = func(policyDir, stateDir, project string) ([]string, error) {
+		reads++
+		roots, err := grantedRoots(policyDir, stateDir, project)
+		if err != nil {
+			return nil, err
+		}
+		next := []string{a, b}
+		if reads%2 == 0 {
+			next = []string{a}
+		}
+		return roots, writeGrants(policyDir, project, next)
+	}
+
+	release, err := r.lease(t.Context(), mirror)
+
+	assert.Nil(t, release)
+	require.ErrorContains(t, err, "the extra roots synced with "+mirror+" kept changing")
+	assert.Equal(t, 2*nodeLeaseAttempts, reads)
+	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "a lease that gave up still holds a lock")
 }
