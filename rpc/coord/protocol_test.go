@@ -114,7 +114,7 @@ func TestSyncProjectFrameRoundTrip(t *testing.T) {
 	for i := range roots {
 		roots[i] = SyncRoot{
 			Directory: "/work/a", Target: "/home/n64/work/a", Snapshot: "abc", Files: 3, Bytes: 4096,
-			Unchanged: i%2 == 0, Captured: "cap", Dropped: dropped, Fetched: "refs/tau/n64", Kept: "refs/tau/kept/n64",
+			Unchanged: i%2 == 0, Captured: "cap", Dropped: dropped, Fetched: "refs/tau/n64", Kept: "20261228T101500Z-abc12345",
 		}
 	}
 	want := SyncReport{Roots: roots, DurationMS: 1500}

@@ -1431,7 +1431,7 @@ func TestSyncProject(t *testing.T) {
 	if !c.CanSyncProjects() {
 		t.Fatalf("CanSyncProjects = false with operations %q", c.welcome.Operations)
 	}
-	want := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1, Fetched: "refs/tau/n64", Kept: "refs/tau/kept/n64"}}, DurationMS: 20}
+	want := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1, Fetched: "refs/tau/n64", Kept: "20261228T101500Z-abc12345"}}, DurationMS: 20}
 	type result struct {
 		report coord.SyncReport
 		err    error
