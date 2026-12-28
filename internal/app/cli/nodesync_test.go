@@ -290,6 +290,12 @@ func TestInstanceUsingRecordedMirror(t *testing.T) {
 			require.NoError(t, os.RemoveAll(sub))
 			require.NoError(t, os.Symlink(other, sub))
 		}},
+		{"its directory became a link to a project outside every mirror", func(t *testing.T, sub, _ string) {
+			outside := filepath.Join(filepath.Dir(filepath.Dir(sub)), "outside")
+			require.NoError(t, os.MkdirAll(filepath.Join(outside, ".git"), 0o700))
+			require.NoError(t, os.RemoveAll(sub))
+			require.NoError(t, os.Symlink(outside, sub))
+		}},
 		{"its directory is gone", func(t *testing.T, sub, _ string) {
 			require.NoError(t, os.RemoveAll(sub))
 		}},
