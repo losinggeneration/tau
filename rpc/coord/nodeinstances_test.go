@@ -211,7 +211,7 @@ func dialWith(t *testing.T, h *harness, hello Frame) *Link {
 // startN64 runs the coordinator a nodeRig links to.
 func startN64(t *testing.T, opts ...RecoverableOption) *harness {
 	t.Helper()
-	node := startCoordinator(t, nil, launchTimeout, append([]RecoverableOption{withNode(Node{NodeID: "n64", Sandbox: true}), WithIsolatedInstances()}, opts...)...)
+	node := startCoordinator(t, nil, launchTimeout, append([]RecoverableOption{withNode(Node{NodeID: "n64", Sandbox: true}), WithIsolatedInstances(), allowPeerStarts()}, opts...)...)
 	node.client()
 	return node
 }

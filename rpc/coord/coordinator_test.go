@@ -2256,7 +2256,7 @@ func recordLaunches(launches chan<- LaunchRequest) func(*harness) LaunchFunc {
 func TestPeerStartsInstancesInTheSandbox(t *testing.T) {
 	launches := make(chan LaunchRequest, 4)
 	record := recordLaunches(launches)
-	h := startCoordinator(t, record, launchTimeout, WithIsolatedInstances())
+	h := startCoordinator(t, record, launchTimeout, WithIsolatedInstances(), allowPeerStarts())
 	p := dialPeer(t, h)
 	session := uuid.NewString()
 	for _, tc := range []struct {
@@ -2312,9 +2312,10 @@ func TestNodeStartAdvertising(t *testing.T) {
 		opts []RecoverableOption
 		want bool
 	}{
-		"isolated in the sandbox":      {opts: []RecoverableOption{WithIsolatedInstances()}, want: true},
-		"not isolated":                 {},
-		"isolated outside the sandbox": {opts: []RecoverableOption{WithIsolatedInstances(), WithoutSandbox()}},
+		"isolated in the sandbox":                 {opts: []RecoverableOption{WithIsolatedInstances(), allowPeerStarts()}, want: true},
+		"isolated in the sandbox without a check": {opts: []RecoverableOption{WithIsolatedInstances()}},
+		"not isolated":                            {opts: []RecoverableOption{allowPeerStarts()}},
+		"isolated outside the sandbox":            {opts: []RecoverableOption{WithIsolatedInstances(), WithoutSandbox(), allowPeerStarts()}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
@@ -2418,7 +2419,7 @@ func TestPeerStartSettlesProjectTrust(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			launches := make(chan LaunchRequest, 1)
 			ft := &fakeTrust{undecided: tc.undecided, undecidedErr: tc.undecidedErr, grantErr: tc.grantErr}
-			h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+			h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()), allowPeerStarts())
 			dir := resolvedDir(t, h.cwd)
 			got := dialTrustingPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd, Trust: tc.answer})
 			if tc.code == "" {
@@ -2448,7 +2449,7 @@ func TestPeerStartSettlesProjectTrust(t *testing.T) {
 func TestPeerTrustRefusalLeavesNoReceipt(t *testing.T) {
 	h := newRecoverableHarness(t)
 	ft := &fakeTrust{undecided: true}
-	h.run(WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	h.run(WithIsolatedInstances(), WithProjectTrust(ft.trust()), allowPeerStarts())
 	p := dialTrustingPeer(t, &harness{t: t, path: h.path})
 	start := Frame{Type: TypeStartInstance, ID: "start", RequestID: launchIDAt(time.Now().Add(time.Second)), CWD: h.cwd}
 	wantError(t, p.request(start), "start", CodeTrustRequired)
@@ -2470,7 +2471,7 @@ func TestPeerTrustRefusalLeavesNoReceipt(t *testing.T) {
 func TestPeerThatCantAnswerTrustIsNeverAsked(t *testing.T) {
 	launches := make(chan LaunchRequest, 2)
 	ft := &fakeTrust{undecided: true}
-	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()), allowPeerStarts())
 	older := dialPeer(t, h)
 	for _, f := range []Frame{
 		{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd},
@@ -2504,6 +2505,188 @@ func TestLocalStartSkipsProjectTrust(t *testing.T) {
 		{Type: TypeStartInstance, ID: "trust", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes},
 	} {
 		wantMessage(t, request(t, c, f), f.ID, CodeInvalidFrame, local)
+	}
+}
+
+func allowPeerStarts() RecoverableOption {
+	return WithPeerStarts(func(context.Context, PeerStart) error { return nil })
+}
+
+// startCheck records the peer starts a coordinator asks about and answers
+// each with err.
+type startCheck struct {
+	mu     sync.Mutex
+	err    error
+	starts []PeerStart
+}
+
+func (s *startCheck) check(_ context.Context, start PeerStart) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.starts = append(s.starts, start)
+	return s.err
+}
+
+func (s *startCheck) answer(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
+}
+
+func (s *startCheck) seen() []PeerStart {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.starts)
+}
+
+func TestPeerStartAsksTheCheck(t *testing.T) {
+	launches := make(chan LaunchRequest, 2)
+	ft := &fakeTrust{undecided: true}
+	sc := &startCheck{}
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()), WithPeerStarts(sc.check))
+	dir := resolvedDir(t, h.cwd)
+
+	got := dialTrustingPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "trusted", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes})
+	if got.Error != nil || got.Instance == nil {
+		t.Fatalf("start = %+v (error %v), want a launch", got, got.Error)
+	}
+	<-launches
+	if _, granted := ft.calls(); !slices.Equal(granted, []string{dir}) {
+		t.Fatalf("trust granted for %q, want once for %q", granted, dir)
+	}
+
+	// A peer that can't answer trust_required is settled as declining it.
+	got = dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "older", RequestID: newLaunchID(), CWD: h.cwd})
+	if got.Error != nil || got.Instance == nil {
+		t.Fatalf("start = %+v (error %v), want a launch", got, got.Error)
+	}
+	<-launches
+
+	want := []PeerStart{{Directory: dir, Trust: TrustYes}, {Directory: dir, Trust: TrustNo}}
+	if seen := sc.seen(); !slices.Equal(seen, want) {
+		t.Fatalf("check saw %+v, want %+v", seen, want)
+	}
+}
+
+func TestPeerStartRefusedByTheCheckRecordsNothing(t *testing.T) {
+	h := newRecoverableHarness(t)
+	ft := &fakeTrust{undecided: true}
+	sc := &startCheck{err: errors.New("not a project synced here")}
+	c := h.run(WithIsolatedInstances(), WithProjectTrust(ft.trust()), WithPeerStarts(sc.check))
+	p := dialTrustingPeer(t, &harness{t: t, path: h.path})
+	dir := resolvedDir(t, h.cwd)
+
+	start := Frame{Type: TypeStartInstance, ID: "start", RequestID: launchIDAt(time.Now().Add(time.Second)), CWD: h.cwd, Trust: TrustYes}
+	wantMessage(t, p.request(start), "start", CodeUnauthorized, "not a project synced here")
+	noneWithin(t, h.launches, "launch")
+	if checked, granted := ft.calls(); len(checked)+len(granted) != 0 {
+		t.Fatalf("refused start checked trust for %q and granted it for %q", checked, granted)
+	}
+
+	local := request(t, c, Frame{Type: TypeStartInstance, ID: "local", RequestID: launchIDAt(time.Now().Add(time.Second)), CWD: h.cwd})
+	if local.Error != nil || local.Instance == nil {
+		t.Fatalf("local start = %+v (error %v), want a launch", local, local.Error)
+	}
+	<-h.launches
+	if seen := sc.seen(); len(seen) != 1 {
+		t.Fatalf("check saw %+v, want only the peer's start", seen)
+	}
+
+	sc.answer(nil)
+	start.ID = "again"
+	got := p.request(start)
+	if got.Error != nil || got.Instance == nil || got.RequestID != start.RequestID {
+		t.Fatalf("start after the check allows it = %+v (error %v)", got, got.Error)
+	}
+	if req := <-h.launches; req.LaunchRequestID != start.RequestID || req.Unsafe {
+		t.Fatalf("launch = %+v, want %s in the sandbox", req, start.RequestID)
+	}
+	if _, granted := ft.calls(); !slices.Equal(granted, []string{dir}) {
+		t.Fatalf("trust granted for %q, want once for %q", granted, dir)
+	}
+	want := PeerStart{Directory: dir, Trust: TrustYes}
+	if seen := sc.seen(); !slices.Equal(seen, []PeerStart{want, want}) {
+		t.Fatalf("check saw %+v, want the peer's start twice", seen)
+	}
+}
+
+func TestPeerStartCheckErrorReachesThePeer(t *testing.T) {
+	launches := make(chan LaunchRequest, 1)
+	sc := &startCheck{err: fmt.Errorf("check: %w", &Error{Code: CodeConflict, Message: "another project owns this directory"})}
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithPeerStarts(sc.check))
+	session := uuid.NewString()
+	got := dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	wantMessage(t, got, "resume", CodeConflict, "another project owns this directory")
+	noneWithin(t, launches, "launch")
+	want := []PeerStart{{Directory: resolvedDir(t, h.cwd), SessionID: session, Trust: TrustNo}}
+	if seen := sc.seen(); !slices.Equal(seen, want) {
+		t.Fatalf("check saw %+v, want %+v", seen, want)
+	}
+}
+
+func TestPeerStartWithoutACheck(t *testing.T) {
+	launches := make(chan LaunchRequest, 1)
+	ft := &fakeTrust{}
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	p := dialTrustingPeer(t, h)
+	for _, tc := range []struct {
+		f   Frame
+		msg string
+	}{
+		{Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}, "this node doesn't start new instances for other machines"},
+		{Frame{Type: TypeStartInstance, ID: "new-trusted", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes}, "this node doesn't start new instances for other machines"},
+		{
+			Frame{Type: TypeStartInstance, ID: "trusted", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString(), Trust: TrustYes},
+			"this node doesn't save project trust for other machines",
+		},
+	} {
+		wantMessage(t, p.request(tc.f), tc.f.ID, CodeUnauthorized, tc.msg)
+	}
+	noneWithin(t, launches, "launch")
+	if checked, granted := ft.calls(); len(checked)+len(granted) != 0 {
+		t.Fatalf("refused starts checked trust for %q and granted it for %q", checked, granted)
+	}
+
+	session := uuid.NewString()
+	got := p.request(Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	if got.Error != nil || got.Instance == nil || got.Instance.SessionID != session {
+		t.Fatalf("resume = %+v (error %v), want a launch", got, got.Error)
+	}
+	if req := <-launches; req.SessionID != session || req.Unsafe {
+		t.Fatalf("launch = %+v, want session %s in the sandbox", req, session)
+	}
+	if _, granted := ft.calls(); len(granted) != 0 {
+		t.Fatalf("trust granted for %q, want none", granted)
+	}
+}
+
+func TestPeerStartCheckRunsOffTheLock(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd})
+	select {
+	case <-entered:
+	case <-time.After(testTimeout):
+		t.Fatal("check was never asked")
+	}
+
+	c, _ := h.client()
+	if list := request(t, c, Frame{Type: TypeListInstances, ID: "list"}); list.ID != "list" || list.Error != nil {
+		t.Fatalf("list while the check blocks = %+v (error %v)", list, list.Error)
+	}
+	close(release)
+	if got := p.next(); got.ID != "start" || got.Error != nil || got.Instance == nil {
+		t.Fatalf("start = %+v (error %v), want a launch", got, got.Error)
 	}
 }
 

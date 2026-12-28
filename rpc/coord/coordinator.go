@@ -142,6 +142,7 @@ type coordinator struct {
 	nodeDir     func(Peer, string) string
 
 	projectTrust *ProjectTrust
+	peerStarts   func(context.Context, PeerStart) error
 
 	buildMu     sync.Mutex
 	mu          sync.Mutex
@@ -338,6 +339,27 @@ type ProjectTrust struct {
 // a local one is.
 func WithProjectTrust(t ProjectTrust) RecoverableOption {
 	return func(co *coordinator) { co.projectTrust = &t }
+}
+
+// PeerStart is a launch a linked coordinator asks this node for.
+type PeerStart struct {
+	// Directory is the resolved directory the instance would start in.
+	Directory string
+	// SessionID is set when the start resumes a saved session.
+	SessionID string
+	// Trust is the peer's answer to a trust_required refusal, or empty.
+	Trust string
+}
+
+// WithPeerStarts makes the coordinator ask check before it launches an
+// instance for a linked coordinator, before any project trust is saved. A
+// non-nil error refuses the start and records nothing: a *Error reaches the
+// peer as it is, any other error as unauthorized with its text. check runs
+// off the registry lock with a bounded context. Without this option a peer
+// may only resume saved sessions here, and never save project trust, and
+// this node doesn't offer start_on_node to peers.
+func WithPeerStarts(check func(ctx context.Context, start PeerStart) error) RecoverableOption {
+	return func(co *coordinator) { co.peerStarts = check }
 }
 
 // WithLocalNode enables list_nodes. node supplies this machine's identity:
@@ -637,7 +659,7 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		if co.sessionList != nil {
 			ops = append(ops, TypeListSessions)
 		}
-		if co.isolated && !co.unsandboxed {
+		if co.isolated && !co.unsandboxed && co.peerStarts != nil {
 			ops = append(ops, OperationNodeStart)
 		}
 		return ops
@@ -1538,7 +1560,10 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		if answer == "" && !c.answersTrust {
 			answer = TrustNo
 		}
-		refusal = co.settleTrust(cwd, answer)
+		refusal = co.checkPeerStart(PeerStart{Directory: cwd, SessionID: f.SessionID, Trust: answer})
+		if refusal == nil {
+			refusal = co.settleTrust(cwd, answer)
+		}
 	}
 	reply := Frame{ID: requestID, RequestID: f.RequestID}
 
@@ -1598,6 +1623,30 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		return
 	}
 	send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, SessionID: inst.SessionID, Instance: &inst})
+}
+
+// checkPeerStart decides, off the coordinator lock, whether a peer may
+// start an instance here at all.
+func (co *coordinator) checkPeerStart(start PeerStart) *Error {
+	if co.peerStarts == nil {
+		switch {
+		case start.SessionID == "":
+			return &Error{Code: CodeUnauthorized, Message: "this node doesn't start new instances for other machines"}
+		case start.Trust == TrustYes:
+			return &Error{Code: CodeUnauthorized, Message: "this node doesn't save project trust for other machines"}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(co.ctx, trustTimeout)
+	defer cancel()
+	err := co.peerStarts(ctx, start)
+	if err == nil {
+		return nil
+	}
+	if e, ok := errors.AsType[*Error](err); ok && e.Code != "" {
+		return &Error{Code: e.Code, Message: boundedText(e.Message)}
+	}
+	return &Error{Code: CodeUnauthorized, Message: boundedText(err.Error())}
 }
 
 // settleTrust decides, off the coordinator lock, whether a peer's launch in
