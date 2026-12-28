@@ -46,6 +46,9 @@ var peerHelloOperations = []string{OperationInstancePrompts, OperationInstanceNa
 type lostStart struct {
 	node     string
 	launchID string
+	// peer is the configuration the link that carried the start was dialed
+	// with. It isn't part of the record's identity.
+	peer Peer
 }
 
 // instanceRoute is a node's long-lived link while it carries instance
@@ -127,6 +130,13 @@ type remoteInstance struct {
 
 func nodeUnreachable(name string) *Error {
 	return &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s is unreachable", name)}
+}
+
+// nodeMovedAfterStart refuses a retry of a lost start once the node's
+// endpoint changed after the start was relayed.
+func nodeMovedAfterStart(name string) *Error {
+	return &Error{Code: CodeOutcomeUnknown, Message: boundedText(fmt.Sprintf(
+		"node %s was reconfigured after this start was sent to it; whether an instance started on the earlier machine is unknown, so start again as a new request", name))}
 }
 
 func nodeNotFound() *Error {
@@ -285,7 +295,7 @@ func (co *coordinator) closeRouteLocked(r *instanceRoute) bool {
 			}
 		}
 		if rq.kind == TypeStartInstance && rq.launchID != "" {
-			co.rememberLostStart(r.name, rq.launchID)
+			co.rememberLostStart(r.peer, rq.launchID)
 		}
 		co.releaseStart(rq)
 	}
@@ -305,26 +315,36 @@ func (co *coordinator) releaseStart(rq *nodeRequest) {
 	rq.gateKey = ""
 }
 
-// rememberLostStart records that the start under launchID relayed to node
-// lost its link before the node answered, dropping the oldest record when
-// full.
-func (co *coordinator) rememberLostStart(node, launchID string) {
-	co.forgetLostStart(node, launchID)
+// rememberLostStart records that the start under launchID, relayed over a
+// link dialed with peer, lost its link before the node answered, dropping
+// the oldest record when full.
+func (co *coordinator) rememberLostStart(peer Peer, launchID string) {
+	co.forgetLostStart(peer.Name, launchID)
 	if len(co.lostStarts) >= maxLostStarts {
 		co.lostStarts = slices.Delete(co.lostStarts, 0, 1)
 	}
-	co.lostStarts = append(co.lostStarts, lostStart{node: node, launchID: launchID})
+	co.lostStarts = append(co.lostStarts, lostStart{node: peer.Name, launchID: launchID, peer: peer})
 }
 
 func (co *coordinator) forgetLostStart(node, launchID string) {
-	want := lostStart{node: node, launchID: launchID}
-	co.lostStarts = slices.DeleteFunc(co.lostStarts, func(l lostStart) bool { return l == want })
+	co.lostStarts = slices.DeleteFunc(co.lostStarts, func(l lostStart) bool { return l.node == node && l.launchID == launchID })
+}
+
+// lostStartFor returns the record of a start under launchID relayed to node
+// whose link was lost before the node answered.
+func (co *coordinator) lostStartFor(node, launchID string) (lostStart, bool) {
+	i := slices.IndexFunc(co.lostStarts, func(l lostStart) bool { return l.node == node && l.launchID == launchID })
+	if i < 0 {
+		return lostStart{}, false
+	}
+	return co.lostStarts[i], true
 }
 
 // startLost reports whether a start under launchID relayed to node lost its
 // link before the node answered.
 func (co *coordinator) startLost(node, launchID string) bool {
-	return slices.Contains(co.lostStarts, lostStart{node: node, launchID: launchID})
+	_, lost := co.lostStartFor(node, launchID)
+	return lost
 }
 
 // takeWaiter ends w's request, which waited on routeID, and reports whether
@@ -846,6 +866,8 @@ func (co *coordinator) nodeRouteFor(c *client, name string) (*instanceRoute, *Er
 // the relay, it first pushes the project to the node. A start that pushes
 // keeps its launch request ID in progress until the node answers it; the
 // node reconciles any other retry under the same ID against its receipt.
+// A retry of a lost start is refused once the node's endpoint changed since
+// the start was relayed, since the start may have reached another machine.
 func (co *coordinator) startOnNode(c *client, f Frame) {
 	if f.Type == TypeStartUnsafeInstance {
 		replyError(c, f, CodeUnauthorized, "an instance outside the sandbox can't be started on another node")
@@ -895,6 +917,12 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 	}
 	if _, ok := co.startingIDs[f.RequestID]; ok {
 		replyError(c, f, CodeOutcomeUnknown, "launch intent already in progress; check the registry")
+		return
+	}
+	// The record is kept, so every retry under the launch ID is refused.
+	if lost, ok := co.lostStartFor(f.Node, f.RequestID); ok && !r.peer.sameLink(lost.peer) {
+		e = nodeMovedAfterStart(f.Node)
+		replyError(c, f, e.Code, e.Message)
 		return
 	}
 	if !syncs || co.startLost(f.Node, f.RequestID) {

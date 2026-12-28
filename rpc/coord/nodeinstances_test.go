@@ -2040,6 +2040,52 @@ func TestNodeStartRetryAfterALostLinkIsRelayedWithoutAPush(t *testing.T) {
 	}
 }
 
+func TestNodeStartRetryRefusedOnceTheNodeMoved(t *testing.T) {
+	n := newScriptNode("first", nodeStartOps...)
+	r, s, syncs, c, origin := startableOrigin(t, n)
+	launchID := newLaunchID()
+	mustSend(t, c, nodeStart("start", launchID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	s.expect(t, TypeStartInstance)
+	// The origin drops the link to the old endpoint with the start pending.
+	r.config.edit("n64", func(p *Peer) { p.Destination = "n64.elsewhere" })
+	wantError(t, readFrame(t, c), "start", CodeOutcomeUnknown)
+	s = n.next(t)
+	s.list(t)
+	awaitListing(t, origin)
+
+	const moved = "node n64 was reconfigured after this start was sent to it; whether an instance started on the earlier machine is unknown, so start again as a new request"
+	for _, id := range []string{"retry", "again"} {
+		wantMessage(t, request(t, c, nodeStart(id, launchID, "/work/a")), id, CodeOutcomeUnknown, moved)
+	}
+	noCalls(t, syncs)
+	if relayed := r.count(TypeStartInstance); relayed != 1 {
+		t.Fatalf("origin relayed %d starts, want only the first", relayed)
+	}
+	origin.mu.Lock()
+	lost := origin.startLost("n64", launchID)
+	origin.mu.Unlock()
+	if !lost {
+		t.Fatal("the refused retry dropped the record of the lost start")
+	}
+
+	fresh := newLaunchID()
+	mustSend(t, c, nodeStart("fresh", fresh, "/work/a"))
+	call := nextCall(t, syncs)
+	if call.req.Peer.Destination != "n64.elsewhere" {
+		t.Fatalf("sync request = %+v, want n64.elsewhere", call.req)
+	}
+	call.finish(SyncReport{}, nil)
+	start := s.expect(t, TypeStartInstance)
+	if start.RequestID != fresh {
+		t.Fatalf("relayed start = %+v, want %s", start, fresh)
+	}
+	inst := Instance{ID: "fresh", SessionID: "fresh-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: fresh}
+	s.answerStart(t, start, inst)
+	wantStarted(t, readFrame(t, c), "fresh", inst)
+	wantNothingHeld(t, origin)
+}
+
 func TestNodeStartRetryAnsweredInconclusivelyStaysLost(t *testing.T) {
 	n := newScriptNode("first", nodeStartOps...)
 	r, s, syncs, c, origin := startableOrigin(t, n)
@@ -2084,9 +2130,9 @@ func TestNodeStartRetryAnsweredInconclusivelyStaysLost(t *testing.T) {
 func TestLostStartsAreBounded(t *testing.T) {
 	co := &coordinator{}
 	for i := range maxLostStarts + 1 {
-		co.rememberLostStart("n64", fmt.Sprintf("launch-%d", i))
+		co.rememberLostStart(Peer{Name: "n64"}, fmt.Sprintf("launch-%d", i))
 	}
-	co.rememberLostStart("pi", "launch-pi")
+	co.rememberLostStart(Peer{Name: "pi"}, "launch-pi")
 	if len(co.lostStarts) != maxLostStarts {
 		t.Fatalf("%d lost starts remembered, want %d", len(co.lostStarts), maxLostStarts)
 	}
@@ -2095,7 +2141,7 @@ func TestLostStartsAreBounded(t *testing.T) {
 		t.Fatalf("lost starts = %+v, want the newest %d", co.lostStarts, maxLostStarts)
 	}
 	co.forgetNodeLocked("n64")
-	if want := []lostStart{{node: "pi", launchID: "launch-pi"}}; !slices.Equal(co.lostStarts, want) {
+	if want := []lostStart{{node: "pi", launchID: "launch-pi", peer: Peer{Name: "pi"}}}; !slices.Equal(co.lostStarts, want) {
 		t.Fatalf("lost starts after forgetting n64 = %+v, want %+v", co.lostStarts, want)
 	}
 }
