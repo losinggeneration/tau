@@ -391,10 +391,17 @@ func (r *CommandRun) validate() error {
 	if len(r.Results) > MaxCommandResults {
 		return fmt.Errorf("%w: more than %d result files", ErrInvalidFrame, MaxCommandResults)
 	}
+	// A path named twice would arrive as two copies that the requester can't
+	// tell from one file in two chunks.
+	seen := make(map[string]struct{}, len(r.Results))
 	for _, p := range r.Results {
 		if !ValidResultPath(p) {
 			return fmt.Errorf("%w: invalid result file path %.64q", ErrInvalidFrame, p)
 		}
+		if _, dup := seen[p]; dup {
+			return fmt.Errorf("%w: result file %.64q is named twice", ErrInvalidFrame, p)
+		}
+		seen[p] = struct{}{}
 	}
 	return nil
 }

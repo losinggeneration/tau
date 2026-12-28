@@ -268,6 +268,7 @@ func TestCommandFrameValidation(t *testing.T) {
 		"result outside":        run(CommandRun{Command: "x", Results: []string{"../x"}}),
 		"result in .git":        run(CommandRun{Command: "x", Results: []string{".git/config"}}),
 		"absolute result":       run(CommandRun{Command: "x", Results: []string{"/etc/passwd"}}),
+		"repeated result":       run(CommandRun{Command: "x", Results: []string{"a", "b", "a"}}),
 		"long stdout":           update(CommandUpdate{Stdout: over}),
 		"long stderr":           update(CommandUpdate{Stderr: over}),
 		"long data":             update(CommandUpdate{File: "a", Data: over}),
@@ -306,6 +307,16 @@ func TestCommandFrameValidation(t *testing.T) {
 				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", line, err)
 			}
 		})
+	}
+}
+
+func TestCommandRunRefusesRepeatedResult(t *testing.T) {
+	err := (&CommandRun{Command: "x", Results: []string{"out/a.txt", "b.txt", "out/a.txt"}}).validate()
+	if !errors.Is(err, ErrInvalidFrame) || !strings.Contains(err.Error(), `result file "out/a.txt" is named twice`) {
+		t.Fatalf("validate = %v, want the repeated path refused", err)
+	}
+	if err := (&CommandRun{Command: "x", Results: []string{"out/a.txt", "out/b.txt"}}).validate(); err != nil {
+		t.Fatalf("validate distinct paths = %v", err)
 	}
 }
 

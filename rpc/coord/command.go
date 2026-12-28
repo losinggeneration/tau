@@ -58,21 +58,25 @@ type NodeCommand struct {
 // stdout and stderr as it is produced; a write blocks while the requester is
 // behind and fails once ctx is done. It returns the command's exit code, or
 // -1 when a signal ended it. When ctx ends it terminates the command's whole
-// process group and returns -1 with a nil error; an error returned after ctx
-// has ended means that cleanup failed and processes may be left behind, and
-// the coordinator logs it. To refuse with a specific code it returns an
-// *Error; any other error is reported as command_failed.
+// process group and, once that cleanup succeeded, returns -1 with a nil
+// error. An error means the command didn't run to a known end: it refused
+// to start, or its cleanup failed and processes may be left behind. The peer
+// then gets that error instead of an outcome and result files. To refuse
+// with a specific code it returns an *Error; any other error is reported as
+// command_failed.
 type NodeCommandFunc func(ctx context.Context, cmd NodeCommand, stdout, stderr io.Writer) (exitCode int, err error)
 
 // NodeLeaseFunc checks that dir may run commands for other machines and
 // keeps it from being synced until release is called. It waits while a sync
-// of dir is in progress, until ctx ends. To refuse with a specific code it
+// of dir is in progress, until ctx, which carries the command's timeout,
+// ends. To refuse with a specific code it
 // returns an *Error; any other error is reported as command_failed.
 type NodeLeaseFunc func(ctx context.Context, dir string) (release func(), err error)
 
 // WithNodeCommands lets other machines' coordinators run commands here.
-// lease runs first and is held until the command's process group is gone
-// and its result files are sent; run executes the command.
+// lease runs first, within the command's timeout, and is held until the
+// command's process group is gone and its result files are sent; run
+// executes the command.
 func WithNodeCommands(lease NodeLeaseFunc, run NodeCommandFunc) RecoverableOption {
 	return func(co *coordinator) { co.nodeLease, co.nodeCommand = lease, run }
 }
@@ -213,28 +217,11 @@ func (co *coordinator) runCommand(life context.Context, c *client, f Frame, cmd 
 // leasedCommand takes the lease on the command's directory, runs the command
 // under it, and returns the reply, or reports lost when the command's
 // connection is gone and nothing can be reported. The lease is released
-// before it returns. The command's timeout starts once the lease is granted;
-// output and result files are still delivered after it.
+// before it returns. The command's timeout starts before the lease is asked
+// for, so it covers the wait for a sync of the directory; output and result
+// files are still delivered after it.
 func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandStream) (Frame, bool) {
 	reply := Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID}
-	release, err := co.nodeLease(life, f.CWD)
-	if err == nil && release == nil {
-		release = func() {}
-	}
-	if life.Err() != nil {
-		if err == nil {
-			release()
-		}
-		reason, lost := interruption(life)
-		reply.Outcome = &CommandOutcome{ExitCode: -1, Interrupted: reason}
-		return reply, lost
-	}
-	if err != nil {
-		reply.Error = commandError(err)
-		return reply, false
-	}
-	defer release()
-
 	var (
 		run  context.Context
 		stop context.CancelFunc
@@ -245,6 +232,24 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 		run, stop = context.WithCancel(life)
 	}
 	defer stop()
+
+	release, err := co.nodeLease(run, f.CWD)
+	if err == nil && release == nil {
+		release = func() {}
+	}
+	if reason, lost, ended := leaseWaitEnded(life, run, err); ended {
+		if err == nil {
+			release()
+		}
+		reply.Outcome = &CommandOutcome{ExitCode: -1, Interrupted: reason}
+		return reply, lost
+	}
+	if err != nil {
+		reply.Error = commandError(err)
+		return reply, false
+	}
+	defer release()
+
 	stopRunWake := s.wakeOn(run)
 	defer stopRunWake()
 
@@ -254,8 +259,8 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 		res.code, res.err = co.nodeCommand(run, NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge}, s.writer(run, stdoutStream), s.writer(run, stderrStream))
 		res.elapsed = time.Since(start)
 		if res.err != nil && run.Err() != nil {
-			// The outcome reports the interruption; this is the only trace of
-			// a command that may have left processes behind.
+			// This is the only trace on the node of a command that may have
+			// left processes behind.
 			commandLogf("command in %q failed after it was interrupted: %v", f.CWD, res.err)
 		}
 	}
@@ -265,6 +270,24 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 		return Frame{}, true
 	}
 	return finishCommand(life, f, s, res), false
+}
+
+// leaseWaitEnded says whether the wait for the lease, which returned err,
+// ended the command before it started, and why. A cancel or a lost
+// connection always does. The timeout does unless the lease was refused for
+// a reason other than the timeout itself.
+func leaseWaitEnded(life, run context.Context, err error) (reason string, lost, ended bool) {
+	switch {
+	case life.Err() != nil:
+		reason, lost = interruption(life)
+		return reason, lost, true
+	case run.Err() == nil:
+		return "", false, false
+	case err == nil || errors.Is(err, run.Err()) || errors.Is(err, context.Cause(run)):
+		reason, lost = interruption(run)
+		return reason, lost, true
+	}
+	return "", false, false
 }
 
 // millis converts a timeout in milliseconds, saturating instead of
@@ -289,18 +312,16 @@ func interruption(ctx context.Context) (reason string, lost bool) {
 }
 
 // finishCommand delivers what the command's writers still hold and its
-// result files, and returns its reply.
+// result files, and returns its reply. A command that failed, interrupted or
+// not, gets its error as the reply and sends no result files.
 func finishCommand(life context.Context, f Frame, s *commandStream, res nodeResult) Frame {
 	reply := Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID}
 	drained := s.drain(life) == nil
-	if res.err != nil && res.interrupted == "" {
+	if res.err != nil {
 		reply.Error = commandError(res.err)
 		return reply
 	}
 	outcome := CommandOutcome{ExitCode: res.code, DurationMS: res.elapsed.Milliseconds(), Interrupted: res.interrupted}
-	if res.err != nil {
-		outcome.ExitCode = -1
-	}
 	if drained && res.interrupted != InterruptCancelled && len(f.Run.Results) > 0 {
 		outcome.Files = sendResults(life, s, f.CWD, f.Run.Results)
 	}
@@ -529,17 +550,20 @@ func sendResults(ctx context.Context, s *commandStream, dir string, paths []stri
 			files = append(files, CommandFile{Path: p, Error: notSent(ctx)})
 			continue
 		}
-		file := sendResult(ctx, s, root, p, total)
-		total += file.Size
+		file, sent := sendResult(ctx, s, root, p, total)
+		total += sent
 		files = append(files, file)
 	}
 	return files
 }
 
-func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, total int64) CommandFile {
+// sendResult sends the result file p and reports what became of it and how
+// many of its bytes were sent, which count toward the total even when the
+// file ends in an error.
+func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, total int64) (CommandFile, int64) {
 	f, err := root.OpenFile(p, os.O_RDONLY|openNonblock, 0)
 	if err != nil {
-		return CommandFile{Path: p, Error: openError(err)}
+		return CommandFile{Path: p, Error: openError(err)}, 0
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
@@ -549,36 +573,38 @@ func sendResult(ctx context.Context, s *commandStream, root *os.Root, p string, 
 	info, err := f.Stat()
 	switch {
 	case err != nil:
-		return CommandFile{Path: p, Error: unreadable(err)}
+		return CommandFile{Path: p, Error: unreadable(err)}, 0
 	case !info.Mode().IsRegular():
-		return CommandFile{Path: p, Error: "not a regular file"}
+		return CommandFile{Path: p, Error: "not a regular file"}, 0
 	case info.Size() > resultFileLimit:
-		return CommandFile{Path: p, Error: fmt.Sprintf("is %s; one result file may be at most %s", humanSize(info.Size()), humanSize(resultFileLimit))}
+		return CommandFile{Path: p, Error: fmt.Sprintf("is %s; one result file may be at most %s", humanSize(info.Size()), humanSize(resultFileLimit))}, 0
 	case total+info.Size() > resultTotalLimit:
-		return CommandFile{Path: p, Error: fmt.Sprintf("would take this command's result files past %s", humanSize(resultTotalLimit))}
+		return CommandFile{Path: p, Error: fmt.Sprintf("would take this command's result files past %s", humanSize(resultTotalLimit))}, 0
 	}
 	resultStatHook(root, p)
-	// One byte past the size Stat reported shows that the file grew, so a
-	// file still being written isn't reported as complete.
+	// Reading one byte past the size Stat reported, or ending short of it,
+	// shows that the file changed, so a file another command is writing
+	// isn't reported as complete.
 	r := io.LimitReader(f, info.Size()+1)
 	buf := make([]byte, CommandChunkBytes)
 	var size int64
 	for first := true; ; first = false {
 		n, err := io.ReadFull(r, buf)
-		if size+int64(n) > info.Size() {
-			return CommandFile{Path: p, Error: "changed while it was read"}
+		atEnd := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if read := size + int64(n); read > info.Size() || (atEnd && read != info.Size()) {
+			return CommandFile{Path: p, Error: "changed while it was read"}, size
 		}
 		if n > 0 || first {
 			if sendErr := s.update(ctx, CommandUpdate{File: p, Data: buf[:n]}); sendErr != nil {
-				return CommandFile{Path: p, Error: notSent(ctx)}
+				return CommandFile{Path: p, Error: notSent(ctx)}, size
 			}
 			size += int64(n)
 		}
 		switch {
-		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-			return CommandFile{Path: p, Size: size}
+		case atEnd:
+			return CommandFile{Path: p, Size: size}, size
 		case err != nil:
-			return CommandFile{Path: p, Error: unreadable(err)}
+			return CommandFile{Path: p, Error: unreadable(err)}, size
 		}
 	}
 }
@@ -726,7 +752,9 @@ func (r *ResultFiles) Write(path string, data []byte) error {
 }
 
 // start stages path, which becomes the file later data continues, and
-// closes the staged copy before it.
+// closes the staged copy before it. Only a missing destination or a regular
+// file its owner may write is replaced; the staged copy of a regular file
+// takes its permissions before any data is written.
 func (r *ResultFiles) start(path string) *stagedResult {
 	r.finishCurrent()
 	sf := &stagedResult{path: path}
@@ -737,12 +765,34 @@ func (r *ResultFiles) start(path string) *stagedResult {
 			return sf
 		}
 	}
+	var perm fs.FileMode
+	info, err := r.root.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		sf.err = fmt.Errorf("examine result file %s: %w", path, err)
+		return sf
+	case !info.Mode().IsRegular():
+		sf.err = errors.New("isn't a regular file here")
+		return sf
+	case info.Mode().Perm()&0o200 == 0:
+		sf.err = errors.New("is read-only here")
+		return sf
+	default:
+		perm = info.Mode().Perm()
+	}
 	part, f, err := r.createPart(path)
 	if err != nil {
 		sf.err = fmt.Errorf("stage result file %s: %w", path, err)
 		return sf
 	}
 	sf.part, sf.file = part, f
+	if perm != 0 {
+		if err := f.Chmod(perm); err != nil {
+			r.fail(sf, fmt.Errorf("stage result file %s: %w", path, err))
+			return sf
+		}
+	}
 	r.current = sf
 	return sf
 }

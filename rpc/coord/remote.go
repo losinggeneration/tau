@@ -28,8 +28,8 @@ var (
 	// remoteCancelWait bounds the wait for a node to answer a cancelled
 	// command. Tests shorten it.
 	remoteCancelWait = 5 * time.Second
-	// remoteTimeoutGrace is how long past a command's timeout a node may stay
-	// silent before it is given up on. Tests shorten it.
+	// remoteTimeoutGrace is how long past a command's timeout a node may go
+	// without progress on it before it is given up on. Tests shorten it.
 	remoteTimeoutGrace = 30 * time.Second
 )
 
@@ -562,9 +562,10 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 	go co.readRemote(cmd, link, nodeID, ended, active)
 
 	// Until the command's timeout has passed the node may take as long as it
-	// needs. After that it is given up on only once it stays silent for
-	// remoteTimeoutGrace, so pending output and result files still arrive
-	// over a slow link.
+	// needs. After that it is given up on only once the command makes no
+	// progress for remoteTimeoutGrace, so pending output and result files
+	// still arrive over a slow link, but a requester that stops reading
+	// doesn't keep the node's lease on the directory.
 	var (
 		timer    *time.Timer
 		deadline <-chan time.Time
@@ -596,12 +597,19 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 			// The node never confirmed that the command stopped.
 			reason = InterruptLinkLost
 		case <-deadline:
-			if activity != nil {
-				reason = InterruptLinkLost
+			if activity == nil {
+				activity = active
+				timer.Reset(remoteTimeoutGrace)
 				break
 			}
-			activity = active
-			timer.Reset(remoteTimeoutGrace)
+			// select picks at random among ready cases, so progress that
+			// arrived with the deadline still counts.
+			select {
+			case <-activity:
+				timer.Reset(remoteTimeoutGrace)
+			default:
+				reason = InterruptLinkLost
+			}
 		case <-activity:
 			timer.Reset(remoteTimeoutGrace)
 		case <-cmd.ctx.Done():
@@ -643,18 +651,21 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, dir string, r
 
 // readRemote reads the node's side of cmd: it answers pings, forwards
 // updates, and hands over the response or the failure, after which it
-// forwards nothing more. It signals active, without blocking, for every
-// frame the node sends.
+// forwards nothing more. It signals active, without blocking, for each
+// update for cmd and for its response; a ping shows only that the node is
+// there, not that the command progresses.
 func (co *coordinator) readRemote(cmd *remoteCommand, link *Link, nodeID string, ended chan<- nodeEnd, active chan<- struct{}) {
+	progressed := func() {
+		select {
+		case active <- struct{}{}:
+		default:
+		}
+	}
 	for {
 		f, err := link.Read()
 		if err != nil {
 			ended <- nodeEnd{err: err}
 			return
-		}
-		select {
-		case active <- struct{}{}:
-		default:
 		}
 		switch {
 		case f.Type == TypePing:
@@ -665,7 +676,9 @@ func (co *coordinator) readRemote(cmd *remoteCommand, link *Link, nodeID string,
 				ended <- nodeEnd{err: errNodeOverran}
 				return
 			}
+			progressed()
 		case f.Type == TypeResponse && f.ID == nodeID:
+			progressed()
 			ended <- nodeEnd{reply: &f}
 			return
 		}

@@ -890,35 +890,78 @@ func TestNodeCommandReleasesLeaseBeforeReply(t *testing.T) {
 }
 
 func TestNodeCommandWaitsForLease(t *testing.T) {
+	t.Run("without a timeout", func(t *testing.T) {
+		var events leaseLog
+		gate := make(chan struct{})
+		h, calls := startLeasedNode(t, &events, events.lease(gate, nil))
+		p := dialPeer(t, h)
+		p.send(commandFrame("w", h.cwd, "make"))
+		events.wait(t, "lease")
+		p.quiet()
+		noFakeCalls(t, calls)
+
+		close(gate)
+		if u := p.nextUpdate("w"); !reflect.DeepEqual(u, CommandUpdate{Stage: CommandRunning}) {
+			t.Fatalf("first update = %+v, want stage %s", u, CommandRunning)
+		}
+		call := nextFakeCall(t, calls)
+		call.finish(0, nil)
+		_, reply := p.collect("w")
+		if o := wantOutcome(t, reply, "w"); o.ExitCode != 0 || o.Interrupted != "" {
+			t.Fatalf("outcome = %+v", o)
+		}
+		events.wait(t, "lease", "run", "release")
+	})
+
+	t.Run("past the timeout", func(t *testing.T) {
+		var events leaseLog
+		h, calls := startLeasedNode(t, &events, events.lease(make(chan struct{}), nil))
+		p := dialPeer(t, h)
+		f := commandFrame("w", h.cwd, "make")
+		f.Run.TimeoutMS = 50
+		p.send(f)
+		updates, reply := p.collect("w")
+		if len(updates) != 0 {
+			t.Fatalf("updates = %+v, want none", updates)
+		}
+		wantInterrupted(t, reply, "w", InterruptTimeout)
+		noFakeCalls(t, calls)
+		if got := events.all(); !slices.Equal(got, []string{"lease"}) {
+			t.Fatalf("events = %q, want only the lease", got)
+		}
+	})
+}
+
+func TestNodeCommandLeaseGrantedAfterTimeout(t *testing.T) {
 	var events leaseLog
-	gate := make(chan struct{})
-	h, calls := startLeasedNode(t, &events, events.lease(gate, nil))
+	// The lease ignores its context's end and is granted only afterwards.
+	lease := func(ctx context.Context, _ string) (func(), error) {
+		events.add("lease")
+		<-ctx.Done()
+		return func() { events.add("release") }, nil
+	}
+	h, calls := startLeasedNode(t, &events, lease)
+	writeTree(t, h.cwd, map[string][]byte{"report.txt": []byte("done")})
 	p := dialPeer(t, h)
-	const timeout = 200 * time.Millisecond
-	f := commandFrame("w", h.cwd, "make")
-	f.Run.TimeoutMS = timeout.Milliseconds()
+	f := commandFrame("t", h.cwd, "make")
+	f.Run.TimeoutMS = 20
+	f.Run.Results = []string{"report.txt"}
 	p.send(f)
-	events.wait(t, "lease")
-
-	// Waiting past the command's timeout shows the wait doesn't count.
-	time.Sleep(timeout)
-	p.quiet()
+	updates, reply := p.collect("t")
+	if len(updates) != 0 {
+		t.Fatalf("updates = %+v, want none", updates)
+	}
+	if o := wantInterrupted(t, reply, "t", InterruptTimeout); o.Files != nil {
+		t.Fatalf("outcome = %+v, want no files", o)
+	}
 	noFakeCalls(t, calls)
-
-	close(gate)
-	if u := p.nextUpdate("w"); !reflect.DeepEqual(u, CommandUpdate{Stage: CommandRunning}) {
-		t.Fatalf("first update = %+v, want stage %s", u, CommandRunning)
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events when the reply arrived = %q, want the lease released once", got)
 	}
-	call := nextFakeCall(t, calls)
-	if err := call.ctx.Err(); err != nil {
-		t.Fatalf("command started with its timeout spent: %v", err)
+	p.quiet()
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events = %q, want the lease released once", got)
 	}
-	call.finish(0, nil)
-	_, reply := p.collect("w")
-	if o := wantOutcome(t, reply, "w"); o.ExitCode != 0 || o.Interrupted != "" {
-		t.Fatalf("outcome = %+v", o)
-	}
-	events.wait(t, "lease", "run", "release")
 }
 
 func TestNodeCommandCancelWhileWaitingForLease(t *testing.T) {
@@ -944,20 +987,92 @@ func TestNodeCommandLogsFailureAfterInterruption(t *testing.T) {
 	saved := commandLogf
 	commandLogf = logged.logf
 	t.Cleanup(func() { commandLogf = saved })
-	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(grantLease,
+	var events leaseLog
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(events.lease(nil, nil),
 		func(ctx context.Context, _ NodeCommand, _, _ io.Writer) (int, error) {
 			<-ctx.Done()
 			return -1, errors.New("process group still has members")
 		}))
+	writeTree(t, h.cwd, map[string][]byte{"report.txt": []byte("done")})
 	p := dialPeer(t, h)
 	f := commandFrame("t", h.cwd, "sleep 10")
 	f.Run.TimeoutMS = 20
+	f.Run.Results = []string{"report.txt"}
 	p.send(f)
-	_, reply := p.collect("t")
-	wantInterrupted(t, reply, "t", InterruptTimeout)
+	updates, reply := p.collect("t")
+	wantError(t, reply, "t", CodeCommandFailed)
+	if !strings.Contains(reply.Error.Message, "process group still has members") || reply.Outcome != nil {
+		t.Fatalf("reply = %+v (error %v), want only the function's error", reply, reply.Error)
+	}
+	for _, u := range updates {
+		if u.File != "" {
+			t.Fatalf("update = %+v, want no result file", u)
+		}
+	}
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events when the reply arrived = %q, want the lease released", got)
+	}
 	lines := logged.all()
 	if len(lines) != 1 || !strings.Contains(lines[0], h.cwd) || !strings.Contains(lines[0], "process group still has members") {
 		t.Fatalf("log = %q, want one line naming %s and the error", lines, h.cwd)
+	}
+}
+
+func TestNodeCommandEndAfterTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// err is what the command function returns, with -1, once its
+		// context has ended.
+		err   error
+		check func(t *testing.T, files []CommandUpdate, reply Frame)
+	}{
+		{
+			name: "refused",
+			err:  &Error{Code: CodeNotFound, Message: "no such directory"},
+			check: func(t *testing.T, files []CommandUpdate, reply Frame) {
+				t.Helper()
+				wantMessage(t, reply, "t", CodeNotFound, "no such directory")
+				if reply.Outcome != nil || len(files) != 0 {
+					t.Fatalf("reply = %+v, file updates = %+v; want only the error", reply, files)
+				}
+			},
+		},
+		{
+			name: "stopped",
+			check: func(t *testing.T, files []CommandUpdate, reply Frame) {
+				t.Helper()
+				o := wantInterrupted(t, reply, "t", InterruptTimeout)
+				if !reflect.DeepEqual(o.Files, []CommandFile{{Path: "report.txt", Size: 4}}) {
+					t.Fatalf("files = %+v", o.Files)
+				}
+				if _, data, _ := fileUpdates(t, files); string(data["report.txt"]) != "done" {
+					t.Fatalf("file data = %q", data)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged logRecorder
+			saved := commandLogf
+			commandLogf = logged.logf
+			t.Cleanup(func() { commandLogf = saved })
+			h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(grantLease,
+				func(ctx context.Context, _ NodeCommand, _, _ io.Writer) (int, error) {
+					<-ctx.Done()
+					return -1, tc.err
+				}))
+			writeTree(t, h.cwd, map[string][]byte{"report.txt": []byte("done")})
+			p := dialPeer(t, h)
+			f := commandFrame("t", h.cwd, "make")
+			f.Run.TimeoutMS = 20
+			f.Run.Results = []string{"report.txt"}
+			p.send(f)
+			updates, reply := p.collect("t")
+			if len(updates) == 0 || !reflect.DeepEqual(updates[0], CommandUpdate{Stage: CommandRunning}) {
+				t.Fatalf("updates = %+v, want running first", updates)
+			}
+			tc.check(t, updates[1:], reply)
+		})
 	}
 }
 
@@ -1144,15 +1259,46 @@ func TestNodeCommandResultFileChangedWhileRead(t *testing.T) {
 	updates, reply := p.collect("r")
 	want := []CommandFile{
 		{Path: "grow.txt", Error: "changed while it was read"},
-		{Path: "shrink.txt", Size: 2},
+		{Path: "shrink.txt", Error: "changed while it was read"},
 		{Path: "same.txt", Size: 3},
 	}
 	if o := wantOutcome(t, reply, "r"); !reflect.DeepEqual(o.Files, want) {
 		t.Fatalf("files = %+v, want %+v", o.Files, want)
 	}
-	_, data, _ := fileUpdates(t, updates)
-	if _, sent := data["grow.txt"]; sent || string(data["shrink.txt"]) != "ab" || string(data["same.txt"]) != "xyz" {
+	order, data, _ := fileUpdates(t, updates)
+	if !slices.Equal(order, []string{"same.txt"}) || string(data["same.txt"]) != "xyz" {
 		t.Fatalf("file data = %q", data)
+	}
+}
+
+func TestNodeCommandResultTotalCountsFailedFiles(t *testing.T) {
+	limit, saved := resultTotalLimit, resultStatHook
+	resultTotalLimit = CommandChunkBytes + 8
+	resultStatHook = func(root *os.Root, path string) {
+		if err := changeResult(root, path); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { resultTotalLimit, resultStatHook = limit, saved })
+	h, calls := startNode(t)
+	// grow.txt fails after its first chunk is sent; next.txt fits only if
+	// that chunk isn't counted.
+	writeTree(t, h.cwd, map[string][]byte{"grow.txt": patterned(CommandChunkBytes + 5), "next.txt": []byte("0123456789")})
+
+	p := dialPeer(t, h)
+	f := commandFrame("r", h.cwd, "make")
+	f.Run.Results = []string{"grow.txt", "next.txt"}
+	p.start(calls, f).finish(0, nil)
+	updates, reply := p.collect("r")
+	want := []CommandFile{
+		{Path: "grow.txt", Error: "changed while it was read"},
+		{Path: "next.txt", Error: "would take this command's result files past " + humanSize(resultTotalLimit)},
+	}
+	if o := wantOutcome(t, reply, "r"); !reflect.DeepEqual(o.Files, want) {
+		t.Fatalf("files = %+v, want %+v", o.Files, want)
+	}
+	if order, data, _ := fileUpdates(t, updates); !slices.Equal(order, []string{"grow.txt"}) || len(data["grow.txt"]) != CommandChunkBytes {
+		t.Fatalf("files sent = %q with %d bytes of grow.txt", order, len(data["grow.txt"]))
 	}
 }
 
@@ -1412,10 +1558,12 @@ func TestResultFilesDestinationIsDirectory(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string][]byte{"out.txt/keep": []byte("kept")})
 	r := newResultFiles(t, dir, "out.txt")
-	writeResults(t, r, [2]string{"out.txt", "x"})
+	if err := r.Write("out.txt", []byte("x")); err == nil || err.Error() != "isn't a regular file here" {
+		t.Fatalf("write out.txt: %v", err)
+	}
 	got := r.Commit([]CommandFile{{Path: "out.txt", Size: 1}})
-	if len(got) != 1 || got[0].Path != "out.txt" || got[0].Size != 0 || !strings.HasPrefix(got[0].Error, "couldn't be moved into place: ") {
-		t.Fatalf("commit = %+v, want out.txt not moved into place", got)
+	if want := []CommandFile{{Path: "out.txt", Error: "isn't a regular file here"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
 	}
 	closeResults(t, r, dir)
 	if info, err := os.Stat(filepath.Join(dir, "out.txt")); err != nil || !info.IsDir() {
@@ -1462,27 +1610,94 @@ func TestResultFilesStayInsideDirectory(t *testing.T) {
 	if err := r.Write("link/out.txt", []byte("x")); err == nil || !strings.Contains(err.Error(), "link/out.txt") {
 		t.Fatalf("write through a symlink leaving the directory: %v", err)
 	}
-	writeResults(t, r, [2]string{"out.txt", "new"})
+	if err := r.Write("out.txt", []byte("new")); err == nil {
+		t.Fatal("write through a symlink succeeded")
+	}
 	got := r.Commit([]CommandFile{{Path: "link/out.txt", Size: 1}, {Path: "out.txt", Size: 3}})
-	if len(got) != 2 || got[0].Error == "" || !reflect.DeepEqual(got[1], CommandFile{Path: "out.txt", Size: 3}) {
+	if len(got) != 2 || got[0].Error == "" || !reflect.DeepEqual(got[1], CommandFile{Path: "out.txt", Error: "isn't a regular file here"}) {
 		t.Fatalf("commit = %+v", got)
 	}
 	closeResults(t, r, dir)
 	if _, err := os.Stat(filepath.Join(outside, "out.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("file written outside: %v", err)
 	}
-	// The symlink itself is replaced; what it pointed at is untouched.
 	if got := readTree(t, outside, "target.txt"); got["target.txt"] != "outside" {
 		t.Fatalf("target outside = %q", got["target.txt"])
 	}
-	if info, err := os.Lstat(filepath.Join(dir, "out.txt")); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("out.txt = %v, %v; want a regular file", info, err)
-	}
-	if got := readTree(t, dir, "out.txt"); got["out.txt"] != "new" {
-		t.Fatalf("out.txt = %q", got["out.txt"])
+	if info, err := os.Lstat(filepath.Join(dir, "out.txt")); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("out.txt = %v, %v; want the symlink", info, err)
 	}
 	if left := stagedFiles(t, outside); len(left) != 0 {
 		t.Fatalf("staged files outside: %q", left)
+	}
+}
+
+func TestResultFilesKeepDestinationMode(t *testing.T) {
+	for _, mode := range []fs.FileMode{0o600, 0o640} {
+		t.Run(mode.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			writeTree(t, dir, map[string][]byte{"report.txt": []byte("old")})
+			if err := os.Chmod(filepath.Join(dir, "report.txt"), mode); err != nil {
+				t.Fatal(err)
+			}
+			r := newResultFiles(t, dir, "report.txt")
+			writeResults(t, r, [2]string{"report.txt", "new"})
+			if got, want := r.Commit([]CommandFile{{Path: "report.txt", Size: 3}}), []CommandFile{{Path: "report.txt", Size: 3}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("commit = %+v, want %+v", got, want)
+			}
+			closeResults(t, r, dir)
+			if got := readTree(t, dir, "report.txt"); got["report.txt"] != "new" {
+				t.Fatalf("report.txt = %q", got["report.txt"])
+			}
+			if info, err := os.Stat(filepath.Join(dir, "report.txt")); err != nil || info.Mode().Perm() != mode {
+				t.Fatalf("report.txt = %v, %v; want mode %v", info, err, mode)
+			}
+		})
+	}
+}
+
+func TestResultFilesKeepReadOnlyDestination(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string][]byte{"report.txt": []byte("old")})
+	path := filepath.Join(dir, "report.txt")
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	r := newResultFiles(t, dir, "report.txt")
+	if err := r.Write("report.txt", []byte("new")); err == nil || err.Error() != "is read-only here" {
+		t.Fatalf("write report.txt: %v", err)
+	}
+	if got, want := r.Commit([]CommandFile{{Path: "report.txt", Size: 3}}), []CommandFile{{Path: "report.txt", Error: "is read-only here"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
+	}
+	closeResults(t, r, dir)
+	if got := readTree(t, dir, "report.txt"); got["report.txt"] != "old" {
+		t.Fatalf("report.txt = %q, want it untouched", got["report.txt"])
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o444 {
+		t.Fatalf("report.txt = %v, %v; want mode 0444", info, err)
+	}
+}
+
+func TestResultFilesKeepSymlinkDestination(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string][]byte{"target.txt": []byte("target")})
+	if err := os.Symlink("target.txt", filepath.Join(dir, "report.txt")); err != nil {
+		t.Fatal(err)
+	}
+	r := newResultFiles(t, dir, "report.txt")
+	if err := r.Write("report.txt", []byte("new")); err == nil || err.Error() != "isn't a regular file here" {
+		t.Fatalf("write report.txt: %v", err)
+	}
+	if got, want := r.Commit([]CommandFile{{Path: "report.txt", Size: 3}}), []CommandFile{{Path: "report.txt", Error: "isn't a regular file here"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("commit = %+v, want %+v", got, want)
+	}
+	closeResults(t, r, dir)
+	if link, err := os.Readlink(filepath.Join(dir, "report.txt")); err != nil || link != "target.txt" {
+		t.Fatalf("report.txt links to %q, %v; want the symlink kept", link, err)
+	}
+	if got := readTree(t, dir, "target.txt"); got["target.txt"] != "target" {
+		t.Fatalf("target.txt = %q, want it untouched", got["target.txt"])
 	}
 }
 

@@ -345,7 +345,7 @@ func noneWithin[T any](t *testing.T, ch <-chan T, what string) {
 func shortenRemoteWaits(t *testing.T) {
 	t.Helper()
 	cancelWait, grace := remoteCancelWait, remoteTimeoutGrace
-	remoteCancelWait, remoteTimeoutGrace = 50*time.Millisecond, 50*time.Millisecond
+	remoteCancelWait, remoteTimeoutGrace = 50*time.Millisecond, 150*time.Millisecond
 	t.Cleanup(func() { remoteCancelWait, remoteTimeoutGrace = cancelWait, grace })
 }
 
@@ -900,9 +900,9 @@ func TestRemoteCommandSlowNodeOutlastsTimeout(t *testing.T) {
 	rq.send(f)
 	s := r.nextSession()
 	// The updates keep arriving well past the timeout plus the grace, but
-	// never with a gap as long as the grace.
+	// never with a gap near the grace.
 	const count = 20
-	sent := sendSpaced(s, count, remoteTimeoutGrace/3, &Frame{Type: TypeResponse, Outcome: &CommandOutcome{ExitCode: -1, Interrupted: InterruptTimeout, DurationMS: 20}})
+	sent := sendSpaced(s, count, remoteTimeoutGrace/10, &Frame{Type: TypeResponse, Outcome: &CommandOutcome{ExitCode: -1, Interrupted: InterruptTimeout, DurationMS: 20}})
 	updates, reply := rq.collect("t")
 	if err := <-sent; err != nil {
 		t.Fatal(err)
@@ -934,6 +934,70 @@ func TestRemoteCommandNodeSilentAfterTimeout(t *testing.T) {
 	}
 	wantInterrupted(t, reply, "t", InterruptLinkLost)
 	s.waitClosed(t)
+}
+
+func TestRemoteCommandNodeOnlyPingsAfterTimeout(t *testing.T) {
+	shortenRemoteWaits(t)
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run())
+	f := noSyncFrame("t", "script", "/work/a", "make")
+	f.Run.TimeoutMS = 20
+	start := time.Now()
+	rq.send(f)
+	s := r.nextSession()
+
+	// The node pings like a node whose requester stopped reading, and
+	// expects each ping answered.
+	pongs := make(chan int, 1)
+	go func() {
+		var n int
+		defer func() { pongs <- n }()
+		for {
+			time.Sleep(remoteTimeoutGrace / 3)
+			if s.link.Send(Frame{Type: TypePing}) != nil {
+				return
+			}
+			select {
+			case frame, ok := <-s.frames:
+				if !ok {
+					return
+				}
+				if frame.Type == TypePong {
+					n++
+				}
+			case <-time.After(testTimeout):
+				return
+			}
+		}
+	}()
+
+	replies := make(chan Frame, 1)
+	go func() {
+		defer close(replies)
+		if reply, err := rq.link.Read(); err == nil {
+			replies <- reply
+		}
+	}()
+	select {
+	case reply, ok := <-replies:
+		if !ok {
+			t.Fatal("client link closed")
+		}
+		wantInterrupted(t, reply, "t", InterruptLinkLost)
+	case <-time.After(10 * remoteTimeoutGrace):
+		t.Fatal("the origin kept waiting on a node that only pings")
+	}
+	if elapsed := time.Since(start); elapsed < remoteTimeoutGrace {
+		t.Fatalf("gave up after %v, before the grace of %v", elapsed, remoteTimeoutGrace)
+	}
+	select {
+	case n := <-pongs:
+		if n == 0 {
+			t.Fatal("the origin answered no ping")
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("command connection stayed open")
+	}
 }
 
 func TestRemoteCommandLimitStopsAtNodeCeiling(t *testing.T) {

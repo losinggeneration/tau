@@ -370,6 +370,18 @@ func nodeResultFiles(v any) ([]string, string) {
 	default:
 		return nil, shape
 	}
+	// A request may name each path only once, and a model that repeats one
+	// still wants the file.
+	seen := make(map[string]struct{}, len(paths))
+	unique := paths[:0]
+	for _, p := range paths {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	paths = unique
 	if len(paths) > coord.MaxCommandResults {
 		return nil, fmt.Sprintf("result_files may name at most %d files", coord.MaxCommandResults)
 	}
