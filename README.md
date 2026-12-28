@@ -183,6 +183,11 @@ On a node, Tau writes a synced directory's `.git` on each sync so that git
 works there. Changes made directly to it, apart from commits on the current
 branch, don't survive the next sync.
 
+Inside a synced directory, a sandbox on the node mounts that directory and
+the extra roots synced with it, and nothing the directory's contents name.
+A `.git` file that points at another directory is ignored there, and so is
+an entry under `.tau` or `.git` that is a link out of the directory.
+
 Each project has a sync configuration per machine,
 `sync/<slug>.<hash>` in `~/.config/tau-sandbox/`. The slug is the name of the
 project's bind list, and the hash is the first 8 hex digits of the SHA-256 of
