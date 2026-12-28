@@ -1,12 +1,15 @@
 package nodesync
 
 import (
+	"bytes"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +38,57 @@ func emptyDir(t *testing.T, dir string) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Empty(t, entries, dir)
+}
+
+// exportGit runs git in dir the way a user would, without the overrides for
+// hooks, replace refs and fsmonitor that runGit adds, and returns its
+// output.
+func exportGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+	inherited := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") })
+	cmd.Env = append(inherited, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.NoError(t, err, "git %s: %s", strings.Join(args, " "), stderr.String())
+	return string(out)
+}
+
+// exportRemovePacks deletes every file in the mirror's .git/objects/pack.
+func exportRemovePacks(t *testing.T, target string) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(target, ".git", "objects", "pack", "*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	for _, f := range files {
+		require.NoError(t, os.Remove(f))
+	}
+}
+
+// exportAsideContent returns the content of rel, relative to .git, as
+// moved under .git/tau-aside, requiring exactly one copy there.
+func exportAsideContent(t *testing.T, target, rel string) string {
+	t.Helper()
+	found, err := filepath.Glob(filepath.Join(target, ".git", asideDir, "*", filepath.FromSlash(rel)))
+	require.NoError(t, err)
+	require.Len(t, found, 1, rel)
+	data, err := os.ReadFile(found[0])
+	require.NoError(t, err)
+	return string(data)
+}
+
+// exportPushOne pushes a new mirror of a fresh origin repository and
+// returns them.
+func exportPushOne(t *testing.T) (*harness, string, string, Root) {
+	t.Helper()
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	return h, src, target, root
 }
 
 func TestPushExportsOriginRepository(t *testing.T) {
@@ -493,11 +547,269 @@ func TestPushMovesUnreadablePackedRefsAside(t *testing.T) {
 	h.mustPush(root)
 
 	assert.NoFileExists(t, filepath.Join(target, ".git", "packed-refs"))
-	aside, err := filepath.Glob(filepath.Join(target, ".git", "packed-refs.tau-unreadable-*"))
-	require.NoError(t, err)
-	require.Len(t, aside, 1)
-	assert.Equal(t, "not a packed-refs file\n", readFile(t, filepath.Dir(aside[0]), filepath.Base(aside[0])))
+	assert.Equal(t, "not a packed-refs file\n", exportAsideContent(t, target, "packed-refs"))
 	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+
+	again := h.mustPush(root)
+
+	assert.True(t, again[0].Unchanged)
+}
+
+func TestUnchangedPushRepairsDeletedPack(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	exportRemovePacks(t, target)
+
+	h.mustPush(root)
+
+	require.NotEmpty(t, packIndexes(t, target))
+	exportGit(t, target, "fsck", "--no-progress")
+	assert.Equal(t, runGit(t, src, "status", "--porcelain"), exportGit(t, target, "status", "--porcelain"))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), exportGit(t, target, "rev-parse", "HEAD"))
+}
+
+func TestUnchangedPushRepairsTruncatedPackIndex(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	idx := packIndexes(t, target)
+	require.Len(t, idx, 1)
+	require.NoError(t, os.Truncate(idx[0], 64))
+
+	h.mustPush(root)
+
+	exportGit(t, target, "fsck", "--no-progress")
+	assert.Equal(t, runGit(t, src, "status", "--porcelain"), exportGit(t, target, "status", "--porcelain"))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), exportGit(t, target, "rev-parse", "HEAD"))
+}
+
+func TestPushAfterDeletedPackSendsFullPack(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	exportRemovePacks(t, target)
+	writeFile(t, src, "feature.go", "package main // feature\n")
+	runGit(t, src, "add", "feature.go")
+	runGit(t, src, "commit", "-q", "-m", "feature")
+
+	reports := h.mustPush(root)
+
+	assert.False(t, reports[0].Unchanged)
+	assert.Equal(t, runGit(t, src, "log", "--format=%H %s"), exportGit(t, target, "log", "--format=%H %s"))
+	exportGit(t, target, "fsck", "--no-progress")
+}
+
+func TestUnchangedPushRestoresDeletedIndex(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	index := filepath.Join(target, ".git", "index")
+	require.NoError(t, os.Remove(index))
+
+	h.mustPush(root)
+
+	info, err := os.Lstat(index)
+	require.NoError(t, err)
+	assert.True(t, info.Mode().IsRegular(), info.Mode().String())
+	assert.Equal(t, runGit(t, src, "status", "--porcelain"), exportGit(t, target, "status", "--porcelain"))
+}
+
+func TestUnchangedPushRestoresChangedExclude(t *testing.T) {
+	h, _, target, root := exportPushOne(t)
+	want := readFile(t, target, ".git/info/exclude")
+	writeFile(t, target, ".git/info/exclude", "changed on the node\n")
+
+	h.mustPush(root)
+
+	assert.Equal(t, want, readFile(t, target, ".git/info/exclude"))
+}
+
+func TestRecordWithoutPacksIsNotVerified(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	m := stateMirror(t, h, target)
+	rec, err := m.readExportRecord()
+	require.NoError(t, err)
+	require.NotEmpty(t, rec.Packs)
+	assert.Equal(t, strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD")), rec.Commit)
+	require.NoError(t, m.writeExportRecord(exportRecord{Commit: rec.Commit, Branch: rec.Branch, Exclude: rec.Exclude}))
+	status, err := m.exportState(rec.Commit, rec.Branch)
+	require.NoError(t, err)
+	require.Equal(t, exportStale, status)
+
+	reports := h.mustPush(root)
+
+	assert.False(t, reports[0].Unchanged)
+	again, err := m.readExportRecord()
+	require.NoError(t, err)
+	assert.NotEmpty(t, again.Packs)
+	status, err = m.exportState(rec.Commit, rec.Branch)
+	require.NoError(t, err)
+	assert.Equal(t, exportCurrent, status)
+}
+
+func TestUnchangedPushKeepsBranchTheNodeMoved(t *testing.T) {
+	cases := map[string]func(t *testing.T, target string){
+		"loose":       func(*testing.T, string) {},
+		"packed-refs": func(t *testing.T, target string) { runGit(t, target, "pack-refs", "--all") },
+	}
+	for name, store := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, src, target, root := exportPushOne(t)
+			head := strings.TrimSpace(runGit(t, target, "rev-parse", "HEAD"))
+			node := strings.TrimSpace(runGit(t, target, "commit-tree", "-p", head, "-m", "node", head+"^{tree}"))
+			runGit(t, target, "checkout", "-q", "--detach")
+			runGit(t, target, "branch", "-f", "main", node)
+			store(t, target)
+			if name == "packed-refs" {
+				require.NoFileExists(t, filepath.Join(target, ".git", "refs", "heads", "main"))
+			}
+
+			results := pushResults(t, h, root)
+
+			require.NotEmpty(t, results)
+			kept := results[0].Kept
+			require.Regexp(t, capturePattern, kept)
+			assert.True(t, strings.HasSuffix(kept, "-"+node[:8]), kept)
+			assert.Equal(t, node+"\n", runGit(t, target, "rev-parse", keptPrefix+kept))
+			assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "refs/heads/main"))
+			assert.Equal(t, "main\n", runGit(t, target, "symbolic-ref", "--short", "HEAD"))
+			runGit(t, target, "fsck", "--no-progress")
+		})
+	}
+}
+
+func TestUnchangedPushMovesForeignGitEntriesAside(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	replaced := strings.Repeat("1", 40)
+	// Each case is one push to the same mirror, which keeps the test fast.
+	cases := []struct {
+		group   string
+		planted []string
+		// moved are the entries, relative to .git, that must be gone.
+		moved []string
+	}{
+		{"hooks", []string{"hooks/post-checkout", "hooks/pre-commit"}, []string{"hooks/post-checkout", "hooks/pre-commit"}},
+		{"replace refs", []string{"refs/replace/" + replaced}, []string{"refs/replace"}},
+		{"attributes", []string{"info/attributes"}, []string{"info/attributes"}},
+		{
+			"operation state",
+			[]string{
+				"MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+				"REBASE_HEAD", "BISECT_LOG", "BISECT_START", "rebase-merge/head-name", "rebase-apply/next",
+				"sequencer/todo",
+			},
+			[]string{
+				"MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+				"REBASE_HEAD", "BISECT_LOG", "BISECT_START", "rebase-merge", "rebase-apply", "sequencer",
+			},
+		},
+		{
+			"unknown",
+			[]string{"worktrees/wt/gitdir", "modules/sub/HEAD", "index.lock", "HEAD.lock"},
+			[]string{"worktrees", "modules", "index.lock", "HEAD.lock"},
+		},
+	}
+	m := stateMirror(t, h, target)
+	commit := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD"))
+	for _, tc := range cases {
+		for _, rel := range tc.planted {
+			writeFile(t, target, gitPath(rel), "planted "+rel+"\n")
+		}
+		status, err := m.exportState(commit, "main")
+		require.NoError(t, err)
+		assert.Equal(t, exportRedirected, status, tc.group)
+
+		reports := h.mustPush(root)
+
+		assert.True(t, reports[0].Unchanged, tc.group)
+		assert.Empty(t, reports[0].Kept, tc.group)
+		for _, rel := range tc.moved {
+			_, err := os.Lstat(filepath.Join(target, gitPath(rel)))
+			assert.ErrorIs(t, err, fs.ErrNotExist, "%s %s", tc.group, rel)
+		}
+		for _, rel := range tc.planted {
+			assert.Equal(t, "planted "+rel+"\n", exportAsideContent(t, target, rel), tc.group)
+		}
+		status, err = m.exportState(commit, "main")
+		require.NoError(t, err)
+		assert.Equal(t, exportCurrent, status, tc.group)
+	}
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), exportGit(t, target, "rev-parse", "HEAD"))
+	assert.Equal(t, runGit(t, src, "status", "--porcelain"), exportGit(t, target, "status", "--porcelain"))
+}
+
+func TestPlantedHookDoesNotRunAfterPush(t *testing.T) {
+	h, _, target, root := exportPushOne(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	script := "#!/bin/sh\ntouch '" + marker + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(target, ".git", "hooks", "post-checkout"), []byte(script), 0o755))
+	exportGit(t, target, "checkout", "--", "README.md")
+	require.FileExists(t, marker, "plain git in the mirror should run the planted hook before the push")
+	require.NoError(t, os.Remove(marker))
+
+	reports := h.mustPush(root)
+
+	assert.True(t, reports[0].Unchanged)
+	assert.Equal(t, script, exportAsideContent(t, target, "hooks/post-checkout"))
+	exportGit(t, target, "checkout", "--", "README.md")
+	exportGit(t, target, "checkout", "-q", "-b", "probe")
+	assert.NoFileExists(t, marker)
+}
+
+func TestUnchangedPushDropsPlantedReplaceRef(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	head := strings.TrimSpace(runGit(t, target, "rev-parse", "HEAD"))
+	other := strings.TrimSpace(runGit(t, target, "commit-tree", "-m", "replacement", head+"^{tree}"))
+	writeFile(t, target, ".git/refs/replace/"+head, other+"\n")
+	require.Equal(t, "replacement\n", exportGit(t, target, "log", "-1", "--format=%s"))
+
+	reports := h.mustPush(root)
+
+	assert.True(t, reports[0].Unchanged)
+	assert.Equal(t, "initial\n", exportGit(t, target, "log", "-1", "--format=%s"))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), exportGit(t, target, "rev-parse", "HEAD"))
+	assert.NoDirExists(t, filepath.Join(target, ".git", "refs", "replace"))
+}
+
+func TestUntouchedMirrorStaysCurrent(t *testing.T) {
+	h, src, target, root := exportPushOne(t)
+	m := stateMirror(t, h, target)
+	commit := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD"))
+	status, err := m.exportState(commit, "main")
+	require.NoError(t, err)
+	require.Equal(t, exportCurrent, status)
+	watched := append([]string{
+		filepath.Join(target, ".git", "HEAD"),
+		filepath.Join(target, ".git", "config"),
+		filepath.Join(target, ".git", "index"),
+		filepath.Join(target, ".git", "info", "exclude"),
+		filepath.Join(target, ".git", "refs", "heads", "main"),
+	}, packIndexes(t, target)...)
+	// An old modification time makes any rewrite visible, however coarse
+	// the file system's clock.
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, path := range watched {
+		require.NoError(t, os.Chtimes(path, old, old))
+	}
+
+	reports := h.mustPush(root)
+
+	assert.True(t, reports[0].Unchanged)
+	assert.Empty(t, reports[0].Kept)
+	for _, path := range watched {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.True(t, info.ModTime().Equal(old), "%s modified at %v", path, info.ModTime())
+	}
+	assert.NoDirExists(t, filepath.Join(target, ".git", asideDir))
+}
+
+func TestExportStateStaleWinsOverRedirected(t *testing.T) {
+	h, src, target, _ := exportPushOne(t)
+	m := stateMirror(t, h, target)
+	commit := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD"))
+	writeFile(t, target, ".git/hooks/pre-commit", "#!/bin/sh\n")
+	status, err := m.exportState(commit, "main")
+	require.NoError(t, err)
+	assert.Equal(t, exportRedirected, status)
+
+	writeFile(t, target, ".git/config", mirrorConfig+"[core]\n\thooksPath = /tmp\n")
+	status, err = m.exportState(commit, "main")
+	require.NoError(t, err)
+	assert.Equal(t, exportStale, status)
 }
 
 func TestParsePackedRefs(t *testing.T) {

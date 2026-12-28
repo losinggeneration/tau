@@ -24,6 +24,10 @@ const (
 	// exportTemp, relative to .git, is where a file is written before it is
 	// renamed into place.
 	exportTemp = "tau-new"
+	// asideDir, relative to .git, holds what an export moved out of the way
+	// of git, each export under its own name and at the same path relative
+	// to .git as before.
+	asideDir = "tau-aside"
 )
 
 // skeletonDirs are the directories, relative to .git, that an export makes
@@ -45,6 +49,22 @@ var redirectEntries = []string{
 	"shallow",
 }
 
+// gitTopLevel names the entries at the top level of .git that an export
+// leaves where they are. It is an allowlist because git gives meaning to
+// many top-level names, such as the state of a merge or rebase in progress,
+// linked worktrees, or submodules, and new versions of git add more.
+// Every export moves anything else aside.
+var gitTopLevel = []string{
+	"HEAD", "config", "index", "objects", "refs", "info", "hooks", "logs", "packed-refs", "description",
+	"COMMIT_EDITMSG", "ORIG_HEAD", "FETCH_HEAD", "gc.log", exportTemp, asideDir,
+}
+
+// foreignEntries are entries, relative to .git, below its top level that
+// change what git shows or does: replace refs show other objects in place
+// of the real ones, and attributes change filters, diffs and merges. Every
+// export moves them aside, together with everything in hooks.
+var foreignEntries = []string{"refs/replace", "info/attributes"}
+
 // gitPath returns the path in the mirror of rel, a slash-separated path
 // relative to .git.
 func gitPath(rel string) string {
@@ -55,6 +75,17 @@ func gitPath(rel string) string {
 type exportRecord struct {
 	Commit string `json:"commit"`
 	Branch string `json:"branch"`
+	// Exclude is the SHA-256 of what the export wrote to .git/info/exclude.
+	Exclude string `json:"exclude,omitempty"`
+	// Packs lists the files the exports copied into .git/objects/pack that
+	// Commit depends on. A record without them can't be verified.
+	Packs []packFile `json:"packs,omitempty"`
+}
+
+// packFile is a file an export copied into .git/objects/pack.
+type packFile struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
 }
 
 func (m *mirror) recordPath() string { return filepath.Join(m.state, "export") }
@@ -112,17 +143,22 @@ func (h mirrorHead) says(rec exportRecord) bool {
 type exportStatus int
 
 const (
-	// exportStale means the last export didn't write the commit and branch,
-	// or the mirror's .git no longer says it did.
+	// exportStale means what the export would write is missing or
+	// different: the last export didn't write commit and branch, or the
+	// mirror's .git no longer holds what it wrote.
 	exportStale exportStatus = iota
-	// exportRedirected means the mirror's .git says what the last export
-	// wrote, but has an entry of redirectEntries.
+	// exportRedirected means what the last export wrote is intact, and the
+	// export only has to remove or move aside what the mirror's .git has
+	// beside it: an entry of redirectEntries or something moveForeignAside
+	// moves.
 	exportRedirected
+	// exportCurrent means the export has nothing to do.
 	exportCurrent
 )
 
 // exportState reports whether the last export wrote commit and branch, the
-// mirror's .git still says so, and nothing in it redirects git.
+// mirror's .git still holds what it wrote, and nothing in it redirects git
+// or changes what git does.
 func (m *mirror) exportState(commit, branch string) (exportStatus, error) {
 	rec, err := m.readExportRecord()
 	if err != nil || rec.Commit != commit || rec.Branch != branch {
@@ -130,15 +166,15 @@ func (m *mirror) exportState(commit, branch string) (exportStatus, error) {
 	}
 	var status exportStatus
 	err = m.inRoot(func(root *os.Root) error {
-		head, err := readMirrorHead(root)
-		if err != nil || !head.says(rec) {
+		intact, err := exportIntact(root, rec)
+		if err != nil || !intact {
 			return err
 		}
-		redirected, err := hasRedirect(root)
+		foreign, err := hasForeign(root)
 		switch {
 		case err != nil:
 			return err
-		case redirected:
+		case foreign:
 			status = exportRedirected
 		default:
 			status = exportCurrent
@@ -151,11 +187,57 @@ func (m *mirror) exportState(commit, branch string) (exportStatus, error) {
 	return status, nil
 }
 
-// hasRedirect reports whether an entry of redirectEntries is in the
-// mirror's .git. One under a parent that isn't a real directory counts as
-// there, because git may follow that parent. Nothing is opened.
-func hasRedirect(root *os.Root) (bool, error) {
-	for _, rel := range redirectEntries {
+// exportIntact reports whether the mirror's .git still holds what the
+// export rec wrote: HEAD, the packs, the index, the configuration and the
+// ignore rules. Only the configuration and the ignore rules are read.
+func exportIntact(root *os.Root, rec exportRecord) (bool, error) {
+	head, err := readMirrorHead(root)
+	if err != nil || !head.says(rec) {
+		return false, err
+	}
+	present, err := packsPresent(root, rec.Packs)
+	if err != nil || !present {
+		return false, err
+	}
+	_, state, err := lstatPlain(root, gitPath("index"))
+	if err != nil || state != fileRegular {
+		return false, err
+	}
+	config, state, err := readRegular(root, gitPath("config"), int64(len(mirrorConfig)))
+	if err != nil || state != fileRegular || string(config) != mirrorConfig {
+		return false, err
+	}
+	exclude, state, err := readRegular(root, gitPath("info/exclude"), maxExcludeBytes)
+	if err != nil || state != fileRegular || rec.Exclude == "" || sha256Hex(string(exclude)) != rec.Exclude {
+		return false, err
+	}
+	return true, nil
+}
+
+// packsPresent reports whether each of packs is in .git/objects/pack as a
+// regular file of its recorded size. Nothing is opened or hashed: this
+// guards against deletion and truncation, not against a rewrite of the
+// same size, which only harms the mirror's own view. No packs counts as
+// not present, because a record without them can't be verified.
+func packsPresent(root *os.Root, packs []packFile) (bool, error) {
+	if len(packs) == 0 {
+		return false, nil
+	}
+	for _, p := range packs {
+		info, state, err := lstatPlain(root, gitPath("objects/pack/"+p.Name))
+		if err != nil || state != fileRegular || info.Size() != p.Size {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// hasForeign reports whether the mirror's .git holds an entry of
+// redirectEntries or anything moveForeignAside would move. One under a
+// parent that isn't a real directory counts as there, because git may
+// follow that parent. Only directories are opened.
+func hasForeign(root *os.Root) (bool, error) {
+	for _, rel := range slices.Concat(redirectEntries, foreignEntries) {
 		_, state, err := lstatPlain(root, gitPath(rel))
 		if err != nil {
 			return false, err
@@ -164,14 +246,52 @@ func hasRedirect(root *os.Root) (bool, error) {
 			return true, nil
 		}
 	}
-	return false, nil
+	top, err := readDirNames(root, gitPath(""))
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(top, func(name string) bool { return !slices.Contains(gitTopLevel, name) }) {
+		return true, nil
+	}
+	info, state, err := lstatPlain(root, gitPath("hooks"))
+	switch {
+	case err != nil:
+		return false, err
+	case state == fileMissing:
+		return false, nil
+	case info == nil || !info.IsDir():
+		return true, nil
+	}
+	hooks, err := readDirNames(root, gitPath("hooks"))
+	return len(hooks) > 0, err
+}
+
+// readDirNames returns the sorted names in the directory name. A FIFO
+// planted there makes it fail rather than block.
+func readDirNames(root *os.Root, name string) (_ []string, err error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", name, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
+		}
+	}()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 // export makes the mirror's .git say what the origin's repository says:
 // HEAD at commit, on branch when it isn't empty and detached otherwise,
-// with the index of commit and exclude as its ignore rules, and without any
-// of redirectEntries. Everything is written through a root opened on the
-// mirror; no git runs in it.
+// with the index of commit and exclude as its ignore rules, without any of
+// redirectEntries, and with what else changes what git does moved aside.
+// Everything is written through a root opened on the mirror; no git runs
+// in it.
 //
 // export returns the name under refs/tau/kept/ it wrote, if any.
 func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now time.Time) (string, error) {
@@ -179,21 +299,50 @@ func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now
 	if err != nil {
 		return "", err
 	}
-	var kept string
+	var (
+		kept  string
+		packs []packFile
+	)
 	err = m.inRoot(func(root *os.Root) error {
 		e := &exporter{m: m, root: root, aside: timedName(now, commit)}
-		freshPack, err := e.skeleton()
-		if err != nil {
+		if err := e.skeleton(); err != nil {
 			return err
 		}
 		if err := e.dropRedirects(); err != nil {
 			return err
 		}
+		if err := e.moveForeignAside(); err != nil {
+			return err
+		}
 		if err := m.writeConfig(root); err != nil {
 			return err
 		}
-		if err := e.objects(ctx, commit, rec.Commit, freshPack); err != nil {
+		present, err := packsPresent(root, rec.Packs)
+		if err != nil {
 			return err
+		}
+		// The packs of earlier exports serve as the base only while they are
+		// all there; otherwise a full pack of commit starts the record over.
+		var base string
+		if present {
+			packs = rec.Packs
+			base = rec.Commit
+			if base != commit {
+				has, err := hasCommit(ctx, m.git, base)
+				if err != nil {
+					return err
+				}
+				if !has {
+					packs, base = nil, ""
+				}
+			}
+		}
+		if base != commit {
+			written, err := e.objects(ctx, commit, base)
+			if err != nil {
+				return err
+			}
+			packs = mergePacks(packs, written)
 		}
 		if err := e.index(ctx, commit); err != nil {
 			return err
@@ -207,7 +356,8 @@ func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now
 	if err != nil {
 		return "", err
 	}
-	if err := m.writeExportRecord(exportRecord{Commit: commit, Branch: branch}); err != nil {
+	next := exportRecord{Commit: commit, Branch: branch, Exclude: sha256Hex(exclude), Packs: packs}
+	if err := m.writeExportRecord(next); err != nil {
 		return "", err
 	}
 	// The ref keeps the exported commit's objects from being pruned, so that
@@ -218,12 +368,22 @@ func (m *mirror) export(ctx context.Context, commit, branch, exclude string, now
 	return kept, nil
 }
 
+// mergePacks returns packs with written added, replacing any of the same
+// name.
+func mergePacks(packs, written []packFile) []packFile {
+	merged := slices.DeleteFunc(slices.Clone(packs), func(p packFile) bool {
+		return slices.ContainsFunc(written, func(w packFile) bool { return w.Name == p.Name })
+	})
+	return append(merged, written...)
+}
+
 // exporter writes a mirror's .git through a root opened on the mirror.
 type exporter struct {
 	m    *mirror
 	root *os.Root
 	// aside names the directory under refs/tau/kept/ that the node's refs
-	// standing in the way of the branch move to.
+	// standing in the way of the branch move to, and the directory under
+	// .git/tau-aside that putAside moves entries to.
 	aside      string
 	movedAside bool
 }
@@ -232,21 +392,14 @@ func (e *exporter) errorf(verb, name string, err error) error {
 	return fmt.Errorf("%s %s: %w", verb, filepath.Join(e.m.dir, name), err)
 }
 
-// skeleton makes the directories git needs in .git real directories. It
-// reports whether it had to create .git/objects/pack, in which case the
-// objects of earlier exports are gone.
-func (e *exporter) skeleton() (bool, error) {
-	var freshPack bool
+// skeleton makes the directories git needs in .git real directories.
+func (e *exporter) skeleton() error {
 	for _, rel := range skeletonDirs {
-		made, err := e.ensureDir(gitPath(rel))
-		if err != nil {
-			return false, err
-		}
-		if made && rel == "objects/pack" {
-			freshPack = true
+		if err := e.ensureDir(gitPath(rel)); err != nil {
+			return err
 		}
 	}
-	return freshPack, nil
+	return nil
 }
 
 // dropRedirects removes each entry of redirectEntries from .git, whatever
@@ -260,31 +413,90 @@ func (e *exporter) dropRedirects() error {
 	return nil
 }
 
+// moveForeignAside moves aside every top-level entry of .git that
+// gitTopLevel doesn't name, everything in .git/hooks, and each of
+// foreignEntries. skeleton has made .git, hooks, refs and info real
+// directories.
+func (e *exporter) moveForeignAside() error {
+	top, err := readDirNames(e.root, gitPath(""))
+	if err != nil {
+		return err
+	}
+	var move []string
+	for _, name := range top {
+		if !slices.Contains(gitTopLevel, name) {
+			move = append(move, name)
+		}
+	}
+	hooks, err := readDirNames(e.root, gitPath("hooks"))
+	if err != nil {
+		return err
+	}
+	for _, name := range hooks {
+		move = append(move, "hooks/"+name)
+	}
+	for _, rel := range foreignEntries {
+		_, err := e.root.Lstat(gitPath(rel))
+		switch {
+		case err == nil:
+			move = append(move, rel)
+		case !errors.Is(err, fs.ErrNotExist):
+			return e.errorf("check", gitPath(rel), err)
+		}
+	}
+	for _, rel := range move {
+		if err := e.putAside(rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// putAside renames rel, a slash-separated path relative to .git, to the
+// same path under the aside directory in .git/tau-aside, replacing whatever
+// is there. The rename moves a symlink itself, never what it points at, and
+// nothing is copied or deleted, so that a user who put an entry there on
+// purpose finds it.
+func (e *exporter) putAside(rel string) error {
+	name := gitPath(rel)
+	dest := gitPath(asideDir + "/" + e.aside + "/" + rel)
+	if err := e.ensureDirs(filepath.Dir(dest)); err != nil {
+		return err
+	}
+	if err := e.clear(dest); err != nil {
+		return err
+	}
+	if err := e.root.Rename(name, dest); err != nil {
+		return e.errorf("move aside", name, err)
+	}
+	return nil
+}
+
 // ensureDir makes name a real directory, removing whatever else is there.
-// Its parent must already be one. It reports whether it created name.
-func (e *exporter) ensureDir(name string) (bool, error) {
+// Its parent must already be one.
+func (e *exporter) ensureDir(name string) error {
 	info, err := e.root.Lstat(name)
 	switch {
 	case err == nil && info.IsDir():
-		return false, nil
+		return nil
 	case err == nil:
 		if err := e.remove(name, info); err != nil {
-			return false, err
+			return err
 		}
 	case !errors.Is(err, fs.ErrNotExist):
-		return false, e.errorf("check", name, err)
+		return e.errorf("check", name, err)
 	}
 	if err := e.root.Mkdir(name, 0o755); err != nil {
-		return false, e.errorf("create", name, err)
+		return e.errorf("create", name, err)
 	}
-	return true, nil
+	return nil
 }
 
 // ensureDirs makes name and each of its parents a real directory.
 func (e *exporter) ensureDirs(name string) error {
 	parts := strings.Split(name, string(filepath.Separator))
 	for i := range parts {
-		if _, err := e.ensureDir(filepath.Join(parts[:i+1]...)); err != nil {
+		if err := e.ensureDir(filepath.Join(parts[:i+1]...)); err != nil {
 			return err
 		}
 	}
@@ -385,26 +597,17 @@ func (e *exporter) replaceFile(name string, fill func(io.Writer) error) (err err
 	return nil
 }
 
-// objects copies into .git/objects/pack a pack of commit and its history.
-// The pack leaves out what the export of last, the commit exported before,
-// already copied, unless that copy is gone.
-func (e *exporter) objects(ctx context.Context, commit, last string, freshPack bool) (err error) {
-	if commit == last && !freshPack {
-		return nil
-	}
+// objects copies into .git/objects/pack a pack of commit and its history
+// and returns the files it copied. The pack leaves out what base, a commit
+// whose objects the mirror already has, reaches; with no base it is full.
+func (e *exporter) objects(ctx context.Context, commit, base string) (_ []packFile, err error) {
 	revs := commit + "\n"
-	if last != "" && !freshPack {
-		has, err := hasCommit(ctx, e.m.git, last)
-		if err != nil {
-			return err
-		}
-		if has {
-			revs += "^" + last + "\n"
-		}
+	if base != "" {
+		revs += "^" + base + "\n"
 	}
 	tmp, err := os.MkdirTemp(e.m.state, "export-")
 	if err != nil {
-		return fmt.Errorf("create export directory: %w", err)
+		return nil, fmt.Errorf("create export directory: %w", err)
 	}
 	defer func() {
 		if rmErr := os.RemoveAll(tmp); rmErr != nil {
@@ -414,11 +617,11 @@ func (e *exporter) objects(ctx context.Context, commit, last string, freshPack b
 	_, err = e.m.git.runInput(ctx, strings.NewReader(revs),
 		"pack-objects", "--revs", "--delta-base-offset", "-q", filepath.Join(tmp, "pack"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entries, err := os.ReadDir(tmp)
 	if err != nil {
-		return fmt.Errorf("read export directory: %w", err)
+		return nil, fmt.Errorf("read export directory: %w", err)
 	}
 	// Git finds a pack through its .idx file, so that is copied last.
 	slices.SortStableFunc(entries, func(a, b os.DirEntry) int {
@@ -431,15 +634,21 @@ func (e *exporter) objects(ctx context.Context, commit, last string, freshPack b
 		}
 		return -1
 	})
+	var packs []packFile
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		if err := e.copyIn(filepath.Join(tmp, entry.Name()), gitPath("objects/pack/"+entry.Name())); err != nil {
-			return err
+		info, err := entry.Info()
+		if err != nil {
+			return nil, fmt.Errorf("check %s: %w", filepath.Join(tmp, entry.Name()), err)
 		}
+		if err := e.copyIn(filepath.Join(tmp, entry.Name()), gitPath("objects/pack/"+entry.Name())); err != nil {
+			return nil, err
+		}
+		packs = append(packs, packFile{Name: entry.Name(), Size: info.Size()})
 	}
-	return nil
+	return packs, nil
 }
 
 // index writes .git/index for commit. Its stat data is refreshed against the
@@ -467,10 +676,11 @@ func (e *exporter) index(ctx context.Context, commit string) error {
 //
 // Nothing the node made is lost: when HEAD resolves to a commit that the
 // last export didn't write, head first keeps it as a ref under
-// refs/tau/kept/ and returns that ref's name. The node's refs that stand in
-// the way of the branch move under refs/tau/kept/ too. The only branch head
-// deletes is the one the last export wrote, and only while it holds what
-// that export wrote.
+// refs/tau/kept/ and returns that ref's name. So it does with the commit
+// the branch holds, when that is another one and the node moved the branch
+// without HEAD. The node's refs that stand in the way of the branch move
+// under refs/tau/kept/ too. The only branch head deletes is the one the
+// last export wrote, and only while it holds what that export wrote.
 func (e *exporter) head(commit, branch string, rec exportRecord, now time.Time) (string, error) {
 	current, err := readMirrorHead(e.root)
 	if err != nil {
@@ -495,6 +705,21 @@ func (e *exporter) head(commit, branch string, rec exportRecord, now time.Time) 
 	content := commit + "\n"
 	if branch != "" {
 		ref := "refs/heads/" + branch
+		id, err := e.branchCommit(ref, packed)
+		if err != nil {
+			return "", err
+		}
+		// The commit HEAD resolves to is safe already: kept above, or one of
+		// the two.
+		if id != "" && id != rec.Commit && id != commit && id != current.commit {
+			name := timedName(now, id)
+			if err := e.putKept(keptPrefix+name, id); err != nil {
+				return "", err
+			}
+			if kept == "" {
+				kept = name
+			}
+		}
 		// Loose refs move aside before packed ones are kept, so that a moved
 		// directory never replaces a kept ref.
 		if err := e.putBranch(ref, commit); err != nil {
@@ -515,21 +740,35 @@ func (e *exporter) head(commit, branch string, rec exportRecord, now time.Time) 
 }
 
 // packedRefs reads .git/packed-refs. One that can't be parsed within the
-// bounds is moved aside under a name that says so.
+// bounds is moved aside.
 func (e *exporter) packedRefs() (packedRefs, error) {
 	p, ok, err := readPackedRefs(e.root)
 	if err != nil || ok {
 		return p, err
 	}
-	name := gitPath("packed-refs")
-	aside := name + ".tau-unreadable-" + e.aside
-	if err := e.clear(aside); err != nil {
+	if err := e.putAside("packed-refs"); err != nil {
 		return p, err
 	}
-	if err := e.root.Rename(name, aside); err != nil {
-		return p, e.errorf("move aside", name, err)
-	}
 	return packedRefs{ids: map[string]string{}}, nil
+}
+
+// branchCommit returns the object ID the branch ref holds as git reads it:
+// its loose ref when that is a regular file, its line in packed-refs when
+// no loose ref is there. A loose ref that doesn't hold an object ID gives
+// none.
+func (e *exporter) branchCommit(ref string, packed packedRefs) (string, error) {
+	data, state, err := readRegular(e.root, gitPath(ref), maxRefFileBytes)
+	switch {
+	case err != nil:
+		return "", err
+	case state == fileMissing:
+		return packed.ids[ref], nil
+	case state == fileRegular:
+		if id := strings.TrimSuffix(string(data), "\n"); validObjectID(id) {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 // dropExported deletes the branch the last export wrote, when its loose ref
