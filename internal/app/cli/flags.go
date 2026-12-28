@@ -66,6 +66,14 @@ var ConversationFlags = []cli.Flag{
 		Aliases: []string{"so"},
 		Usage:   "Open the terminal UI without connecting to a running daemon",
 	},
+	&cli.StringFlag{
+		Name:  "node",
+		Usage: "Start the instance on this node, through the daemon",
+	},
+	&cli.BoolFlag{
+		Name:  "no-sync",
+		Usage: "With --node, use the node's directory as it is",
+	},
 	// Session flags
 	&cli.StringFlag{
 		Name:    "session",

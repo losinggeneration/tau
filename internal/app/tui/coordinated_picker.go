@@ -462,6 +462,55 @@ func instanceStopPrompt(instance coord.Instance) string {
 	return "Stop this worker for all clients?\n" + onNode(instance.Node, sanitizeStatus(instance.CWD))
 }
 
+// ProjectTrustAnswer answers a node that needs a project trust decision
+// before it starts an instance.
+type ProjectTrustAnswer int
+
+const (
+	// TrustDontStart leaves the instance unstarted.
+	TrustDontStart ProjectTrustAnswer = iota
+	// TrustStartUntrusted starts the instance without the project's own
+	// settings and extensions, saving nothing on the node.
+	TrustStartUntrusted
+	// TrustOnNode saves trust for the project on the node, then starts it.
+	TrustOnNode
+)
+
+// ConfirmNodeProjectTrust asks whether node may trust dir before it starts
+// an instance there. Escape doesn't start.
+func ConfirmNodeProjectTrust(ctx context.Context, node, dir string) (ProjectTrustAnswer, error) {
+	choice, err := selectTerminalItem(ctx, nodeTrustPrompt(node, dir), "tau — trust project", func(string) []tauui.DialogPickerItem {
+		return nodeTrustItems(node)
+	}, nil)
+	if err != nil {
+		return TrustDontStart, err
+	}
+	return nodeTrustAnswer(choice), nil
+}
+
+func nodeTrustPrompt(node, dir string) string {
+	node = sanitizeStatus(node)
+	return fmt.Sprintf("Trust this project on %s?\n%s\nIt holds project settings or extensions. %s hasn't been told to trust it.", node, sanitizeStatus(dir), node)
+}
+
+func nodeTrustItems(node string) []tauui.DialogPickerItem {
+	return []tauui.DialogPickerItem{
+		{Name: "Don't start", Value: "dont-start"},
+		{Name: "Start without project resources", Value: "untrusted"},
+		{Name: "Trust on " + sanitizeStatus(node) + " and start", Value: "trust"},
+	}
+}
+
+func nodeTrustAnswer(choice string) ProjectTrustAnswer {
+	switch choice {
+	case "untrusted":
+		return TrustStartUntrusted
+	case "trust":
+		return TrustOnNode
+	}
+	return TrustDontStart
+}
+
 // ConfirmInstanceManagement asks once before restarting or stopping workers
 // that are busy or awaiting input. Idle targets proceed without a dialog.
 func ConfirmInstanceManagement(ctx context.Context, action string, targets []coord.Instance) (bool, error) {

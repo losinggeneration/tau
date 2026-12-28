@@ -716,6 +716,20 @@ func TestNodeRunArgs(t *testing.T) {
 	}
 }
 
+func TestNodeRunAfterRootNodeFlag(t *testing.T) {
+	root := newRootCommand()
+	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	var node, command string
+	nodeRunSubcommand(t, root).Action = func(_ context.Context, cmd *cli.Command) error {
+		var err error
+		node, command, err = nodeRunArgs(cmd)
+		return err
+	}
+	require.NoError(t, root.Run(t.Context(), []string{"tau", "--node", "n64", "node", "run", "build", "--", "make"}))
+	assert.Equal(t, "build", node)
+	assert.Equal(t, "make", command)
+}
+
 func TestNodeRunRefusesUnknownFlags(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "absent.sock")
 	for _, tc := range []struct {
@@ -971,6 +985,9 @@ func TestNodeRunArgsStart(t *testing.T) {
 		{[]string{"tau", "--verbose", "node", "run", "n64", "x"}, 4},
 		{[]string{"tau", "--plugin-flag", "node", "run", "n64", "x"}, 4},
 		{[]string{"tau", "-session", "s1", "node", "run", "n64", "x"}, 5},
+		{[]string{"tau", "--node", "n64", "node", "run", "n64", "x"}, 5},
+		{[]string{"tau", "--no-sync", "node", "run", "n64", "x"}, 4},
+		{[]string{"tau", "node", "run", "n64", "--no-sync", "x"}, 3},
 		{[]string{"tau", "node", "sync", "n64"}, 4},
 		{[]string{"tau", "run", "node"}, 3},
 	} {

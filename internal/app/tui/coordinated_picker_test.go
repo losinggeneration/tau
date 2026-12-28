@@ -156,6 +156,24 @@ func TestInstancePromptsNameRemoteNode(t *testing.T) {
 	require.Equal(t, "Restart 2 workers for all clients? Working or awaiting input:\n/local\nn64: /remote", prompt)
 }
 
+func TestNodeProjectTrustPrompt(t *testing.T) {
+	require.Equal(t, "Trust this project on n64?\n/srv/app\nIt holds project settings or extensions. n64 hasn't been told to trust it.",
+		nodeTrustPrompt("n64", "/srv/app"))
+
+	items := nodeTrustItems("n64")
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		names = append(names, item.Name)
+	}
+	require.Equal(t, []string{"Don't start", "Start without project resources", "Trust on n64 and start"}, names)
+
+	answers := []ProjectTrustAnswer{TrustDontStart, TrustStartUntrusted, TrustOnNode}
+	for i, item := range items {
+		require.Equal(t, answers[i], nodeTrustAnswer(item.Value), item.Name)
+	}
+	require.Equal(t, TrustDontStart, nodeTrustAnswer(""), "escape doesn't start")
+}
+
 func TestInstanceNameItems(t *testing.T) {
 	require.Equal(t, "Clear name", instanceNameItems("  ")[0].Name)
 	require.Equal(t, "Save name", instanceNameItems("API")[0].Name)

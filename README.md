@@ -265,8 +265,59 @@ Inside a node's instance, `/resume` lists the sessions saved on that node and
 resumes the one you pick there. An instance started outside the sandbox on a
 node is listed, but only that machine can control it. You can control a node's
 instances only when the node runs Linux with its sandbox; a node started with
-`--unsafe` or on another system only shows them. Starting a new instance on a
-node isn't available yet.
+`--unsafe` or on another system only shows them.
+
+### Starting an instance on a node
+
+`--node` starts the terminal UI's instances on a node instead of this
+machine:
+
+```
+tau --node build
+```
+
+The daemon syncs the project to the node first, the same push as
+`tau node sync`, then starts the instance in the project's directory there.
+The first message you send, and "Start a new instance" in the picker, start
+on the node. `/new` typed in a node's instance starts another instance on
+that node, in its directory or the one you name, without syncing. `/new`
+typed in one of this machine's instances starts here.
+
+Nothing is synced when an instance on the node already works in that
+directory, or in one containing it or inside it: the new instance joins
+that working copy, and the UI says so. `--no-sync` skips the sync and uses
+the node's directory as it is. Resuming a saved session, with `--resume` or
+`/resume`, never syncs; with `--node`, `--resume` lists and resumes the
+sessions saved on the node for this directory. `--continue` reads this
+machine's sessions, so it doesn't combine with `--node`.
+
+The instance runs with the node's settings, credentials, plugins, sandbox,
+and project trust, not this machine's. A node never starts an instance
+outside its sandbox for another machine, so `--node` refuses `--unsafe`, and
+a node started with `--unsafe` or on another system than Linux refuses new
+instances from here.
+
+When the project holds its own settings or extensions and the node hasn't
+been told whether to trust it, Tau asks:
+
+- **Don't start** starts nothing and keeps your message.
+- **Start without project resources** starts the instance without the
+  project's settings and extensions, and saves nothing on the node.
+- **Trust on build and start** saves trust for that directory on the node,
+  then starts the instance.
+
+A decision the node already has, or its default policy, always wins, and
+you aren't asked.
+
+File changes made on the node stay there until you fetch them. When you
+leave a node's instance, Tau prints the command, such as
+`tau node fetch build --project /home/me/app`, and the fetch prints the git
+commands that apply the changes to your working tree. You run those
+yourself. Commits made on the node don't travel back.
+
+The node checks the time of the start it receives, so its clock must agree
+with this machine's within a few minutes. Tau refuses the start and says
+which way the node's clock is off when it doesn't.
 
 ## Packages
 

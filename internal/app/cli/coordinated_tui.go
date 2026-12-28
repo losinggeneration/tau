@@ -75,7 +75,7 @@ func coordinatedStartupFlags(cmd *cli.Command) error {
 	for _, flag := range cmd.Flags {
 		name := flag.Names()[0]
 		switch name {
-		case "help", "version", "standalone", "unsafe", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin":
+		case "help", "version", "standalone", "unsafe", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin", "node", "no-sync":
 			continue
 		}
 		if cmd.IsSet(name) {
@@ -83,6 +83,31 @@ func coordinatedStartupFlags(cmd *cli.Command) error {
 		}
 	}
 	return nil
+}
+
+// errNodeNeedsDaemon refuses --node when no daemon will start the instance.
+var errNodeNeedsDaemon = errors.New("--node starts the instance through the daemon; start one with: tau daemon")
+
+// nodeStartFlags refuses --node and --no-sync where they can't apply, before
+// anything starts. mode is the resolved app mode. Whether a daemon answers,
+// and whether it starts instances on nodes, is checked once it is dialed.
+func nodeStartFlags(cmd *cli.Command, mode string) error {
+	node := cmd.String("node")
+	switch {
+	case node == "" && cmd.Bool("no-sync"):
+		return errors.New("--no-sync applies only with --node")
+	case node == "":
+		return nil
+	case mode != "interactive":
+		return errors.New("--node applies to the interactive terminal UI")
+	case cmd.Bool("standalone"):
+		return errNodeNeedsDaemon
+	case cmd.Bool("unsafe"):
+		return errors.New("a node never starts an instance outside its sandbox; drop --unsafe or --node")
+	case cmd.Bool("continue"):
+		return errors.New("--continue reads this machine's sessions; use --resume with --node")
+	}
+	return validateNodeName(node)
 }
 
 func coordinatedStartupAction(cmd *cli.Command, hasPrompt bool) (action, arg string) {
@@ -267,21 +292,227 @@ func completeSessionID(ref string) bool {
 	return err == nil && len(ref) == 36
 }
 
-// newInstanceDir is where new and first-prompt instances start. A node can't
-// start a new instance, so a remote view starts them from the launch
-// directory on this machine.
-func newInstanceDir(launchCWD, viewCWD, viewNode, arg string) string {
-	base := viewCWD
-	if viewNode != "" {
-		base = launchCWD
-	}
+// newInstanceDir is where /new starts an instance: arg resolved against the
+// directory of the view it was typed in, on that view's machine.
+func newInstanceDir(viewCWD, arg string) string {
 	if arg == "" {
-		return base
+		return viewCWD
 	}
 	if filepath.IsAbs(arg) {
 		return arg
 	}
-	return filepath.Join(base, arg)
+	return filepath.Join(viewCWD, arg)
+}
+
+// startSource says what asked for an instance.
+type startSource int
+
+const (
+	// startPrompt is a message sent with no instance attached.
+	startPrompt startSource = iota
+	// startPicked is "Start a new instance" in the instance picker.
+	startPicked
+	// startTyped is /new typed in a view, or the command line's prompt.
+	startTyped
+	// startResume resumes a saved session.
+	startResume
+)
+
+// startView is what placeStart decides from.
+type startView struct {
+	// launchCWD is the directory Tau was started in.
+	launchCWD string
+	// viewCWD and viewNode describe the instance in view; attached is false
+	// when there is none.
+	viewCWD, viewNode string
+	attached          bool
+	// node and noSync are --node and --no-sync.
+	node   string
+	noSync bool
+}
+
+// startPlacement is where an instance starts. An empty node is this
+// machine. For a resume, dir is where the session is looked up.
+type startPlacement struct {
+	node, dir string
+	// sync pushes dir to node before the start.
+	sync bool
+}
+
+// placeStart decides where source starts an instance; arg is the directory
+// /new named. --node applies to starts that don't come from a view. A view
+// on a node keeps its starts there, in the node's directories as they are.
+func placeStart(source startSource, v startView, arg string) startPlacement {
+	fromFlags := startPlacement{node: v.node, dir: v.launchCWD, sync: v.node != "" && !v.noSync}
+	switch source {
+	case startPrompt, startPicked:
+		return fromFlags
+	case startResume:
+		if v.attached {
+			return startPlacement{node: v.viewNode, dir: v.viewCWD}
+		}
+		return startPlacement{node: v.node, dir: v.launchCWD}
+	}
+	if !v.attached {
+		fromFlags.dir = newInstanceDir(v.launchCWD, arg)
+		return fromFlags
+	}
+	return startPlacement{node: v.viewNode, dir: newInstanceDir(v.viewCWD, arg)}
+}
+
+// sessionListNode is the node whose sessions the view lists: its own, or
+// --node's when no instance is attached.
+func sessionListNode(v startView) string {
+	if v.attached {
+		return v.viewNode
+	}
+	return v.node
+}
+
+// nodeSyncTimeout bounds a start on a node that syncs the project first.
+const nodeSyncTimeout = 10 * time.Minute
+
+// trustDeclinedError reports that the user started nothing on a node that
+// needs a trust decision.
+type trustDeclinedError struct{ node string }
+
+func (e *trustDeclinedError) Error() string {
+	return fmt.Sprintf("Not started on %s: the project needs a trust decision there.", e.node)
+}
+
+// trustPromptError is a failure of the trust prompt itself, which ends the
+// terminal UI as other prompt failures do.
+type trustPromptError struct{ err error }
+
+func (e *trustPromptError) Error() string { return e.err.Error() }
+
+func (e *trustPromptError) Unwrap() error { return e.err }
+
+// nodeTrustAsker asks the user how a node should settle project trust.
+type nodeTrustAsker func(ctx context.Context, node, dir string) (tui.ProjectTrustAnswer, error)
+
+// startTUIInstanceOnNode starts the instance place describes, resuming
+// sessionID when set. A node that needs a trust decision gets the answer
+// ask returns, under the same request ID. It returns the startup lines of
+// the new view, or the lines a failure's notice must keep.
+func startTUIInstanceOnNode(ctx context.Context, c *client.CoordinatedClient, place startPlacement, sessionID, launchCWD string, ask nodeTrustAsker) (*coord.Instance, []string, error) {
+	start := client.NodeStart{Node: place.node, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID()}
+	timeout := 20 * time.Second
+	if sessionID == "" {
+		start.NoSync = !place.sync
+		if place.sync {
+			timeout = nodeSyncTimeout
+			writeLine(os.Stderr, "Syncing %s to %s and starting an instance there…\n", terminalSafe(place.dir), place.node)
+		}
+	}
+	attempt := func() (client.NodeStarted, error) {
+		startCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return c.StartOnNode(startCtx, start)
+	}
+	started, err := attempt()
+	if e, ok := errors.AsType[*coord.Error](err); !ok || e.Code != coord.CodeTrustRequired {
+		return nodeStartOutcome(place.node, launchCWD, started, nil, err)
+	}
+	var earlier []string
+	if started.Sync != nil {
+		earlier = nodeCaptureLines(place.node, launchCWD, *started.Sync)
+	}
+	answer, askErr := ask(ctx, place.node, place.dir)
+	if askErr != nil {
+		return nil, earlier, &trustPromptError{err: askErr}
+	}
+	switch answer {
+	case tui.TrustStartUntrusted:
+		start.Trust = coord.TrustNo
+	case tui.TrustOnNode:
+		start.Trust = coord.TrustYes
+	default:
+		return nil, earlier, &trustDeclinedError{node: place.node}
+	}
+	started, err = attempt()
+	return nodeStartOutcome(place.node, launchCWD, started, earlier, err)
+}
+
+// nodeStartOutcome returns the instance a start on node started and the
+// lines to show, after earlier lines kept from a refused attempt. A failure
+// keeps only what the user must not miss: changes the sync saved aside.
+func nodeStartOutcome(node, launchCWD string, started client.NodeStarted, earlier []string, err error) (*coord.Instance, []string, error) {
+	if err != nil {
+		if started.Sync != nil {
+			earlier = append(earlier, nodeCaptureLines(node, launchCWD, *started.Sync)...)
+		}
+		return nil, earlier, err
+	}
+	lines := earlier
+	switch {
+	case started.Sync != nil:
+		lines = append(lines, nodeSyncLines(node, launchCWD, *started.Sync)...)
+	case started.Joined:
+		lines = append(lines, fmt.Sprintf("Joined the working copy an instance on %s already uses; nothing was synced.", node))
+	}
+	return started.Instance, lines, nil
+}
+
+// nodeSyncLines describes the push that preceded a start on node: a line per
+// root, and one more for each root whose changes on the node were saved
+// aside.
+func nodeSyncLines(node, launchCWD string, report coord.SyncReport) []string {
+	var lines []string
+	for _, root := range report.Roots {
+		dir := terminalSafe(root.Directory)
+		if root.Unchanged {
+			lines = append(lines, fmt.Sprintf("Synced %s to %s: unchanged", dir, node))
+		} else {
+			files := "files"
+			if root.Files == 1 {
+				files = "file"
+			}
+			lines = append(lines, fmt.Sprintf("Synced %s to %s: %d %s, %s", dir, node, root.Files, files, formatBytes(root.Bytes)))
+		}
+		if line := nodeCaptureLine(node, launchCWD, root); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// nodeCaptureLines is the part of nodeSyncLines about changes saved aside.
+func nodeCaptureLines(node, launchCWD string, report coord.SyncReport) []string {
+	var lines []string
+	for _, root := range report.Roots {
+		if line := nodeCaptureLine(node, launchCWD, root); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// nodeCaptureLine names the snapshot holding the changes node had in root,
+// or returns "" when it had none.
+func nodeCaptureLine(node, launchCWD string, root coord.SyncRoot) string {
+	if root.Captured == "" {
+		return ""
+	}
+	// The hint names the snapshot because a later sync can capture again.
+	hint := "tau node fetch " + node + " --snapshot " + shellWord(root.Captured)
+	if root.Directory != launchCWD {
+		hint += " --project " + shellWord(root.Directory)
+	}
+	return fmt.Sprintf("%s had changes in %s; saved as %s. Get them with: %s", node, terminalSafe(root.Directory), terminalSafe(root.Captured), terminalSafe(hint))
+}
+
+// startFailureNotice explains a start that failed, keeping lines the user
+// must still see.
+func startFailureNotice(err error, kept []string) string {
+	notice := "Start instance: " + err.Error()
+	if _, ok := errors.AsType[*trustDeclinedError](err); ok {
+		notice = err.Error()
+	}
+	if errors.Is(err, client.ErrOutcomeUnknown) {
+		notice += " Check /instances before retrying."
+	}
+	return strings.Join(append([]string{notice}, kept...), " · ")
 }
 
 // presentationDir picks the directory whose themes and display settings
@@ -314,12 +545,17 @@ func openFailureNotice(node, instanceID string, err error) string {
 }
 
 // printRemoteSessionHint replaces the resume instructions for a session saved
-// on another machine, which --resume here can't reach.
-func printRemoteSessionHint(w io.Writer, node, sessionID string) error {
+// on another machine, which --resume here can't reach, and says how to bring
+// the file changes in dir, the view's directory, back here.
+func printRemoteSessionHint(w io.Writer, node, sessionID, dir string) error {
 	if sessionID == "" {
 		return nil
 	}
-	if _, err := fmt.Fprintf(w, "\nSession %s is saved on %s. Open it again from the instance picker (F8).\n", sessionID, node); err != nil {
+	hint := fmt.Sprintf("\nSession %s is saved on %s. Open it again from the instance picker (F8).\n", sessionID, node)
+	if dir != "" {
+		hint += terminalSafe("Bring its file changes here with: tau node fetch "+node+" --project "+shellWord(dir)) + "\n"
+	}
+	if _, err := io.WriteString(w, hint); err != nil {
 		return fmt.Errorf("write session hint: %w", err)
 	}
 	return nil
@@ -363,6 +599,11 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	if err := coordinatedStartupFlags(cmd); err != nil {
 		return cli.Exit(err.Error(), ExitUserError)
 	}
+	// startNode is --node: where instances start that no view asked for.
+	startNode, noSync := cmd.String("node"), cmd.Bool("no-sync")
+	if startNode != "" && !c.CanStartOnNodes() {
+		return cli.Exit("this daemon can't start instances on other nodes; restart it on the current build", ExitUserError)
+	}
 	if flags, _ := ctx.Value(pluginCLIFlagsKey{}).(map[string]map[string]string); len(flags) != 0 {
 		return cli.Exit("plugin CLI options apply to standalone Tau; use --standalone to apply them", ExitUserError)
 	}
@@ -391,6 +632,11 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	// this machine.
 	var viewNode string
 	var savedDir savedSessionDir
+	// startLines are shown under the startup line of the next view.
+	var startLines []string
+	view := func() startView {
+		return startView{launchCWD: cwd, viewCWD: viewCWD, viewNode: viewNode, attached: current != "", node: startNode, noSync: noSync}
+	}
 	var pickerState tui.InstancePickerState
 	var management *tui.InstancePickerJob
 	managementCtx, cancelManagement := context.WithCancel(ctx)
@@ -417,7 +663,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	}
 	for ctx.Err() == nil {
 		finishManagement()
-		if action == "instances" || action == "new" || action == "prompt" || action == "resume" || action == "continue" || action == "resume-picker" {
+		if action == "instances" || action == "new" || action == "new-picked" || action == "prompt" || action == "resume" || action == "continue" || action == "resume-picker" {
 			if c == nil || c.Err() != nil {
 				if c != nil {
 					if closeErr := c.Close(); closeErr != nil {
@@ -449,7 +695,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			switch choice.Action {
 			case tui.InstanceActionOpen:
 				if choice.Value == tui.NewInstanceChoice {
-					action, arg = "new", cwd
+					action, arg = "new-picked", ""
 					continue
 				}
 				current, viewNode = choice.Value, ""
@@ -497,7 +743,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					notice = "No saved session to continue."
 				}
 			} else {
-				sessions, listErr := listViewSessions(ctx, c, viewNode, viewCWD)
+				sessions, listErr := listViewSessions(ctx, c, sessionListNode(view()), viewCWD)
 				if listErr != nil {
 					notice = listErr.Error()
 				} else if len(sessions) == 0 {
@@ -517,17 +763,23 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				drafts[current] = prompt
 			}
 			prompt, cliPrompt = "", false
-		case "new", "prompt", "resume":
-			var launchNode, id string
-			launchDir := newInstanceDir(cwd, viewCWD, viewNode, "")
-			if action == "prompt" {
-				launchDir, prompt, cliPrompt = cwd, arg, false
+		case "new", "new-picked", "prompt", "resume":
+			var id, newArg string
+			source := startTyped
+			switch action {
+			case "new":
+				newArg = arg
+			case "new-picked":
+				source = startPicked
+			case "prompt":
+				source = startPrompt
+				prompt, cliPrompt = arg, false
+			case "resume":
+				source = startResume
 			}
-			if action == "new" {
-				launchDir = newInstanceDir(cwd, viewCWD, viewNode, arg)
-			}
+			place := placeStart(source, view(), newArg)
 			if action == "resume" {
-				savedID, project, saveErr := resolveViewSession(ctx, c, viewNode, viewCWD, arg)
+				savedID, project, saveErr := resolveViewSession(ctx, c, place.node, place.dir, arg)
 				if saveErr != nil {
 					notice = "Resume: " + saveErr.Error()
 					if cliPrompt {
@@ -538,22 +790,27 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					prompt, cliPrompt, action = "", false, ""
 					continue
 				}
-				id, launchDir, launchNode = savedID, project, viewNode
+				id, place.dir = savedID, project
 			}
-			startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			var instance *coord.Instance
 			var startErr error
-			if id != "" {
-				instance, startErr = c.StartSavedSession(startCtx, launchDir, id, launchOptions(cmd, launchNode)...)
-			} else {
-				instance, startErr = c.StartInstance(startCtx, launchDir, launchOptions(cmd, launchNode)...)
-			}
-			cancel()
-			if startErr != nil {
-				notice = "Start instance: " + startErr.Error()
-				if errors.Is(startErr, client.ErrOutcomeUnknown) {
-					notice += " Check /instances before retrying."
+			var lines []string
+			if place.node != "" {
+				instance, lines, startErr = startTUIInstanceOnNode(ctx, c, place, id, cwd, tui.ConfirmNodeProjectTrust)
+				if promptErr, ok := errors.AsType[*trustPromptError](startErr); ok {
+					return promptErr.err
 				}
+			} else {
+				startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				if id != "" {
+					instance, startErr = c.StartSavedSession(startCtx, place.dir, id, instanceStartOptions(cmd)...)
+				} else {
+					instance, startErr = c.StartInstance(startCtx, place.dir, instanceStartOptions(cmd)...)
+				}
+				cancel()
+			}
+			if startErr != nil {
+				notice = startFailureNotice(startErr, lines)
 				if prompt != "" {
 					drafts[current] = prompt
 				} else if id != "" {
@@ -561,7 +818,8 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				}
 				prompt, cliPrompt = "", false
 			} else {
-				current, viewCWD, viewNode = instance.ID, launchDir, instance.Node
+				current, viewCWD, viewNode = instance.ID, place.dir, instance.Node
+				startLines = lines
 			}
 		case "stop":
 			confirmed, stopErr := tui.ConfirmInstanceStop(ctx, coord.Instance{ID: current, CWD: viewCWD, Node: viewNode})
@@ -645,13 +903,14 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		}
 		action, arg = "", ""
 		settingsCWD := presentationDir(cwd, viewCWD, viewNode)
-		listCWD, listNode := viewCWD, viewNode
+		listCWD, listNode := viewCWD, sessionListNode(view())
 		settings, settingsErr := coordinatedViewSettings(ctx, settingsCWD)
 		var themes *artifacts.Loader
 		if settingsErr == nil {
 			themes, settingsErr = coordinatedThemes(settingsCWD, settings)
 		}
-		startupMessages := append([]string{startup}, diagnosticsFromContext(ctx)...)
+		startupMessages := append(append([]string{startup}, startLines...), diagnosticsFromContext(ctx)...)
+		startLines = nil
 		if settingsErr != nil {
 			startupMessages = append(startupMessages, "Local presentation: "+settingsErr.Error())
 		}
@@ -701,7 +960,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				return nil
 			}
 			if node := sess.Node(); node != "" {
-				return printRemoteSessionHint(os.Stdout, node, sess.State().SessionID())
+				return printRemoteSessionHint(os.Stdout, node, sess.State().SessionID(), sess.State().CWD())
 			}
 			return printCoordinatedResumeInstructions(os.Stdout, savedDir, cwd, sess.State())
 		}
@@ -885,15 +1144,6 @@ func instanceStartOptions(cmd *cli.Command) []client.StartOption {
 	return nil
 }
 
-// launchOptions starts on node when one is named. --unsafe only applies to
-// this machine: a node never starts an instance outside its sandbox for us.
-func launchOptions(cmd *cli.Command, node string) []client.StartOption {
-	if node != "" {
-		return []client.StartOption{client.OnNode(node)}
-	}
-	return instanceStartOptions(cmd)
-}
-
 func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target coord.Instance) (*coord.Instance, bool, error) {
 	if target.Node != "" && target.Unsafe {
 		return nil, false, fmt.Errorf("instance runs outside the sandbox on %s; restart it on that machine", target.Node)
@@ -911,14 +1161,26 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	var opts []client.StartOption
-	switch {
-	case target.Node != "":
-		opts = append(opts, client.OnNode(target.Node))
-	case target.Unsafe:
-		opts = append(opts, client.Unsafe())
+	var instance *coord.Instance
+	var err error
+	if target.Node != "" {
+		start := client.NodeStart{Node: target.Node, Directory: target.CWD, SessionID: target.SessionID, Name: target.Name, RequestID: c.NewStartRequestID()}
+		var started client.NodeStarted
+		started, err = c.StartOnNode(startCtx, start)
+		if e, ok := errors.AsType[*coord.Error](err); ok && e.Code == coord.CodeTrustRequired {
+			// The instance ran without a trust decision on the node, so it
+			// resumes without the project's resources; a restart never grants trust.
+			start.Trust = coord.TrustNo
+			started, err = c.StartOnNode(startCtx, start)
+		}
+		instance = started.Instance
+	} else {
+		var opts []client.StartOption
+		if target.Unsafe {
+			opts = append(opts, client.Unsafe())
+		}
+		instance, err = c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name, opts...)
 	}
-	instance, err := c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name, opts...)
 	if err != nil {
 		return nil, true, fmt.Errorf("worker stopped but could not resume session %s: %w", target.SessionID, err)
 	}

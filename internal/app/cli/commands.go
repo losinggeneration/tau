@@ -864,6 +864,9 @@ func runRoot(ctx context.Context, cmd *cli.Command) error {
 	messages := cmd.StringSlice("message")
 
 	mode := resolveAppMode(cmd, stdinIsTTY)
+	if err := nodeStartFlags(cmd, mode); err != nil {
+		return cli.Exit(err.Error(), ExitUserError)
+	}
 	// Print modes may read stdin, so they enter the sandbox before it's consumed.
 	if mode != "interactive" {
 		if err := enterSandbox(cmd); err != nil {
@@ -904,6 +907,9 @@ func runRoot(ctx context.Context, cmd *cli.Command) error {
 			}
 			if client != nil {
 				return runCoordinatedInteractive(ctx, cmd, client, socket, prompts, fileImages)
+			}
+			if cmd.String("node") != "" {
+				return cli.Exit(errNodeNeedsDaemon.Error(), ExitUserError)
 			}
 		}
 		// A coordinated client runs its agent in a sandboxed worker; a
