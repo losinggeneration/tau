@@ -436,6 +436,11 @@ func TestRemoteViewUsesLaunchDirectoryLocally(t *testing.T) {
 	require.Equal(t, launch, presentationDir(launch, remote, "n64"), "themes and display settings are this machine's")
 }
 
+func TestIdleStartupLineNamesNode(t *testing.T) {
+	require.Equal(t, "No instance attached · Send a message to start · F8 or /instances to join", idleStartupLine(""))
+	require.Equal(t, "No instance attached · Send a message to start on n64 · F8 or /instances to join", idleStartupLine("n64"))
+}
+
 func TestCoordinatedStartupLineNamesNode(t *testing.T) {
 	require.Equal(t, "Daemon instance abcd1234 · F8 or /instances to switch · /quit to detach", coordinatedStartupLine("abcd1234-5678", ""))
 	require.Equal(t, "Daemon instance abcd1234 on n64 · F8 or /instances to switch · /quit to detach", coordinatedStartupLine("abcd1234-5678", "n64"))
@@ -771,6 +776,160 @@ func TestRestartTUIInstanceRefusesRemoteUnsafeBeforeStopping(t *testing.T) {
 	_, err = c.ListInstances(ctx)
 	require.NoError(t, err)
 	require.Equal(t, coord.TypeListInstances, (<-frames).Type, "nothing was sent before the listing")
+}
+
+func TestPrintStartLines(t *testing.T) {
+	var out strings.Builder
+	printStartLines(&out, []string{"Synced /a to n64: 2 files, 794 B", "n64 had changes in /a; saved as tau-1."})
+	require.Equal(t, "Synced /a to n64: 2 files, 794 B\nn64 had changes in /a; saved as tau-1.\n", out.String())
+
+	out.Reset()
+	printStartLines(&out, nil)
+	require.Empty(t, out.String())
+
+	// nodeSyncLines makes a directory from the node terminal-safe once.
+	out.Reset()
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/a\x1b[2J", Unchanged: true, Captured: "tau-1"}}}
+	printStartLines(&out, nodeSyncLines("n64", "/a\x1b[2J", report))
+	require.Equal(t, "Synced /a?[2J to n64: unchanged\n"+
+		"n64 had changes in /a?[2J; saved as tau-1. Get them with: tau node fetch n64 --snapshot tau-1\n", out.String())
+}
+
+func TestStartTUIInstanceOnNodeTrustAnswers(t *testing.T) {
+	const dir = "/home/me/app"
+	operations := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart}
+	place := startPlacement{node: "n64", dir: dir, sync: true}
+	syncing := "Syncing " + dir + " to n64 and starting an instance there…\n"
+	joined := "Joined the working copy an instance on n64 already uses; nothing was synced.\n"
+	startSynced := func(f coord.Frame) coord.Frame {
+		reply := startReplacement(f)
+		reply.Sync = &coord.SyncReport{Roots: []coord.SyncRoot{{Directory: dir, Files: 2, Bytes: 794, Captured: "tau-1"}}}
+		return reply
+	}
+	// trustFirst refuses a start without a trust answer, then answers with
+	// then.
+	trustFirst := func(then restartStartReply) restartStartReply {
+		return func(f coord.Frame) coord.Frame {
+			if f.Trust == "" {
+				return startRefusal(f, coord.CodeTrustRequired)
+			}
+			return then(f)
+		}
+	}
+	launchFailed := func(f coord.Frame) coord.Frame { return startRefusal(f, coord.CodeLaunchFailed) }
+	promptFailed := errors.New("prompt failed")
+
+	for _, tc := range []struct {
+		name   string
+		reply  restartStartReply
+		answer tui.ProjectTrustAnswer
+		askErr error
+		asks   int
+		// retry is the trust the second start frame sends; empty when only
+		// one start frame may be sent.
+		retry string
+		// check inspects the error; nil requires an instance.
+		check func(t *testing.T, err error)
+		out   string
+	}{
+		{
+			name: "started", reply: startSynced,
+			out: syncing + "Synced " + dir + " to n64: 2 files, 794 B\n" +
+				"n64 had changes in " + dir + "; saved as tau-1. Get them with: tau node fetch n64 --snapshot tau-1\n",
+		},
+		{
+			name: "start without project resources", reply: trustFirst(startReplacement), answer: tui.TrustStartUntrusted,
+			asks: 1, retry: coord.TrustNo, out: syncing + joined,
+		},
+		{
+			name: "trust on node", reply: trustFirst(startReplacement), answer: tui.TrustOnNode,
+			asks: 1, retry: coord.TrustYes, out: syncing + joined,
+		},
+		{
+			name: "don't start", reply: trustFirst(startReplacement), answer: tui.TrustDontStart, asks: 1, out: syncing,
+			check: func(t *testing.T, err error) {
+				_, ok := errors.AsType[*trustDeclinedError](err)
+				require.True(t, ok, "error %v isn't a declined trust decision", err)
+			},
+		},
+		{
+			name: "prompt fails", reply: trustFirst(startReplacement), askErr: promptFailed, asks: 1, out: syncing,
+			check: func(t *testing.T, err error) {
+				_, ok := errors.AsType[*trustPromptError](err)
+				require.True(t, ok, "error %v isn't a prompt failure", err)
+				require.ErrorIs(t, err, promptFailed)
+			},
+		},
+		{
+			name: "untrusted start fails", reply: trustFirst(launchFailed), answer: tui.TrustStartUntrusted,
+			asks: 1, retry: coord.TrustNo, out: syncing,
+			check: func(t *testing.T, err error) {
+				e, ok := errors.AsType[*coord.Error](err)
+				require.True(t, ok, "error %v isn't the coordinator's", err)
+				require.Equal(t, coord.CodeLaunchFailed, e.Code)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, frames := serveRestartCoordinator(t, operations, tc.reply)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			c, err := client.NewCoordinatedClient(ctx, path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			next := func() coord.Frame {
+				t.Helper()
+				select {
+				case f := <-frames:
+					return f
+				case <-time.After(time.Second):
+					t.Fatal("fake coordinator received no further request")
+					return coord.Frame{}
+				}
+			}
+			var asks int
+			ask := func(_ context.Context, node, askedDir string) (tui.ProjectTrustAnswer, error) {
+				asks++
+				require.Equal(t, "n64", node)
+				require.Equal(t, dir, askedDir)
+				return tc.answer, tc.askErr
+			}
+
+			var out strings.Builder
+			instance, kept, startErr := startTUIInstanceOnNode(ctx, &out, c, place, "", dir, ask)
+
+			require.Equal(t, tc.asks, asks)
+			require.Empty(t, kept)
+			require.Equal(t, tc.out, out.String())
+			if tc.check == nil {
+				require.NoError(t, startErr)
+				require.Equal(t, "replacement", instance.ID)
+			} else {
+				require.Nil(t, instance)
+				tc.check(t, startErr)
+			}
+
+			// The listing's round trip orders it after anything the start sent.
+			_, err = c.ListInstances(ctx)
+			require.NoError(t, err)
+			first := next()
+			require.Equal(t, coord.TypeStartInstance, first.Type)
+			require.Empty(t, first.Trust)
+			require.NotEmpty(t, first.RequestID)
+			require.Equal(t, "n64", first.Node)
+			require.Equal(t, dir, first.CWD)
+			require.False(t, first.NoSync)
+			if tc.retry != "" {
+				second := next()
+				require.Equal(t, coord.TypeStartInstance, second.Type)
+				require.Equal(t, tc.retry, second.Trust)
+				require.Equal(t, first.RequestID, second.RequestID)
+				require.Equal(t, "n64", second.Node)
+				require.Equal(t, dir, second.CWD)
+			}
+			require.Equal(t, coord.TypeListInstances, next().Type, "no further start frame")
+		})
+	}
 }
 
 func TestRestartTUIInstancePreservesUntouchedSession(t *testing.T) {

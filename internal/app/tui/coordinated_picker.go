@@ -37,6 +37,9 @@ type InstancePickerState struct {
 	Filter  string
 	Focused int
 	FocusID string
+	// StartNode is the node "Start a new instance" starts on; empty is this
+	// machine.
+	StartNode string
 }
 
 // InstanceSelection is the picker outcome. The zero value means cancel.
@@ -77,7 +80,7 @@ func SelectInstance(ctx context.Context, instances []coord.Instance, updates <-c
 		previous = *state
 	}
 	items := func(filter string) []tauui.DialogPickerItem {
-		return instancePickerItems(pickerInstancesDuringJob(instances, job), cwd, current, filter)
+		return instancePickerItems(pickerInstancesDuringJob(instances, job), cwd, previous.StartNode, current, filter)
 	}
 	watchJob := func(root *sessionSelectorRoot, pending *InstancePickerJob) {
 		go func() {
@@ -149,7 +152,7 @@ func SelectInstance(ctx context.Context, instances []coord.Instance, updates <-c
 		return InstanceSelection{}, err
 	}
 	if state != nil {
-		*state = InstancePickerState{Filter: root.picker.Filter(), Focused: root.picker.Focused()}
+		*state = InstancePickerState{Filter: root.picker.Filter(), Focused: root.picker.Focused(), StartNode: previous.StartNode}
 		if item, ok := root.picker.FocusedItem(); ok {
 			state.FocusID = item.Value
 		}
@@ -355,7 +358,9 @@ func updatePickerInstances(instances []coord.Instance, frame coord.Frame) []coor
 	return slices.Insert(instances, i, *frame.Instance)
 }
 
-func instancePickerItems(instances []coord.Instance, cwd, current, filter string) []tauui.DialogPickerItem {
+// instancePickerItems lists instances matching filter, then the row that
+// starts one in cwd on startNode (empty is this machine).
+func instancePickerItems(instances []coord.Instance, cwd, startNode, current, filter string) []tauui.DialogPickerItem {
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	items := make([]tauui.DialogPickerItem, 0, len(instances)+1)
 	for _, instance := range instances {
@@ -400,8 +405,13 @@ func instancePickerItems(instances []coord.Instance, cwd, current, filter string
 			Value:       instance.ID,
 		})
 	}
-	if strings.Contains(strings.ToLower("start new instance "+cwd), filter) {
-		items = append(items, tauui.DialogPickerItem{Name: "Start a new instance", Detail: sanitizeStatus(cwd), Value: NewInstanceChoice})
+	start, match := "Start a new instance", "start new instance "+cwd
+	if node := sanitizeStatus(startNode); node != "" {
+		start += " on " + node
+		match = "start new instance on " + node + " " + cwd
+	}
+	if strings.Contains(strings.ToLower(match), filter) {
+		items = append(items, tauui.DialogPickerItem{Name: start, Detail: sanitizeStatus(cwd), Value: NewInstanceChoice})
 	}
 	return items
 }

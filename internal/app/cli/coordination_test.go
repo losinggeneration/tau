@@ -731,3 +731,100 @@ func TestLaunchHoldWaitsForSync(t *testing.T) {
 	require.Nil(t, release)
 	require.ErrorContains(t, err, mirror+" is being synced; try again when the sync finishes: ")
 }
+
+func TestLaunchHoldKeepsMirrorUntilLaunchReturns(t *testing.T) {
+	h, _, mirror := testLaunchHold(t)
+	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+
+	started, finish, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var once sync.Once
+	release := func() { once.Do(func() { close(finish) }) }
+	t.Cleanup(release)
+	go func() {
+		done <- h.launch(t.Context(), mirror, func() error {
+			close(started)
+			<-finish
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the launch didn't start")
+	}
+
+	syncing := flock.New(paths[0])
+	t.Cleanup(func() { require.NoError(t, syncing.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	locked, err := syncing.TryLockContext(ctx, 5*time.Millisecond)
+	cancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a sync took the mirror while the worker was starting")
+	require.False(t, locked)
+
+	release()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("the launch didn't return")
+	}
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	locked, err = syncing.TryLockContext(ctx, 5*time.Millisecond)
+	require.NoError(t, err, "the launch kept the mirror after it returned")
+	require.True(t, locked)
+}
+
+func TestLaunchHoldRefusedSkipsLaunch(t *testing.T) {
+	h, _, mirror := testLaunchHold(t)
+	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	syncing := flock.New(paths[0])
+	locked, err := syncing.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+	defer func() { require.NoError(t, syncing.Close()) }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	var called bool
+	err = h.launch(ctx, mirror, func() error {
+		called = true
+		return nil
+	})
+	require.ErrorContains(t, err, mirror+" is being synced; try again when the sync finishes: ")
+	require.False(t, called, "the worker started without the mirror held")
+}
+
+func TestLaunchHoldReleasesAfterFailedLaunch(t *testing.T) {
+	h, _, mirror := testLaunchHold(t)
+	free := heldMirrorLocks(t, h.stateDir)
+	failed := errors.New("worker failed to start")
+
+	err := h.launch(t.Context(), mirror, func() error {
+		for name, held := range heldMirrorLocks(t, h.stateDir) {
+			require.True(t, held, "%s isn't held during the launch", name)
+		}
+		return failed
+	})
+
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the failed launch kept the mirror")
+}
+
+func TestDaemonContextEndsOnSIGTERM(t *testing.T) {
+	ctx, stop := daemonContext(t.Context())
+	t.Cleanup(stop)
+
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("SIGTERM didn't end the daemon's context")
+	}
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+}

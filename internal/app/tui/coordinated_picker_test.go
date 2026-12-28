@@ -17,7 +17,7 @@ func TestInstancePickerShowsAndFiltersFirstPrompt(t *testing.T) {
 		{ID: "worker-b", CWD: cwd, SessionID: "session-b", FirstPrompt: "Review the tests", State: coord.StateAwaitingUser},
 		{ID: "worker-c", CWD: cwd, SessionID: "session-c", State: coord.StateAwaitingUser},
 	}
-	items := instancePickerItems(instances, cwd, "worker-a", "")
+	items := instancePickerItems(instances, cwd, "", "worker-a", "")
 	require.Len(t, items, 4)
 	require.Equal(t, cwd, items[0].Name)
 	require.Equal(t, "worker-a | working · current", items[0].Description)
@@ -27,9 +27,29 @@ func TestInstancePickerShowsAndFiltersFirstPrompt(t *testing.T) {
 	require.Equal(t, NewInstanceChoice, items[3].Value)
 	require.Equal(t, cwd, items[3].Detail)
 
-	filtered := instancePickerItems(instances, cwd, "worker-a", "PICKER")
+	filtered := instancePickerItems(instances, cwd, "", "worker-a", "PICKER")
 	require.Len(t, filtered, 1)
 	require.Equal(t, "worker-a", filtered[0].Value)
+}
+
+func TestInstancePickerNamesStartNode(t *testing.T) {
+	items := instancePickerItems(nil, "/a", "", "", "")
+	require.Len(t, items, 1)
+	require.Equal(t, "Start a new instance", items[0].Name)
+	require.Equal(t, NewInstanceChoice, items[0].Value)
+
+	items = instancePickerItems(nil, "/a", "n64", "", "")
+	require.Len(t, items, 1)
+	require.Equal(t, "Start a new instance on n64", items[0].Name)
+	require.Equal(t, "/a", items[0].Detail)
+	require.Equal(t, NewInstanceChoice, items[0].Value)
+	require.Len(t, instancePickerItems(nil, "/a", "n64", "", "N64"), 1, "the node matches the filter")
+	require.Empty(t, instancePickerItems(nil, "/a", "", "", "n64"))
+
+	unsafe := "n64\x1b[2J"
+	items = instancePickerItems(nil, "/a", unsafe, "", "")
+	require.Equal(t, "Start a new instance on "+sanitizeStatus(unsafe), items[0].Name)
+	require.NotContains(t, items[0].Name, "\x1b")
 }
 
 func TestInstancePickerMarksOutdatedStatus(t *testing.T) {
@@ -38,7 +58,7 @@ func TestInstancePickerMarksOutdatedStatus(t *testing.T) {
 		{ID: "worker-b", CWD: "/b", State: coord.StateWorking, PendingInputs: 2, Outdated: true},
 		{ID: "worker-c", CWD: "/c", State: coord.StateWorking},
 	}
-	items := instancePickerItems(instances, "/a", "worker-a", "")
+	items := instancePickerItems(instances, "/a", "", "worker-a", "")
 	require.Equal(t, "worker-a | awaiting user ⟳ · current", items[0].Description)
 	require.Equal(t, "worker-b | needs input (2) ⟳", items[1].Description)
 	require.Equal(t, "worker-c | working", items[2].Description)
@@ -49,13 +69,13 @@ func TestInstancePickerShowsInstanceAndSessionNames(t *testing.T) {
 		{ID: "worker-a", Name: "API work", CWD: "/a", SessionName: "Auth fixes", FirstPrompt: "Fix auth", State: coord.StateWorking},
 		{ID: "worker-b", CWD: "/b", SessionName: "review-the-tests", FirstPrompt: "Review the tests", State: coord.StateWorking},
 	}
-	items := instancePickerItems(instances, "/a", "", "")
+	items := instancePickerItems(instances, "/a", "", "", "")
 	require.Equal(t, "API work | /a", items[0].Name)
 	require.Equal(t, "Auth fixes", items[0].Detail)
 	require.Equal(t, "/b", items[1].Name)
 	require.Equal(t, "Review the tests", items[1].Detail, "a derived slug should not replace the prompt")
 	for _, filter := range []string{"api work", "auth fixes"} {
-		filtered := instancePickerItems(instances, "/a", "", filter)
+		filtered := instancePickerItems(instances, "/a", "", "", filter)
 		require.Len(t, filtered, 1, filter)
 		require.Equal(t, "worker-a", filtered[0].Value)
 	}
@@ -66,7 +86,7 @@ func TestInstancePickerShowsRemoteNode(t *testing.T) {
 		{ID: "worker-a", Name: "API work", CWD: "/a", State: coord.StateAwaitingUser},
 		{ID: "worker-r", Name: "Builds", CWD: "/srv/build", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkConnected},
 	}
-	items := instancePickerItems(instances, "/a", "", "")
+	items := instancePickerItems(instances, "/a", "", "", "")
 	require.Len(t, items, 3)
 	require.Equal(t, "API work | /a", items[0].Name, "a local title has no node")
 	require.Equal(t, "worker-a | awaiting user", items[0].Description)
@@ -74,7 +94,7 @@ func TestInstancePickerShowsRemoteNode(t *testing.T) {
 	require.Equal(t, "worker-r | working", items[1].Description)
 	require.True(t, pickerCanOpen(instances, "worker-r"))
 
-	filtered := instancePickerItems(instances, "/a", "", "N64")
+	filtered := instancePickerItems(instances, "/a", "", "", "N64")
 	require.Len(t, filtered, 1)
 	require.Equal(t, "worker-r", filtered[0].Value)
 }
@@ -87,7 +107,7 @@ func TestInstancePickerListsUnreachableRemoteInstance(t *testing.T) {
 		{ID: "worker-d", CWD: "/d", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkExited},
 		{ID: "worker-u", CWD: "/u", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkUnreachable, Outdated: true},
 	}
-	items := instancePickerItems(instances, "/a", "", "")
+	items := instancePickerItems(instances, "/a", "", "", "")
 	require.Len(t, items, 2, "only the unreachable remote instance and the start row are listed")
 	require.Equal(t, "worker-u", items[0].Value)
 	require.Equal(t, "n64: /u", items[0].Name)
@@ -101,7 +121,7 @@ func TestInstancePickerListsRemoteUnsafeInstance(t *testing.T) {
 		{ID: "worker-l", CWD: "/l", State: coord.StateAwaitingUser, Unsafe: true},
 		{ID: "worker-x", CWD: "/x", Node: "n64", State: coord.StateAwaitingUser, Unsafe: true},
 	}
-	items := instancePickerItems(instances, "/l", "", "")
+	items := instancePickerItems(instances, "/l", "", "", "")
 	require.Len(t, items, 3)
 	require.Equal(t, "worker-l | awaiting user", items[0].Description)
 	require.Equal(t, "worker-x | awaiting user · control it on n64", items[1].Description)
@@ -116,12 +136,12 @@ func TestInstancePickerFollowsRemoteReachability(t *testing.T) {
 	lost := remote
 	lost.LinkState = coord.LinkUnreachable
 	instances = updatePickerInstances(instances, coord.Frame{Type: coord.TypeInstanceUpdate, InstanceID: remote.ID, Instance: &lost})
-	items := instancePickerItems(instances, "/a", "", "")
+	items := instancePickerItems(instances, "/a", "", "", "")
 	require.Equal(t, "worker-r | unreachable", items[1].Description)
 	require.False(t, pickerCanOpen(instances, remote.ID))
 
 	instances = updatePickerInstances(instances, coord.Frame{Type: coord.TypeInstanceUpdate, InstanceID: remote.ID, Instance: &remote})
-	items = instancePickerItems(instances, "/a", "", "")
+	items = instancePickerItems(instances, "/a", "", "", "")
 	require.Equal(t, "worker-r | awaiting user", items[1].Description)
 	require.True(t, pickerCanOpen(instances, remote.ID))
 }

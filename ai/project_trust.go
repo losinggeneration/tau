@@ -224,7 +224,8 @@ func ResolveProjectTrust(ctx context.Context, store ProjectTrustStore, cwd, home
 
 // ProjectTrustUndecided reports whether cwd holds protected project resources
 // that neither a saved decision nor the default policy in globalDir settles.
-// It follows ResolveProjectTrust, so it reports true exactly when a UI would prompt.
+// It doesn't consult a trust hook an extension adds (ProjectTrustOptions.Decide),
+// so a worker may still settle a project this reports as undecided.
 func ProjectTrustUndecided(ctx context.Context, globalDir, cwd, home string) (bool, error) {
 	user, err := LoadSettings(filepath.Join(globalDir, "settings.json"))
 	if err != nil {

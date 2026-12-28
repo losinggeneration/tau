@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -33,6 +34,8 @@ import (
 )
 
 func runCoordinator(ctx context.Context, cmd *cli.Command) error {
+	ctx, stop := daemonContext(ctx)
+	defer stop()
 	cfgDir, err := filepath.Abs(configDir())
 	if err != nil {
 		return fmt.Errorf("resolve coordinator configuration directory: %w", err)
@@ -87,12 +90,9 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		}
 		// launchWorkerProcess returns once the worker registered or failed,
 		// so a push into the mirror waits until the instance is known.
-		release, err := launchHold.hold(ctx, request.CWD)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
+		return launchHold.launch(ctx, request.CWD, func() error {
+			return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
+		})
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))
@@ -153,6 +153,13 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	}
 	writeLine(os.Stderr, "tau websocket bridge listening on %s/rpc\n", bridge.Addr())
 	return serveCoordinator(ctx, path, bridge, launch, run)
+}
+
+// daemonContext is the context the daemon runs under. SIGTERM, which
+// systemctl and kill send, ends it as SIGINT ends ctx, so the coordinator
+// stops and waits for what it runs before the daemon exits.
+func daemonContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, syscall.SIGTERM)
 }
 
 // daemonProjectTrust settles project trust for the instances other machines
@@ -237,6 +244,17 @@ func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 			slog.Warn("launch: release the synced directories", "directory", dir, "error", err)
 		}
 	}, nil
+}
+
+// launch runs start while it holds the project of cwd, and releases the
+// project only once start returns. start isn't called when the hold fails.
+func (h *launchHold) launch(ctx context.Context, cwd string, start func() error) error {
+	release, err := h.hold(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return start()
 }
 
 func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, error) {

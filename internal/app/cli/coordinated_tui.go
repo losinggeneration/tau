@@ -393,16 +393,17 @@ type nodeTrustAsker func(ctx context.Context, node, dir string) (tui.ProjectTrus
 
 // startTUIInstanceOnNode starts the instance place describes, resuming
 // sessionID when set. A node that needs a trust decision gets the answer
-// ask returns, under the same request ID. It returns the startup lines of
-// the new view, or the lines a failure's notice must keep.
-func startTUIInstanceOnNode(ctx context.Context, c *client.CoordinatedClient, place startPlacement, sessionID, launchCWD string, ask nodeTrustAsker) (*coord.Instance, []string, error) {
+// ask returns, under the same request ID. It writes its progress to w and,
+// once the start succeeds, the lines describing it. A failure returns the
+// lines its notice must keep.
+func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.CoordinatedClient, place startPlacement, sessionID, launchCWD string, ask nodeTrustAsker) (*coord.Instance, []string, error) {
 	start := client.NodeStart{Node: place.node, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID()}
 	timeout := 20 * time.Second
 	if sessionID == "" {
 		start.NoSync = !place.sync
 		if place.sync {
 			timeout = nodeSyncTimeout
-			writeLine(os.Stderr, "Syncing %s to %s and starting an instance there…\n", terminalSafe(place.dir), place.node)
+			writeLine(w, "Syncing %s to %s and starting an instance there…\n", terminalSafe(place.dir), place.node)
 		}
 	}
 	attempt := func() (client.NodeStarted, error) {
@@ -411,27 +412,42 @@ func startTUIInstanceOnNode(ctx context.Context, c *client.CoordinatedClient, pl
 		return c.StartOnNode(startCtx, start)
 	}
 	started, err := attempt()
-	if e, ok := errors.AsType[*coord.Error](err); !ok || e.Code != coord.CodeTrustRequired {
-		return nodeStartOutcome(place.node, launchCWD, started, nil, err)
-	}
 	var earlier []string
-	if started.Sync != nil {
-		earlier = nodeCaptureLines(place.node, launchCWD, *started.Sync)
+	if e, ok := errors.AsType[*coord.Error](err); ok && e.Code == coord.CodeTrustRequired {
+		if started.Sync != nil {
+			earlier = nodeCaptureLines(place.node, launchCWD, *started.Sync)
+		}
+		answer, askErr := ask(ctx, place.node, place.dir)
+		if askErr != nil {
+			return nil, earlier, &trustPromptError{err: askErr}
+		}
+		switch answer {
+		case tui.TrustStartUntrusted:
+			start.Trust = coord.TrustNo
+		case tui.TrustOnNode:
+			start.Trust = coord.TrustYes
+		default:
+			return nil, earlier, &trustDeclinedError{node: place.node}
+		}
+		started, err = attempt()
 	}
-	answer, askErr := ask(ctx, place.node, place.dir)
-	if askErr != nil {
-		return nil, earlier, &trustPromptError{err: askErr}
+	instance, lines, err := nodeStartOutcome(place.node, launchCWD, started, earlier, err)
+	if err != nil {
+		return nil, lines, err
 	}
-	switch answer {
-	case tui.TrustStartUntrusted:
-		start.Trust = coord.TrustNo
-	case tui.TrustOnNode:
-		start.Trust = coord.TrustYes
-	default:
-		return nil, earlier, &trustDeclinedError{node: place.node}
+	printStartLines(w, lines)
+	return instance, nil, nil
+}
+
+// printStartLines writes the lines describing a start to w, one per line,
+// where they stay in the terminal's scrollback above the next view. The view
+// shows startup messages only until the first turn starts, which a message
+// sent with no instance attached does at once. The lines are terminal-safe
+// already.
+func printStartLines(w io.Writer, lines []string) {
+	for _, line := range lines {
+		writeLine(w, "%s\n", line)
 	}
-	started, err = attempt()
-	return nodeStartOutcome(place.node, launchCWD, started, earlier, err)
 }
 
 // nodeStartOutcome returns the instance a start on node started and the
@@ -523,6 +539,16 @@ func presentationDir(launchCWD, viewCWD, viewNode string) string {
 		return launchCWD
 	}
 	return viewCWD
+}
+
+// idleStartupLine is the startup line of a view with no instance attached.
+// node is where a sent message starts one; empty is this machine.
+func idleStartupLine(node string) string {
+	start := "Send a message to start"
+	if node != "" {
+		start += " on " + node
+	}
+	return "No instance attached · " + start + " · F8 or /instances to join"
 }
 
 func coordinatedStartupLine(instanceID, node string) string {
@@ -632,12 +658,10 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	// this machine.
 	var viewNode string
 	var savedDir savedSessionDir
-	// startLines are shown under the startup line of the next view.
-	var startLines []string
 	view := func() startView {
 		return startView{launchCWD: cwd, viewCWD: viewCWD, viewNode: viewNode, attached: current != "", node: startNode, noSync: noSync}
 	}
-	var pickerState tui.InstancePickerState
+	pickerState := tui.InstancePickerState{StartNode: startNode}
 	var management *tui.InstancePickerJob
 	managementCtx, cancelManagement := context.WithCancel(ctx)
 	defer cancelManagement()
@@ -796,7 +820,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			var startErr error
 			var lines []string
 			if place.node != "" {
-				instance, lines, startErr = startTUIInstanceOnNode(ctx, c, place, id, cwd, tui.ConfirmNodeProjectTrust)
+				instance, lines, startErr = startTUIInstanceOnNode(ctx, os.Stderr, c, place, id, cwd, tui.ConfirmNodeProjectTrust)
 				if promptErr, ok := errors.AsType[*trustPromptError](startErr); ok {
 					return promptErr.err
 				}
@@ -819,7 +843,6 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				prompt, cliPrompt = "", false
 			} else {
 				current, viewCWD, viewNode = instance.ID, place.dir, instance.Node
-				startLines = lines
 			}
 		case "stop":
 			confirmed, stopErr := tui.ConfirmInstanceStop(ctx, coord.Instance{ID: current, CWD: viewCWD, Node: viewNode})
@@ -839,7 +862,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		}
 		var sess *tui.CoordinatedSession
 		var appSession sdk.Session
-		startup := "No instance attached · Send a message to start · F8 or /instances to join"
+		startup := idleStartupLine(startNode)
 		var model string
 		if current != "" {
 			sess, err = tui.OpenCoordinatedSession(ctx, socket, current)
@@ -909,8 +932,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		if settingsErr == nil {
 			themes, settingsErr = coordinatedThemes(settingsCWD, settings)
 		}
-		startupMessages := append(append([]string{startup}, startLines...), diagnosticsFromContext(ctx)...)
-		startLines = nil
+		startupMessages := append([]string{startup}, diagnosticsFromContext(ctx)...)
 		if settingsErr != nil {
 			startupMessages = append(startupMessages, "Local presentation: "+settingsErr.Error())
 		}
