@@ -343,6 +343,170 @@ func TestPushNeverAdoptsExistingDirectory(t *testing.T) {
 	assert.Equal(t, treeFiles(t, src), treeFiles(t, empty))
 }
 
+func TestPushRefusesMirrorInsideMirror(t *testing.T) {
+	h := newHarness(t)
+	src, lib := newOriginRepo(t), newOriginRepo(t)
+	outer := newTarget(t)
+	h.mustPush(Root{Dir: src, Target: outer})
+	inner := filepath.Join(outer, "sub")
+	before := treeFiles(t, outer)
+
+	out := h.push(t.Context(), Root{Dir: lib, Target: inner})
+
+	e := requireCode(t, out.err, CodeNotAMirror)
+	requireCode(t, out.serveErr, CodeNotAMirror)
+	assert.Contains(t, e.Message, realTarget(t, inner)+" is inside "+realTarget(t, outer)+", which Tau already syncs into")
+	assert.Contains(t, e.Message, "can't hold another")
+	assert.NotContains(t, e.Message, "is gone")
+	assert.NoDirExists(t, inner)
+	assert.NoDirExists(t, stateMirror(t, h, inner).state)
+	assert.Equal(t, before, treeFiles(t, outer))
+}
+
+func TestPushRefusesMirrorAroundMirror(t *testing.T) {
+	h := newHarness(t)
+	src, lib := newOriginRepo(t), newOriginRepo(t)
+	outer := newTarget(t)
+	inner := filepath.Join(outer, "vendor", "lib")
+	h.mustPush(Root{Dir: lib, Target: inner})
+	before := treeFiles(t, inner)
+
+	out := h.push(t.Context(), Root{Dir: src, Target: outer})
+
+	e := requireCode(t, out.err, CodeNotAMirror)
+	requireCode(t, out.serveErr, CodeNotAMirror)
+	assert.Contains(t, e.Message, realTarget(t, outer)+" holds "+realTarget(t, inner)+", which Tau already syncs into")
+	assert.Contains(t, e.Message, "can't hold another")
+	assert.NotContains(t, e.Message, "isn't empty")
+	assert.NotContains(t, e.Message, "is gone")
+	assert.NoDirExists(t, stateMirror(t, h, outer).state)
+	assert.NoDirExists(t, filepath.Join(outer, ".git"))
+	assert.Equal(t, before, treeFiles(t, inner))
+}
+
+func TestPushAcceptsSiblingWhoseNameStartsWithAnother(t *testing.T) {
+	h := newHarness(t)
+	src, lib := newOriginRepo(t), newOriginRepo(t)
+	parent := t.TempDir()
+	app, app2 := filepath.Join(parent, "app"), filepath.Join(parent, "app2")
+
+	h.mustPush(Root{Dir: lib, Target: app2})
+	h.mustPush(Root{Dir: src, Target: app})
+
+	assert.Equal(t, treeFiles(t, src), treeFiles(t, app))
+	assert.Equal(t, treeFiles(t, lib), treeFiles(t, app2))
+	assert.True(t, IsMirror(h.server.StateDir, app))
+	assert.True(t, IsMirror(h.server.StateDir, app2))
+}
+
+func TestDeletedMirrorStillBlocksMirrorAroundIt(t *testing.T) {
+	h := newHarness(t)
+	src, lib := newOriginRepo(t), newOriginRepo(t)
+	outer := newTarget(t)
+	inner := filepath.Join(outer, "lib")
+	h.mustPush(Root{Dir: lib, Target: inner})
+	m := stateMirror(t, h, inner)
+	require.NoError(t, os.RemoveAll(inner))
+
+	out := h.push(t.Context(), Root{Dir: src, Target: outer})
+
+	e := requireCode(t, out.err, CodeNotAMirror)
+	assert.Contains(t, e.Message, realTarget(t, outer)+" holds "+m.dir)
+	assert.Contains(t, e.Message, "its directory is gone, and its state is kept in "+m.state)
+	assert.NoDirExists(t, stateMirror(t, h, outer).state)
+	assert.NoDirExists(t, filepath.Join(outer, ".git"))
+	assert.DirExists(t, m.state)
+}
+
+func TestPushIntoExistingNestedMirror(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	outer := newTarget(t)
+	inner := filepath.Join(outer, "lib")
+	for _, dir := range []string{realTarget(t, outer), realTarget(t, inner)} {
+		writeFile(t, h.server.statePath(dir), "dir", dir+"\n")
+	}
+	root := Root{Dir: src, Target: inner}
+	h.mustPush(root)
+	writeFile(t, src, "README.md", "changed\n")
+
+	reports := h.mustPush(root)
+
+	assert.False(t, reports[0].Unchanged)
+	assert.Equal(t, treeFiles(t, src), treeFiles(t, inner))
+	assert.Equal(t, "changed\n", readFile(t, inner, "README.md"))
+}
+
+func TestMirrorCreationWaitsForCreateLock(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	existing := newTarget(t)
+	root := Root{Dir: src, Target: existing}
+	h.mustPush(root)
+	release, err := acquireLock(t.Context(), h.server.createLockPath())
+	require.NoError(t, err)
+	released := sync.OnceValue(release)
+	t.Cleanup(func() { assert.NoError(t, released()) })
+	fresh := realTarget(t, newTarget(t))
+
+	err = serveWaitingPush(t, h.server, fresh, 100*time.Millisecond)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "lock "+h.server.createLockPath(), "the push wasn't waiting for the creation lock")
+	assert.NoDirExists(t, h.server.statePath(fresh))
+	writeFile(t, src, "README.md", "changed\n")
+	h.mustPush(root)
+	assert.Equal(t, "changed\n", readFile(t, existing, "README.md"))
+	require.NoError(t, released())
+}
+
+func TestFindOverlap(t *testing.T) {
+	s := testServer(t)
+	require.NoError(t, os.MkdirAll(s.StateDir, 0o700))
+	writeState := func(dir string) string {
+		state := s.statePath(dir)
+		writeFile(t, state, "dir", dir+"\n")
+		return state
+	}
+	base := t.TempDir()
+	app := filepath.Join(base, "app")
+	require.NoError(t, os.Mkdir(app, 0o755))
+	appState := writeState(app)
+	require.NoError(t, os.Mkdir(filepath.Join(s.StateDir, "without-dir-file"), 0o700))
+	writeFile(t, s.StateDir, "create.lock", "")
+
+	o, found, err := s.findOverlap(filepath.Join(app, "sub", "deeper"))
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, mirrorOverlap{dir: app, state: appState, outer: true}, o)
+
+	o, found, err = s.findOverlap(base)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, mirrorOverlap{dir: app, state: appState}, o)
+
+	for _, dir := range []string{filepath.Join(base, "app2"), filepath.Join(base, "ap"), app, t.TempDir()} {
+		_, found, err = s.findOverlap(dir)
+		require.NoError(t, err, dir)
+		assert.False(t, found, dir)
+	}
+
+	other := t.TempDir()
+	gone := filepath.Join(other, "gone")
+	goneState := writeState(gone)
+	o, found, err = s.findOverlap(other)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, mirrorOverlap{dir: gone, state: goneState, gone: true}, o)
+	msg := o.refusal(other).Message
+	assert.Contains(t, msg, other+" holds "+gone)
+	assert.Contains(t, msg, "its state is kept in "+goneState)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(s.StateDir, "unreadable", "dir"), 0o700))
+	_, _, err = s.findOverlap(t.TempDir())
+	assert.ErrorContains(t, err, "read mirror state")
+}
+
 func TestServerRefusesBadTargetDirectories(t *testing.T) {
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)

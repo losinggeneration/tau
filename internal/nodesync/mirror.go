@@ -37,6 +37,10 @@ const (
 // each mirror under StateDir, uses the mirror only as a work tree, and
 // writes the mirror's .git as plain files so that git run in the mirror sees
 // the origin's commit, branch, and status.
+//
+// A push creates a mirror only in a new or empty directory that neither lies
+// inside another mirror nor holds one, so that each mirror's top can be
+// changed only by its own programs and its own lock covers all of its files.
 type Server struct {
 	// StateDir holds the state of every mirror. It must be absolute and is
 	// created with mode 0700.
@@ -173,6 +177,12 @@ func (s *Server) statePath(dir string) string {
 
 func (s *Server) lockPath(dir string) string {
 	return mirrorLockPath(s.StateDir, dir)
+}
+
+// createLockPath is the lock every creation of a mirror takes. Its name
+// can't be a mirror's lock, whose names are hexadecimal.
+func (s *Server) createLockPath() string {
+	return filepath.Join(s.StateDir, "create.lock")
 }
 
 // mirrorLockPath sits beside the state directory rather than inside it,
@@ -592,7 +602,13 @@ func (s *Server) openMirror(dir string) (*mirror, error) {
 }
 
 // prepareMirror returns the mirror at dir for a push, creating it when dir
-// is missing or empty. It never adopts a directory with files in it.
+// is missing or empty. It never adopts a directory with files in it, and
+// never creates a mirror inside another mirror or around one: programs
+// confined to the outer mirror could then replace the inner one's top, plant
+// files above it, and have pushes rewrite files under the inner one's
+// programs without its lock. A mirror that already exists is returned even
+// when it is nested. The caller holds dir's lock, and dir is resolved, so
+// that its parents are real paths whose state paths match.
 func (s *Server) prepareMirror(ctx context.Context, dir string) (*mirror, error) {
 	m := s.newMirror(dir)
 	_, err := os.Lstat(m.state)
@@ -605,24 +621,142 @@ func (s *Server) prepareMirror(ctx context.Context, dir string) (*mirror, error)
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("check mirror state: %w", err)
 	}
-	empty, err := emptyOrMissing(dir)
-	if err != nil {
+	if err := s.createMirror(ctx, m); err != nil {
 		return nil, err
 	}
-	if !empty {
-		return nil, errorf(CodeNotAMirror,
-			"%s already exists and isn't empty; Tau syncs only into a new or empty directory", dir)
+	return m, m.ensureRepo(ctx)
+}
+
+// createMirror creates the directory and the state of the new mirror m.
+//
+// It holds the creation lock from the overlap check until the state names
+// m's directory, because two pushes creating nested mirrors hold different
+// mirror locks and would otherwise each pass the other's check. The caller
+// holds m's lock. Nothing waits for another lock while holding the creation
+// lock, so taking it inside a mirror's lock can't deadlock.
+//
+// The overlap check comes before the check for an empty directory, because
+// a directory around a mirror holds the path to it and isn't empty.
+func (s *Server) createMirror(ctx context.Context, m *mirror) (err error) {
+	release, err := acquireLock(ctx, s.createLockPath())
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("create %s: %w", dir, err)
+	defer func() { err = errors.Join(err, release()) }()
+	o, found, err := s.findOverlap(m.dir)
+	if err != nil {
+		return err
+	}
+	if found {
+		return o.refusal(m.dir)
+	}
+	empty, err := emptyOrMissing(m.dir)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return errorf(CodeNotAMirror,
+			"%s already exists and isn't empty; Tau syncs only into a new or empty directory", m.dir)
+	}
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", m.dir, err)
 	}
 	if err := os.Mkdir(m.state, 0o700); err != nil {
-		return nil, fmt.Errorf("create mirror state: %w", err)
+		return fmt.Errorf("create mirror state: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(m.state, "dir"), []byte(dir+"\n"), 0o600); err != nil {
-		return nil, fmt.Errorf("write mirror state: %w", err)
+	if err := os.WriteFile(filepath.Join(m.state, "dir"), []byte(m.dir+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write mirror state: %w", err)
 	}
-	return m, m.ensureRepo(ctx)
+	return nil
+}
+
+// mirrorOverlap is a mirror that holds another directory or lies inside it.
+type mirrorOverlap struct {
+	dir   string
+	state string
+	// outer reports that the mirror holds the other directory.
+	outer bool
+	// gone reports that the mirror's directory no longer exists. Its state
+	// still counts, because a push recreates the directory.
+	gone bool
+}
+
+// findOverlap returns a mirror, other than one at dir itself, that holds dir
+// or lies inside it. It reports false when there is none.
+func (s *Server) findOverlap(dir string) (mirrorOverlap, bool, error) {
+	o, found, err := s.findOuterMirror(dir)
+	if err == nil && !found {
+		o, found, err = s.findInnerMirror(dir)
+	}
+	if err != nil || !found {
+		return mirrorOverlap{}, false, err
+	}
+	_, err = os.Lstat(o.dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		o.gone = true
+	case err != nil:
+		return mirrorOverlap{}, false, fmt.Errorf("check %s: %w", o.dir, err)
+	}
+	return o, true, nil
+}
+
+// findOuterMirror returns the mirror at the nearest parent of dir.
+func (s *Server) findOuterMirror(dir string) (mirrorOverlap, bool, error) {
+	for p := filepath.Dir(dir); ; p = filepath.Dir(p) {
+		state := s.statePath(p)
+		_, err := os.Lstat(state)
+		if err == nil {
+			return mirrorOverlap{dir: p, state: state, outer: true}, true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return mirrorOverlap{}, false, fmt.Errorf("check mirror state: %w", err)
+		}
+		if filepath.Dir(p) == p {
+			return mirrorOverlap{}, false, nil
+		}
+	}
+}
+
+// findInnerMirror returns a mirror inside dir. It learns each mirror's
+// directory from the dir file in its state, and skips a state without one.
+func (s *Server) findInnerMirror(dir string) (mirrorOverlap, bool, error) {
+	entries, err := os.ReadDir(s.StateDir)
+	if err != nil {
+		return mirrorOverlap{}, false, fmt.Errorf("read %s: %w", s.StateDir, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		state := filepath.Join(s.StateDir, e.Name())
+		data, err := os.ReadFile(filepath.Join(state, "dir"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return mirrorOverlap{}, false, fmt.Errorf("read mirror state: %w", err)
+		}
+		other := strings.TrimSuffix(string(data), "\n")
+		if other != dir && within(dir, other) {
+			return mirrorOverlap{dir: other, state: state}, true, nil
+		}
+	}
+	return mirrorOverlap{}, false, nil
+}
+
+// refusal refuses to create a mirror at dir because of o.
+func (o mirrorOverlap) refusal(dir string) *Error {
+	format := "%s holds %s, which Tau already syncs into; a synced directory can't hold another"
+	if o.outer {
+		format = "%s is inside %s, which Tau already syncs into; a synced directory can't hold another, so sync that one instead"
+	}
+	args := []any{dir, o.dir}
+	if o.gone {
+		format += "; its directory is gone, and its state is kept in %s"
+		args = append(args, o.state)
+	}
+	return errorf(CodeNotAMirror, format, args...)
 }
 
 func emptyOrMissing(dir string) (bool, error) {
