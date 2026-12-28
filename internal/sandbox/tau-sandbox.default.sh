@@ -28,8 +28,12 @@
 # warnings about bind-list entries that are skipped; COMMAND doesn't get it.
 # A replacement launcher must run COMMAND in the current
 # directory with the current environment and leave inherited file descriptors
-# open: daemon workers hold a lock on fd 3. Here, COMMAND also gets a private /tmp and an
-# empty, throwaway $HOME apart from what is bound into it.
+# open: daemon workers hold a lock on fd 3. It must also give COMMAND its own
+# PID namespace, as --unshare-pid does here: tau stops a command another
+# machine sent by killing its process group, and only the namespace makes
+# sure that descendants which left the group die too. Here, COMMAND also gets
+# a private /tmp and an empty, throwaway $HOME apart from what is bound into
+# it.
 set -euo pipefail
 
 quiet="${TAU_SANDBOX_QUIET:-}"
