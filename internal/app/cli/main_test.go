@@ -291,7 +291,7 @@ func TestRunModelsListUsesStoredCredentials(t *testing.T) {
 		t.Fatalf("set credential: %v", err)
 	}
 
-	cmd := &cli.Command{Flags: ModelsListFlags}
+	cmd := &cli.Command{Flags: cloneFlags(ModelsListFlags)}
 	if err := cmd.Set("provider", ai.ProviderAnthropic); err != nil {
 		t.Fatalf("set provider: %v", err)
 	}
@@ -320,7 +320,7 @@ func TestRunModelsListUsesEnvironmentCredentialsAndProviderFilter(t *testing.T) 
 	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 
-	cmd := &cli.Command{Flags: ModelsListFlags}
+	cmd := &cli.Command{Flags: cloneFlags(ModelsListFlags)}
 	if err := cmd.Set("provider", ai.ProviderOpenAI); err != nil {
 		t.Fatalf("set provider: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestRunProvidersIncludesEnvironmentCredentials(t *testing.T) {
 		t.Fatalf("set credential: %v", err)
 	}
 
-	cmd := &cli.Command{Flags: ProvidersFlags}
+	cmd := &cli.Command{Flags: cloneFlags(ProvidersFlags)}
 	stdout := captureStdout(t, func() {
 		if err := runProviders(context.Background(), cmd); err != nil {
 			t.Fatalf("runProviders: %v", err)
@@ -2672,7 +2672,7 @@ func TestModelsDiscoverUsesEnvironmentBearer(t *testing.T) {
 	data, err := json.Marshal(ai.ModelRegistryFile{Providers: map[string]ai.ModelRegistryProvider{ai.ProviderAnthropic: {BaseURL: server.URL}}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir(), "models.json"), data, 0o600))
-	cmd := &cli.Command{Name: "discover", Action: runModelsDiscover, Flags: ModelsDiscoverFlags}
+	cmd := &cli.Command{Name: "discover", Action: runModelsDiscover, Flags: cloneFlags(ModelsDiscoverFlags)}
 	output := captureStdout(t, func() { require.NoError(t, cmd.Run(t.Context(), []string{"discover", ai.ProviderAnthropic})) })
 	assert.Equal(t, "anthropic/claude-local\n", output)
 	assert.Equal(t, int32(1), requests.Load())

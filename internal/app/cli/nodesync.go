@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -107,12 +108,17 @@ func (s *projectSyncer) syncProject(ctx context.Context, req coord.SyncRequest) 
 }
 
 // finishedRootsError appends to err, the failure of a push, what the roots
-// it finished before failing saved on the node, since no report will say
-// so. The message stays one line with err's message first, because the
-// coordinator shortens long messages.
+// it finished before failing saved on the node and which roots the node now
+// holds, since no report will say so. The message stays one line with err's
+// message first, because the coordinator shortens long messages.
 func finishedRootsError(err error, node string, reports []nodesync.RootReport) error {
+	if len(reports) == 0 {
+		return err
+	}
 	var notes []string
+	synced := make([]string, 0, len(reports))
 	for _, r := range reports {
+		synced = append(synced, r.Dir)
 		if r.Captured != "" {
 			notes = append(notes, fmt.Sprintf("Before that, %s's changes in %s were saved as %s.", node, r.Dir, r.Captured))
 		}
@@ -120,9 +126,7 @@ func finishedRootsError(err error, node string, reports []nodesync.RootReport) e
 			notes = append(notes, fmt.Sprintf("Before that, %s's own commits in %s were kept under refs/tau/kept/%s.", node, r.Dir, r.Kept))
 		}
 	}
-	if len(notes) == 0 {
-		return err
-	}
+	notes = append(notes, "Synced before the failure: "+strings.Join(synced, ", ")+".")
 	code, message := coord.CodeSyncFailed, err.Error()
 	if e, ok := errors.AsType[*coord.Error](err); ok {
 		code, message = e.Code, cmp.Or(e.Message, e.Code)
@@ -296,6 +300,12 @@ func instanceUsing(instances []coord.Instance, dir, home string) error {
 		// dir is a real path, so an instance started through a symlink is
 		// only seen once its project is resolved too.
 		root, err := filepath.EvalSymlinks(tree.root)
+		if errors.Is(err, fs.ErrNotExist) {
+			// A deleted directory, such as a removed worktree, is compared as
+			// written, so that it doesn't block every sync until the
+			// instance stops.
+			root, err = filepath.Abs(tree.root)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: resolve the directory of instance %s: %w", errInstancesUnchecked, name, err)
 		}
@@ -372,9 +382,28 @@ func runProjectSync(ctx context.Context, cmd *cli.Command, action string) (err e
 	if action == coord.SyncPush {
 		writeSyncReport(w, node, tree.root, report)
 	} else {
-		writeFetchReport(w, node, tree.root, report)
+		writeFetchReport(w, node, tree.root, fetchWorkDir(tree.root), report)
 	}
 	return nil
+}
+
+// fetchWorkDir returns the working directory with symlinks resolved, or root
+// when that is root's real path. It returns "" when the working directory
+// can't be determined.
+func fetchWorkDir(root string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		slog.Debug("fetch: resolve working directory", "error", err)
+		return ""
+	}
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		slog.Debug("fetch: resolve working directory", "error", err)
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved == wd {
+		return root
+	}
+	return wd
 }
 
 // writeSyncReport prints one block per root of a push, then the total time.
@@ -408,9 +437,11 @@ func writeSyncReport(w io.Writer, node, project string, report coord.SyncReport)
 	writeLine(w, "Synced in %.1f s.\n", float64(report.DurationMS)/1000)
 }
 
-// writeFetchReport prints what a fetch brought back and how to use it, then
-// the old snapshots the node dropped.
-func writeFetchReport(w io.Writer, node, project string, report coord.SyncReport) {
+// writeFetchReport prints what a fetch brought back and how to use it, the
+// old snapshots the node dropped, then the total time. The git commands run
+// in project from wd, the working directory with symlinks resolved; outside
+// project, or when wd is empty, they name it with -C.
+func writeFetchReport(w io.Writer, node, project, wd string, report coord.SyncReport) {
 	var root coord.SyncRoot
 	if len(report.Roots) > 0 {
 		root = report.Roots[0]
@@ -418,17 +449,22 @@ func writeFetchReport(w io.Writer, node, project string, report coord.SyncReport
 	if root.Fetched == "" {
 		writeLine(w, "%s has no changes to fetch for %s.\n", node, project)
 	} else {
+		git := "git"
+		if wd != project {
+			git = terminalSafe("git -C " + shellQuote(project))
+		}
 		ref := terminalSafe(root.Fetched)
 		writeLine(w, "Fetched %s from %s (%s) as\n", terminalSafe(root.Captured), node, formatBytes(root.Bytes))
 		writeLine(w, "  %s\n", ref)
 		writeLine(w, "See what %s changed after the sync it was captured from:\n", node)
-		writeLine(w, "  git diff %s^ %s\n", ref, ref)
+		writeLine(w, "  %s diff %s^ %s\n", git, ref, ref)
 		writeLine(w, "Apply those changes to your working tree:\n")
-		writeLine(w, "  git diff --binary %s^ %s | git apply\n", ref, ref)
+		writeLine(w, "  %s diff --binary %s^ %s | %s apply\n", git, ref, ref, git)
 		writeLine(w, "If git says the patch does not apply, your edits overlap %s's. Commit yours, then merge:\n", node)
-		writeLine(w, "  git diff --binary %s^ %s | git apply --3way\n", ref, ref)
+		writeLine(w, "  %s diff --binary %s^ %s | %s apply --3way\n", git, ref, ref, git)
 	}
 	writeDropped(w, "Dropped old snapshot %s\n", root.Dropped)
+	writeLine(w, "Fetched in %.1f s.\n", float64(report.DurationMS)/1000)
 }
 
 func writeDropped(w io.Writer, format string, names []string) {

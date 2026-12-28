@@ -144,7 +144,10 @@ they're replaced, and the sync prints the command that gets them:
 
 `tau node fetch` brings a snapshot of the node's directory back as a ref,
 `refs/tau/<node>/<snapshot>`: the newest, or the one `--snapshot` names.
-It prints how to see and apply what the node changed:
+Without `--snapshot`, the node first saves any changes made since the last
+sync as a new snapshot and may drop old ones. With it, the fetch only reads:
+the node returns that snapshot and changes nothing. It prints how to see and
+apply what the node changed:
 
 ```
 git diff R^ R
@@ -152,7 +155,9 @@ git diff --binary R^ R | git apply
 git diff --binary R^ R | git apply --3way
 ```
 
-where `R` is the ref. The first shows what changed on the node after the sync
+where `R` is the ref. Run from anywhere but the project's root, each `git`
+in them becomes `git -C <project>`, so they act on the whole project. The
+first shows what changed on the node after the sync
 the snapshot was captured from. The second applies those changes to your
 working tree, uncommitted edits of your own included, and changes nothing
 when an edit of yours overlaps one of the node's. For that case, commit your

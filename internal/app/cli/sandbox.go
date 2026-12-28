@@ -161,8 +161,13 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 // mirrors under stateDir, reached without a symlink. A grant outlives its
 // mirror, so whatever is at the path now is skipped unless sync still
 // manages it, and a path that has become a symlink is skipped so that the
-// mount can't follow it elsewhere.
+// mount can't follow it elsewhere. The node keys a grant by the project's
+// real path, so project is resolved before the grant is read.
 func grantedRoots(policyDir, stateDir, project string) ([]string, error) {
+	project, err := resolvePath(project)
+	if err != nil {
+		return nil, err
+	}
 	roots, err := readGrants(policyDir, project)
 	if err != nil {
 		return nil, fmt.Errorf("read the extra roots synced with %s: %w", project, err)

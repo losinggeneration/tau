@@ -173,6 +173,8 @@ func TestInstanceUsing(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 	require.NoError(t, os.Symlink(mirror, link))
+	loop := filepath.Join(base, "loop")
+	require.NoError(t, os.Symlink("loop", loop))
 	for _, tc := range []struct {
 		name      string
 		instances []coord.Instance
@@ -188,7 +190,10 @@ func TestInstanceUsing(t *testing.T) {
 		{name: "no instances", dir: mirror},
 		{name: "no directory", dir: mirror, instances: []coord.Instance{{ID: "i7"}}, want: errInstancesUnchecked.Error()},
 		{name: "through a symlink", dir: mirror, instances: []coord.Instance{{ID: "i8", Name: "linked", CWD: filepath.Join(link, "pkg")}}, want: "instance linked is running in " + link},
-		{name: "directory gone", dir: mirror, instances: []coord.Instance{{ID: "i9", CWD: filepath.Join(base, "gone")}}, want: errInstancesUnchecked.Error()},
+		{name: "directory gone", dir: mirror, instances: []coord.Instance{{ID: "i9", CWD: filepath.Join(base, "gone")}}},
+		{name: "directory gone at the target", dir: filepath.Join(base, "gone"), instances: []coord.Instance{{ID: "i10", CWD: filepath.Join(base, "gone")}}, want: "instance i10 is running in " + filepath.Join(base, "gone")},
+		{name: "directory gone is compared cleaned", dir: filepath.Join(base, "gone"), instances: []coord.Instance{{ID: "i11", CWD: base + "/elsewhere/../gone/wt"}}, want: "instance i11 is running in"},
+		{name: "directory unresolvable", dir: mirror, instances: []coord.Instance{{ID: "i12", CWD: loop}}, want: errInstancesUnchecked.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := instanceUsing(tc.instances, tc.dir, home)
@@ -325,7 +330,7 @@ func TestNodeFetchSendsSnapshot(t *testing.T) {
 		return coord.SyncReport{Roots: []coord.SyncRoot{{
 			Directory: req.Directory, Target: req.Directory, Bytes: 12300, Captured: req.Capture,
 			Fetched: "refs/tau/build/" + req.Capture, Dropped: []string{"20261220T101500Z-0a1b2c3d"},
-		}}}, nil
+		}}, DurationMS: 2400}, nil
 	})
 	project := t.TempDir()
 	const name = "20261228T081500Z-1a2b3c4d"
@@ -339,6 +344,26 @@ func TestNodeFetchSendsSnapshot(t *testing.T) {
 	assert.Equal(t, project, req.Directory)
 	assert.Contains(t, out, "Fetched "+name+" from build (12.3 kB) as\n")
 	assert.Contains(t, out, "Dropped old snapshot 20261220T101500Z-0a1b2c3d\n")
+	assert.Contains(t, out, "Fetched in 2.4 s.\n")
+	assert.Contains(t, out, "  git -C "+shellQuote(project)+" diff refs/tau/build/"+name+"^ ", "the hint from outside the project doesn't name it")
+}
+
+func TestFetchWorkDir(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	project := filepath.Join(base, "app")
+	sub := filepath.Join(project, "pkg")
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	require.NoError(t, os.Symlink(project, link))
+
+	t.Chdir(project)
+	assert.Equal(t, project, fetchWorkDir(project))
+	assert.Equal(t, link, fetchWorkDir(link), "a project opened through a symlink isn't the working directory")
+	t.Chdir(sub)
+	assert.Equal(t, sub, fetchWorkDir(project))
+	t.Chdir(link)
+	assert.Equal(t, project, fetchWorkDir(project), "a working directory reached through a symlink isn't the project")
 }
 
 func TestNodeSyncInterrupted(t *testing.T) {
@@ -408,12 +433,16 @@ Synced in 0.6 s.
 }
 
 func TestWriteFetchReport(t *testing.T) {
+	const project = "/home/user/project"
+	fetched := func(dir string) coord.SyncReport {
+		return coord.SyncReport{Roots: []coord.SyncRoot{{
+			Directory: dir, Target: dir, Snapshot: "576ecf0c0123456789abcdef0123456789abcdef",
+			Bytes: 12300, Captured: "20261228T064512Z-576ecf0c", Fetched: "refs/tau/build/20261228T064512Z-576ecf0c",
+			Dropped: []string{"20261220T101500Z-0a1b2c3d"},
+		}}, DurationMS: 2400}
+	}
 	var out strings.Builder
-	writeFetchReport(&out, "build", "/home/user/project", coord.SyncReport{Roots: []coord.SyncRoot{{
-		Directory: "/home/user/project", Target: "/home/user/project", Snapshot: "576ecf0c0123456789abcdef0123456789abcdef",
-		Bytes: 12300, Captured: "20261228T064512Z-576ecf0c", Fetched: "refs/tau/build/20261228T064512Z-576ecf0c",
-		Dropped: []string{"20261220T101500Z-0a1b2c3d"},
-	}}})
+	writeFetchReport(&out, "build", project, project, fetched(project))
 	assert.Equal(t, `Fetched 20261228T064512Z-576ecf0c from build (12.3 kB) as
   refs/tau/build/20261228T064512Z-576ecf0c
 See what build changed after the sync it was captured from:
@@ -423,23 +452,46 @@ Apply those changes to your working tree:
 If git says the patch does not apply, your edits overlap build's. Commit yours, then merge:
   git diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git apply --3way
 Dropped old snapshot 20261220T101500Z-0a1b2c3d
+Fetched in 2.4 s.
 `, out.String())
 	assert.NotContains(t, out.String(), "git restore", "the hint overwrites local edits")
 
+	for _, wd := range []string{project + "/pkg", "/elsewhere", ""} {
+		out.Reset()
+		writeFetchReport(&out, "build", project, wd, fetched(project))
+		assert.Contains(t, out.String(), `
+  git -C '/home/user/project' diff refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c
+`, "working directory %q", wd)
+		assert.Contains(t, out.String(), `
+  git -C '/home/user/project' diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git -C '/home/user/project' apply
+`, "working directory %q", wd)
+		assert.Contains(t, out.String(), `
+  git -C '/home/user/project' diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git -C '/home/user/project' apply --3way
+`, "working directory %q", wd)
+		assert.NotRegexp(t, `(?m)(^  | \| )git (diff|apply)`, out.String(), "a git command without -C, from working directory %q", wd)
+	}
+
+	const odd = "/home/user/it's a project"
+	out.Reset()
+	writeFetchReport(&out, "build", odd, "/home/user", fetched(odd))
+	assert.Contains(t, out.String(), `
+  git -C '/home/user/it'\''s a project' diff --binary refs/tau/build/20261228T064512Z-576ecf0c^ refs/tau/build/20261228T064512Z-576ecf0c | git -C '/home/user/it'\''s a project' apply
+`)
+
 	for _, report := range []coord.SyncReport{
-		{Roots: []coord.SyncRoot{{Directory: "/home/user/project", Target: "/home/user/project"}}},
-		{},
+		{Roots: []coord.SyncRoot{{Directory: project, Target: project}}, DurationMS: 300},
+		{DurationMS: 300},
 	} {
 		out.Reset()
-		writeFetchReport(&out, "build", "/home/user/project", report)
-		assert.Equal(t, "build has no changes to fetch for /home/user/project.\n", out.String())
+		writeFetchReport(&out, "build", project, "/elsewhere", report)
+		assert.Equal(t, "build has no changes to fetch for /home/user/project.\nFetched in 0.3 s.\n", out.String())
 	}
 
 	out.Reset()
-	writeFetchReport(&out, "build", "/home/user/project", coord.SyncReport{Roots: []coord.SyncRoot{{
-		Directory: "/home/user/project", Target: "/home/user/project", Dropped: []string{"20261220T101500Z-0a1b2c3d"},
-	}}})
-	assert.Equal(t, "build has no changes to fetch for /home/user/project.\nDropped old snapshot 20261220T101500Z-0a1b2c3d\n", out.String(),
+	writeFetchReport(&out, "build", project, project, coord.SyncReport{Roots: []coord.SyncRoot{{
+		Directory: project, Target: project, Dropped: []string{"20261220T101500Z-0a1b2c3d"},
+	}}, DurationMS: 1340})
+	assert.Equal(t, "build has no changes to fetch for /home/user/project.\nDropped old snapshot 20261220T101500Z-0a1b2c3d\nFetched in 1.3 s.\n", out.String(),
 		"a fetch with nothing to bring back hid the snapshots the node dropped")
 }
 
@@ -450,7 +502,8 @@ func TestSyncOutputNeutralizesControlCharacters(t *testing.T) {
 	}
 	var out strings.Builder
 	writeSyncReport(&out, "build", "/a", coord.SyncReport{Roots: []coord.SyncRoot{hostile}})
-	writeFetchReport(&out, "build", "/a", coord.SyncReport{Roots: []coord.SyncRoot{hostile}})
+	writeFetchReport(&out, "build", "/a", "/a", coord.SyncReport{Roots: []coord.SyncRoot{hostile}})
+	writeFetchReport(&out, "build", "/a\x1b[2J", "/b", coord.SyncReport{Roots: []coord.SyncRoot{hostile}})
 	assert.NotContains(t, out.String(), "\x1b", "an escape sequence reached the terminal")
 	assert.NotContains(t, out.String(), "\x07")
 }
@@ -670,7 +723,8 @@ func TestProjectSyncerNamesCaptureBeforeFailure(t *testing.T) {
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, nodesync.CodeInUse, e.Code)
 	assert.Regexp(t, `^[^\n]*instance fixer is running in lib[^\n]* Before that, build's changes in `+
-		regexp.QuoteMeta(project)+` were saved as [0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.$`, e.Message)
+		regexp.QuoteMeta(project)+` were saved as [0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\. Synced before the failure: `+
+		regexp.QuoteMeta(project)+`\.$`, e.Message)
 	require.ErrorContains(t, wait(), "fixer", "the node didn't refuse the extra root")
 }
 
@@ -686,14 +740,31 @@ func TestFinishedRootsError(t *testing.T) {
 	assert.Equal(t, nodesync.CodeInUse, e.Code)
 	assert.Equal(t, "instance x is running | in /home/u/other"+
 		" Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d."+
-		" Before that, n64's own commits in /home/u/lib were kept under refs/tau/kept/20261228T081500Z-5e6f7a8b.", e.Message)
+		" Before that, n64's own commits in /home/u/lib were kept under refs/tau/kept/20261228T081500Z-5e6f7a8b."+
+		" Synced before the failure: /home/u/app, /home/u/lib, /home/u/plain.", e.Message)
 
 	plain := errors.New("connection lost")
 	e, ok = errors.AsType[*coord.Error](finishedRootsError(plain, "n64", reports[:1]))
 	require.True(t, ok)
 	assert.Equal(t, coord.CodeSyncFailed, e.Code)
-	assert.Equal(t, "connection lost Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d.", e.Message)
+	assert.Equal(t, "connection lost Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d."+
+		" Synced before the failure: /home/u/app.", e.Message)
 
-	assert.Same(t, plain, finishedRootsError(plain, "n64", reports[2:]), "a root that saved nothing changed the error")
+	e, ok = errors.AsType[*coord.Error](finishedRootsError(plain, "n64", reports[2:]))
+	require.True(t, ok)
+	assert.Equal(t, "connection lost Synced before the failure: /home/u/plain.", e.Message,
+		"a root that saved nothing went unmentioned")
 	assert.Same(t, plain, finishedRootsError(plain, "n64", nil))
+}
+
+func TestFinishedRootsErrorNamesEverySyncedRoot(t *testing.T) {
+	reports := []nodesync.RootReport{
+		{Dir: "/home/u/app", Files: 3},
+		{Dir: "/home/u/lib", Unchanged: true},
+	}
+	err := finishedRootsError(&coord.Error{Code: nodesync.CodeInUse, Message: "instance fixer is running in /home/u/tools"}, "n64", reports)
+	e, ok := errors.AsType[*coord.Error](err)
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, nodesync.CodeInUse, e.Code)
+	assert.Equal(t, "instance fixer is running in /home/u/tools Synced before the failure: /home/u/app, /home/u/lib.", e.Message)
 }

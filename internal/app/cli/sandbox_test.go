@@ -362,6 +362,30 @@ func TestSandboxMountsGrantedRoots(t *testing.T) {
 	require.ErrorContains(t, err, "must not be able to write", "an unsafe grants file was skipped instead of refused")
 }
 
+func TestGrantedRootsThroughSymlink(t *testing.T) {
+	requireGit(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	policy := filepath.Join(base, "policy")
+	state := filepath.Join(base, "state")
+	project := filepath.Join(base, "app")
+	link := filepath.Join(base, "link")
+	lib := filepath.Join(base, "lib")
+	for _, dir := range []string{policy, project} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	require.NoError(t, os.Symlink(project, link))
+	syncMirror(t, state, lib)
+	require.NoError(t, writeGrants(policy, project, []string{lib}))
+
+	direct, err := grantedRoots(policy, state, project)
+	require.NoError(t, err)
+	assert.Equal(t, []string{lib}, direct)
+	linked, err := grantedRoots(policy, state, link)
+	require.NoError(t, err)
+	assert.Equal(t, direct, linked, "a project opened through a symlink got other roots")
+}
+
 func TestSandboxMountsWithoutGrants(t *testing.T) {
 	t.Setenv("TAU_PACKAGE_DIR", "")
 	t.Setenv("TAU_SKILLS_DIR", "")
