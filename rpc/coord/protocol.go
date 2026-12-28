@@ -166,6 +166,7 @@ const (
 	maxNodeDetailBytes = 256
 	maxSyncRoots       = 16
 	maxSyncDropped     = 16
+	maxCaptureBytes    = 64
 )
 
 var (
@@ -193,6 +194,23 @@ func launchTime(id string) time.Time {
 	}
 	sec, ns := u.Time().UnixTime()
 	return time.Unix(sec, ns)
+}
+
+// ValidCapture reports whether name may name a captured snapshot on a
+// sync_project fetch: at most 64 bytes of ASCII letters, digits and hyphens.
+// The empty name, meaning the newest snapshot, is valid.
+func ValidCapture(name string) bool {
+	if len(name) > maxCaptureBytes {
+		return false
+	}
+	for i := range len(name) {
+		switch c := name[i]; {
+		case '0' <= c && c <= '9', 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ValidOperationRequestID checks the correlation ID for a client operation.
@@ -234,9 +252,12 @@ type Frame struct {
 	// Name labels the worker launched by start_instance.
 	Name string `json:"name,omitempty"`
 	// Node is a configured node's name on a sync_project request.
-	Node   string      `json:"node,omitempty"`
-	Action string      `json:"action,omitempty"`
-	Sync   *SyncReport `json:"sync,omitempty"`
+	Node   string `json:"node,omitempty"`
+	Action string `json:"action,omitempty"`
+	// Capture names the captured snapshot a sync_project fetch asks for.
+	// Empty means the newest.
+	Capture string      `json:"capture,omitempty"`
+	Sync    *SyncReport `json:"sync,omitempty"`
 }
 
 // SyncReport is the result of one sync_project request.
@@ -256,6 +277,9 @@ type SyncRoot struct {
 	Captured  string   `json:"captured,omitempty"`
 	Dropped   []string `json:"dropped,omitempty"`
 	Fetched   string   `json:"fetched,omitempty"`
+	// Kept names where the node kept commits of its own that a push moved
+	// its branch away from.
+	Kept string `json:"kept,omitempty"`
 }
 
 func (r *SyncReport) validate() error {
@@ -283,7 +307,7 @@ func (r *SyncRoot) validate() error {
 	if len(r.Dropped) > maxSyncDropped {
 		return fmt.Errorf("%w: more than %d dropped snapshots", ErrInvalidFrame, maxSyncDropped)
 	}
-	for _, s := range append([]string{r.Snapshot, r.Captured, r.Fetched}, r.Dropped...) {
+	for _, s := range append([]string{r.Snapshot, r.Captured, r.Fetched, r.Kept}, r.Dropped...) {
 		if len(s) > maxIDBytes {
 			return fmt.Errorf("%w: sync field exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
 		}
@@ -494,6 +518,9 @@ func (f *Frame) validate() error {
 		if len(s) > maxIDBytes {
 			return fmt.Errorf("%w: identifier exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
 		}
+	}
+	if !ValidCapture(f.Capture) {
+		return fmt.Errorf("%w: capture must be at most %d letters, digits or hyphens", ErrInvalidFrame, maxCaptureBytes)
 	}
 	if f.Position != nil && (len(f.Position.InstanceID) > maxIDBytes || len(f.Position.Epoch) > maxIDBytes) {
 		return fmt.Errorf("%w: event position exceeds limits", ErrInvalidFrame)

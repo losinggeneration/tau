@@ -420,20 +420,27 @@ func (c *CoordinatedClient) CanSyncProjects() bool {
 // SyncProject makes dir on node equal to the project directory dir. A sync
 // can take minutes; only ctx bounds the wait.
 func (c *CoordinatedClient) SyncProject(ctx context.Context, node, dir string) (coord.SyncReport, error) {
-	return c.syncProject(ctx, coord.SyncPush, node, dir)
+	return c.syncProject(ctx, coord.Frame{Action: coord.SyncPush, Node: node, CWD: dir})
 }
 
-// FetchProject brings node's captured changes of dir back as a ref. Only ctx
-// bounds the wait.
-func (c *CoordinatedClient) FetchProject(ctx context.Context, node, dir string) (coord.SyncReport, error) {
-	return c.syncProject(ctx, coord.SyncFetch, node, dir)
+// FetchProject brings one of node's captured snapshots of dir back as a ref.
+// capture names the snapshot; empty asks for the newest. Only ctx bounds the
+// wait.
+func (c *CoordinatedClient) FetchProject(ctx context.Context, node, dir, capture string) (coord.SyncReport, error) {
+	// The coordinator drops the whole connection over a malformed frame, so
+	// a bad name is refused here instead.
+	if !coord.ValidCapture(capture) {
+		return coord.SyncReport{}, fmt.Errorf("fetch project: %w: capture %.80q must be at most 64 letters, digits or hyphens", coord.ErrInvalidFrame, capture)
+	}
+	return c.syncProject(ctx, coord.Frame{Action: coord.SyncFetch, Node: node, CWD: dir, Capture: capture})
 }
 
-func (c *CoordinatedClient) syncProject(ctx context.Context, action, node, dir string) (coord.SyncReport, error) {
+func (c *CoordinatedClient) syncProject(ctx context.Context, req coord.Frame) (coord.SyncReport, error) {
 	if !c.CanSyncProjects() {
 		return coord.SyncReport{}, errors.New("this connection does not support syncing projects")
 	}
-	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeSyncProject, Action: action, Node: node, CWD: dir})
+	req.Type = coord.TypeSyncProject
+	reply, err := c.request(ctx, req)
 	if err != nil {
 		return coord.SyncReport{}, err
 	}

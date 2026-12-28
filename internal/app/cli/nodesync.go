@@ -312,7 +312,7 @@ func runProjectSync(ctx context.Context, cmd *cli.Command, action string) (err e
 	if action == coord.SyncPush {
 		report, err = c.SyncProject(ctx, node, tree.root)
 	} else {
-		report, err = c.FetchProject(ctx, node, tree.root)
+		report, err = c.FetchProject(ctx, node, tree.root, "")
 	}
 	if err != nil {
 		if e, ok := errors.AsType[*coord.Error](err); ok {

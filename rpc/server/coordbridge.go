@@ -309,6 +309,7 @@ type browserFrame struct {
 	Command    json.RawMessage `json:"command"`
 	Node       string          `json:"node"`
 	Action     string          `json:"action"`
+	Capture    string          `json:"capture"`
 }
 
 // parseBrowserFrame turns one browser message into a client operation. On
@@ -336,7 +337,12 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	}
 	f.CWD, f.Command = in.CWD, in.Command
 	if in.Type == coord.TypeSyncProject {
-		f.Node, f.Action = in.Node, in.Action
+		// The coordinator drops the whole link over a malformed frame, which
+		// would cut off this browser's other requests.
+		if !coord.ValidCapture(in.Capture) {
+			return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "capture must be at most 64 letters, digits or hyphens"}
+		}
+		f.Node, f.Action, f.Capture = in.Node, in.Action, in.Capture
 	}
 	return f, nil
 }

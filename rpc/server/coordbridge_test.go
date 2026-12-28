@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -684,14 +687,22 @@ func TestCoordinatedBridgeRelaysListNodes(t *testing.T) {
 }
 
 func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
+	// Registered first so it runs after the bridge stops, which ends every
+	// fake coordinator before the test does.
+	var fakes sync.WaitGroup
+	t.Cleanup(fakes.Wait)
 	requests := make(chan coord.Frame, 4)
 	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 2, Bytes: 64, Dropped: []string{"old"}}}, DurationMS: 30}
 	h := startRelayWith(t, func(h *relayHarness) {
 		h.bridge.dial = func(context.Context, string, coord.Frame) (*coord.Link, coord.Frame, error) {
 			local, remote := net.Pipe()
-			go func() {
+			fakes.Go(func() {
 				srv := coord.NewLink(remote)
-				defer func() { _ = srv.Close() }()
+				defer func() {
+					if err := srv.Close(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+						t.Errorf("close fake coordinator link: %v", err)
+					}
+				}()
 				for {
 					f, err := srv.Read()
 					if err != nil {
@@ -705,7 +716,7 @@ func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
 						return
 					}
 				}
-			}()
+			})
 			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{coord.TypeListNodes, coord.TypeSyncProject}}
 			return coord.NewLink(local), welcome, nil
 		}
@@ -718,9 +729,9 @@ func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
 
 	relaySend(t, conn, `{"type":"sync_project","id":"sync","node":"n64","action":"push","cwd":"/work/a","session_id":"s","token":"t","name":"n"}`)
 	resp := relayResponse(t, conn, "sync")
-	sync, _ := resp["sync"].(map[string]any)
-	roots, _ := sync["roots"].([]any)
-	if resp["error"] != nil || len(roots) != 1 || sync["duration_ms"] != float64(30) {
+	got, _ := resp["sync"].(map[string]any)
+	roots, _ := got["roots"].([]any)
+	if resp["error"] != nil || len(roots) != 1 || got["duration_ms"] != float64(30) {
 		t.Fatalf("sync_project = %v", resp)
 	}
 	if root, _ := roots[0].(map[string]any); root["target"] != "/home/u/work/a" || root["files"] != float64(2) || root["snapshot"] != "abc" {
@@ -730,18 +741,40 @@ func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
 	case f := <-requests:
 		want := coord.Frame{Type: coord.TypeSyncProject, ID: "sync", Node: "n64", Action: coord.SyncPush, CWD: "/work/a"}
 		if f.Type != want.Type || f.ID != want.ID || f.Node != want.Node || f.Action != want.Action || f.CWD != want.CWD ||
-			f.SessionID != "" || f.Token != "" || f.Name != "" {
+			f.SessionID != "" || f.Token != "" || f.Name != "" || f.Capture != "" {
 			t.Fatalf("coordinator received %+v, want %+v", f, want)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("coordinator did not receive sync_project")
 	}
 
-	relaySend(t, conn, `{"type":"list_instances","id":"plain","node":"n64","action":"push"}`)
+	relaySend(t, conn, `{"type":"sync_project","id":"named","node":"n64","action":"fetch","cwd":"/work/a","capture":"before-sync-2"}`)
+	if named := relayResponse(t, conn, "named"); named["error"] != nil {
+		t.Fatalf("named fetch = %v", named)
+	}
+	select {
+	case f := <-requests:
+		if f.ID != "named" || f.Action != coord.SyncFetch || f.Capture != "before-sync-2" {
+			t.Fatalf("coordinator received %+v, want capture before-sync-2", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive the named fetch")
+	}
+
+	for id, capture := range map[string]string{"slash": "refs/tau", "long": strings.Repeat("x", 65)} {
+		relaySend(t, conn, `{"type":"sync_project","id":"`+id+`","node":"n64","action":"fetch","cwd":"/work/a","capture":"`+capture+`"}`)
+		refused := relayResponse(t, conn, id)
+		if e, _ := refused["error"].(map[string]any); e["code"] != coord.CodeInvalidFrame {
+			t.Fatalf("capture %q = %v, want %s", capture, refused, coord.CodeInvalidFrame)
+		}
+	}
+
+	// The refused fetches never reached the coordinator, so this is next.
+	relaySend(t, conn, `{"type":"list_instances","id":"plain","node":"n64","action":"push","capture":"before-sync-2"}`)
 	relayResponse(t, conn, "plain")
 	select {
 	case f := <-requests:
-		if f.Node != "" || f.Action != "" {
+		if f.Type != coord.TypeListInstances || f.Node != "" || f.Action != "" || f.Capture != "" {
 			t.Fatalf("list_instances carried sync fields: %+v", f)
 		}
 	case <-time.After(2 * time.Second):

@@ -21,6 +21,9 @@ type SyncRequest struct {
 	Peer      Peer
 	Action    string
 	Directory string
+	// Capture names the captured snapshot a fetch asks for. Empty means the
+	// newest.
+	Capture string
 }
 
 // ProjectSyncFunc syncs a project directory with a node. To refuse with a
@@ -53,6 +56,9 @@ func (co *coordinator) syncProject(c *client, f Frame) {
 	case f.Action != SyncPush && f.Action != SyncFetch:
 		replyError(c, f, CodeInvalidFrame, "action must be push or fetch")
 		return
+	case f.Capture != "" && f.Action != SyncFetch:
+		replyError(c, f, CodeInvalidFrame, "capture is only for fetch")
+		return
 	case !filepath.IsAbs(f.CWD) || filepath.Clean(f.CWD) != f.CWD:
 		replyError(c, f, CodeInvalidFrame, "clean absolute project directory required")
 		return
@@ -77,13 +83,15 @@ func (co *coordinator) syncProject(c *client, f Frame) {
 		replyError(c, f, CodeUnavailable, boundedText(fmt.Sprintf("git isn't available on node %s", f.Node)))
 		return
 	}
+	// The capture stays out of the key: two fetches of one directory from
+	// one node never run at once, whichever snapshots they ask for.
 	key := f.Node + "\x00" + f.CWD
 	if e := co.reserveSync(c, f.ID, key); e != nil {
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e})
 		return
 	}
 	ctx, cancel := context.WithTimeoutCause(c.ctx, co.syncTimeout, errSyncTimeout)
-	req := SyncRequest{Peer: peer, Action: f.Action, Directory: f.CWD}
+	req := SyncRequest{Peer: peer, Action: f.Action, Directory: f.CWD, Capture: f.Capture}
 	co.wg.Go(func() {
 		defer cancel()
 		co.runSync(ctx, c, f, key, req)

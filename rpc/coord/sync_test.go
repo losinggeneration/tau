@@ -156,12 +156,31 @@ func TestSyncProjectPushAndFetch(t *testing.T) {
 	if len(sync.Roots) != 1 || sync.Roots[0].Fetched != "refs/tau/pi" || sync.DurationMS < 0 {
 		t.Fatalf("fetch report = %+v", sync)
 	}
+
+	named := syncFrame("named", "pi", SyncFetch, "/work/a")
+	named.Capture = "before-sync-2"
+	mustSend(t, c, named)
+	call = nextCall(t, calls)
+	if want := (SyncRequest{Peer: syncPeers[1], Action: SyncFetch, Directory: "/work/a", Capture: "before-sync-2"}); call.req != want {
+		t.Fatalf("named fetch request = %+v, want %+v", call.req, want)
+	}
+	other := syncFrame("other", "pi", SyncFetch, "/work/a")
+	other.Capture = "before-sync-1"
+	wantError(t, request(t, c, other), "other", CodeBusy)
+	noCalls(t, calls)
+	kept := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Fetched: "refs/tau/pi", Kept: "refs/tau/kept/pi"}}, DurationMS: 5}
+	call.finish(kept, nil)
+	if relayed := wantSync(t, readFrame(t, c), "named"); !reflect.DeepEqual(*relayed, kept) {
+		t.Fatalf("named fetch report = %+v, want %+v", *relayed, kept)
+	}
 }
 
 func TestSyncProjectRefusals(t *testing.T) {
 	_, c, calls := startSync(t)
 	badRequestID := syncFrame("bad-request-id", "n64", SyncPush, "/work/a")
 	badRequestID.RequestID = "nope"
+	capturedPush := syncFrame("r", "n64", SyncPush, "/work/a")
+	capturedPush.Capture = "before-sync"
 	for name, tc := range map[string]struct {
 		f    Frame
 		code string
@@ -171,6 +190,7 @@ func TestSyncProjectRefusals(t *testing.T) {
 		"bad request id":      {badRequestID, CodeInvalidFrame, "invalid request_id for operation"},
 		"empty node":          {syncFrame("r", "", SyncPush, "/work/a"), CodeInvalidFrame, "node required"},
 		"unknown action":      {syncFrame("r", "n64", "pull", "/work/a"), CodeInvalidFrame, "action must be push or fetch"},
+		"capture on push":     {capturedPush, CodeInvalidFrame, "capture is only for fetch"},
 		"relative directory":  {syncFrame("r", "n64", SyncPush, "work/a"), CodeInvalidFrame, "clean absolute project directory required"},
 		"unclean directory":   {syncFrame("r", "n64", SyncPush, "/work/../work/a"), CodeInvalidFrame, "clean absolute project directory required"},
 		"trailing slash":      {syncFrame("r", "n64", SyncPush, "/work/a/"), CodeInvalidFrame, "clean absolute project directory required"},
@@ -379,6 +399,7 @@ func TestSyncProjectFailures(t *testing.T) {
 		"long message":             {err: errors.New(strings.Repeat("x", 2*maxTextBytes)), code: CodeSyncFailed, msg: strings.Repeat("x", maxTextBytes)},
 		"too many roots":           {report: SyncReport{Roots: make([]SyncRoot, maxSyncRoots+1)}, code: CodeSyncFailed, msg: invalid},
 		"negative count":           {report: SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/t", Files: -1}}}, code: CodeSyncFailed, msg: invalid},
+		"long kept":                {report: SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/t", Kept: strings.Repeat("k", maxIDBytes+1)}}}, code: CodeSyncFailed, msg: invalid},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mustSend(t, c, syncFrame(name, "n64", SyncPush, "/work/a"))

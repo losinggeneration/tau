@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1379,12 +1380,39 @@ func TestListNodes(t *testing.T) {
 	}
 }
 
+// tapConn keeps the bytes read through it, so a test can inspect the JSON a
+// client put on the wire.
+type tapConn struct {
+	net.Conn
+	mu   sync.Mutex
+	read []byte
+}
+
+func (c *tapConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	c.read = append(c.read, p[:n]...)
+	c.mu.Unlock()
+	return n, err
+}
+
+// take returns what was read since the last take.
+func (c *tapConn) take() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := string(c.read)
+	c.read = c.read[:0]
+	return s
+}
+
 // pipeCoordinator connects a client to a fake coordinator whose welcome
-// offers ops, and hands the server side of the link to the test.
-func pipeCoordinator(t *testing.T, ops ...string) (*CoordinatedClient, *coord.Link) {
+// offers ops, and hands the server side of the link to the test along with
+// a tap on what the server reads.
+func pipeCoordinator(t *testing.T, ops ...string) (*CoordinatedClient, *coord.Link, *tapConn) {
 	t.Helper()
 	local, remote := net.Pipe()
-	srv := coord.NewLink(remote)
+	tap := &tapConn{Conn: remote}
+	srv := coord.NewLink(tap)
 	welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "piped", Operations: ops}
 	c := newCoordinatedClient(coord.NewLink(local), welcome, "piped", coordinatedEventBuffer)
 	t.Cleanup(func() {
@@ -1395,25 +1423,32 @@ func pipeCoordinator(t *testing.T, ops ...string) (*CoordinatedClient, *coord.Li
 			t.Errorf("close server link: %v", err)
 		}
 	})
-	return c, srv
+	return c, srv, tap
 }
 
 func TestSyncProject(t *testing.T) {
-	c, srv := pipeCoordinator(t, coord.TypeListNodes, coord.TypeSyncProject)
+	c, srv, tap := pipeCoordinator(t, coord.TypeListNodes, coord.TypeSyncProject)
 	if !c.CanSyncProjects() {
 		t.Fatalf("CanSyncProjects = false with operations %q", c.welcome.Operations)
 	}
-	want := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1, Fetched: "refs/tau/n64"}}, DurationMS: 20}
+	want := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1, Fetched: "refs/tau/n64", Kept: "refs/tau/kept/n64"}}, DurationMS: 20}
 	type result struct {
 		report coord.SyncReport
 		err    error
 	}
+	fetch := func(capture string) func(context.Context, string, string) (coord.SyncReport, error) {
+		return func(ctx context.Context, node, dir string) (coord.SyncReport, error) {
+			return c.FetchProject(ctx, node, dir, capture)
+		}
+	}
 	for name, tc := range map[string]struct {
-		action string
-		call   func(context.Context, string, string) (coord.SyncReport, error)
+		action  string
+		capture string
+		call    func(context.Context, string, string) (coord.SyncReport, error)
 	}{
-		"push":  {coord.SyncPush, c.SyncProject},
-		"fetch": {coord.SyncFetch, c.FetchProject},
+		"push":          {coord.SyncPush, "", c.SyncProject},
+		"fetch newest":  {coord.SyncFetch, "", fetch("")},
+		"fetch capture": {coord.SyncFetch, "before-sync-2", fetch("before-sync-2")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := testContext(t)
@@ -1442,8 +1477,24 @@ func TestSyncProject(t *testing.T) {
 				}
 			}
 
+			receive := func() coord.Frame {
+				t.Helper()
+				f := readFrame(t, srv)
+				raw := tap.take()
+				if f.Capture != tc.capture {
+					t.Fatalf("coordinator received capture %q, want %q", f.Capture, tc.capture)
+				}
+				if tc.capture == "" && strings.Contains(raw, `"capture"`) {
+					t.Fatalf("request without a capture sent %s", raw)
+				}
+				if tc.capture != "" && !strings.Contains(raw, `"capture":"`+tc.capture+`"`) {
+					t.Fatalf("request sent %s, want capture %q", raw, tc.capture)
+				}
+				return f
+			}
+
 			done := call()
-			f := readFrame(t, srv)
+			f := receive()
 			if f.Type != coord.TypeSyncProject || f.ID == "" || f.Action != tc.action || f.Node != "n64" || f.CWD != "/work/a" {
 				t.Fatalf("coordinator received %+v", f)
 			}
@@ -1453,7 +1504,7 @@ func TestSyncProject(t *testing.T) {
 			}
 
 			done = call()
-			f = readFrame(t, srv)
+			f = receive()
 			reply(coord.Frame{Type: coord.TypeResponse, ID: f.ID, Error: &coord.Error{Code: coord.CodeBusy, Message: "already syncing"}})
 			r := wait(done)
 			if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != coord.CodeBusy || perr.Message != "already syncing" {
@@ -1461,12 +1512,20 @@ func TestSyncProject(t *testing.T) {
 			}
 
 			done = call()
-			f = readFrame(t, srv)
+			f = receive()
 			reply(coord.Frame{Type: coord.TypeResponse, ID: f.ID})
 			if r := wait(done); !errors.Is(r.err, coord.ErrInvalidFrame) {
 				t.Fatalf("%s without a report = %v, want an invalid reply", name, r.err)
 			}
 		})
+	}
+
+	// The coordinator would drop the connection over these, so the client
+	// refuses them without sending.
+	for _, capture := range []string{"refs/tau", "..", strings.Repeat("x", 65)} {
+		if _, err := c.FetchProject(testContext(t), "n64", "/work/a", capture); !errors.Is(err, coord.ErrInvalidFrame) {
+			t.Fatalf("FetchProject with capture %q = %v, want ErrInvalidFrame", capture, err)
+		}
 	}
 }
 
@@ -1479,7 +1538,7 @@ func TestSyncProjectRequiresAdvertisedSupport(t *testing.T) {
 	if _, err := old.SyncProject(testContext(t), "n64", "/work/a"); err == nil || !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("SyncProject on an old coordinator = %v, want an unsupported error", err)
 	}
-	if _, err := old.FetchProject(testContext(t), "n64", "/work/a"); err == nil || !strings.Contains(err.Error(), "does not support") {
+	if _, err := old.FetchProject(testContext(t), "n64", "/work/a", ""); err == nil || !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("FetchProject on an old coordinator = %v, want an unsupported error", err)
 	}
 }
