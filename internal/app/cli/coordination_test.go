@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 	"github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/ai"
@@ -615,4 +616,118 @@ func TestCheckSavedSessionUsesFiledProjectForRelativeHeader(t *testing.T) {
 	if err := checkSavedSession(dir, other, header.ID); err == nil {
 		t.Fatal("relative session accepted for another project")
 	}
+}
+
+func TestDaemonProjectTrust(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg, parent := t.TempDir(), t.TempDir()
+	project, sibling := filepath.Join(parent, "project"), filepath.Join(parent, "sibling")
+	for _, dir := range []string{project, sibling} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".tau"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".tau", "settings.json"), nil, 0o600))
+	}
+	trust := daemonProjectTrust(cfg)
+
+	undecided, err := trust.Undecided(t.Context(), project)
+	require.NoError(t, err)
+	require.True(t, undecided)
+
+	require.NoError(t, trust.Grant(t.Context(), project))
+
+	undecided, err = trust.Undecided(t.Context(), project)
+	require.NoError(t, err)
+	require.False(t, undecided, "the granted project still needs a decision")
+	undecided, err = trust.Undecided(t.Context(), sibling)
+	require.NoError(t, err)
+	require.True(t, undecided, "the grant reached a sibling project")
+}
+
+// testLaunchHold returns a launcher hold whose mirrors are those of a node
+// runner made for the test, with that runner's mirror and base directory.
+func testLaunchHold(t *testing.T) (h *launchHold, base, mirror string) {
+	t.Helper()
+	r, base, mirror, _ := testNodeRunner(t)
+	h = &launchHold{
+		mirrorHold: mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: grantedRoots},
+		home:       t.TempDir(),
+	}
+	return h, base, mirror
+}
+
+func TestLaunchHoldHoldsMirror(t *testing.T) {
+	h, _, mirror := testLaunchHold(t)
+	sub := filepath.Join(mirror, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	for _, cwd := range []string{mirror, sub} {
+		free := heldMirrorLocks(t, h.stateDir)
+		require.Len(t, free, 1)
+		for name, held := range free {
+			require.False(t, held, "%s is held before the launch", name)
+		}
+
+		release, err := h.hold(t.Context(), cwd)
+		require.NoError(t, err)
+
+		for name, held := range heldMirrorLocks(t, h.stateDir) {
+			require.True(t, held, "%s: %s could be synced during the launch", cwd, name)
+		}
+		release()
+		require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "%s: the release didn't free the lock", cwd)
+	}
+}
+
+func TestLaunchHoldHoldsGrantedRoots(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, h.stateDir, lib)
+	require.NoError(t, writeGrants(h.policyDir, mirror, []string{lib}))
+	free := heldMirrorLocks(t, h.stateDir)
+	require.Len(t, free, 2, "the project and its extra root each have a lock")
+
+	release, err := h.hold(t.Context(), mirror)
+	require.NoError(t, err)
+
+	for name, held := range heldMirrorLocks(t, h.stateDir) {
+		require.True(t, held, "%s could be synced during the launch", name)
+	}
+	release()
+	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the release didn't free every lock")
+}
+
+func TestLaunchHoldSkipsDirectoriesSyncDoesNotManage(t *testing.T) {
+	h, base, _ := testLaunchHold(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	before := heldMirrorLocks(t, h.stateDir)
+
+	for _, cwd := range []string{plain, filepath.Join(base, "missing")} {
+		release, err := h.hold(t.Context(), cwd)
+		require.NoError(t, err)
+		require.Equal(t, before, heldMirrorLocks(t, h.stateDir), "%s took a lock", cwd)
+		release()
+	}
+
+	var none *launchHold
+	release, err := none.hold(t.Context(), plain)
+	require.NoError(t, err)
+	release()
+}
+
+func TestLaunchHoldWaitsForSync(t *testing.T) {
+	h, _, mirror := testLaunchHold(t)
+	paths, err := filepath.Glob(filepath.Join(h.stateDir, "*.lock"))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	syncing := flock.New(paths[0])
+	locked, err := syncing.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+	defer func() { require.NoError(t, syncing.Close()) }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	release, err := h.hold(ctx, mirror)
+
+	require.Nil(t, release)
+	require.ErrorContains(t, err, mirror+" is being synced; try again when the sync finishes: ")
 }

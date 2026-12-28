@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/nodesync"
 	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/logging"
 	"github.com/losinggeneration/tau/paths"
@@ -63,6 +64,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 			return sandboxedCommand(cfgDir, "", cwd, path, argv)
 		}
 	}
+	launchHold := newLaunchHold()
 	launch := func(ctx context.Context, request coord.LaunchRequest) error {
 		// Resolve storage in the daemon for fresh and resumed workers, so
 		// worker-only plugin trust decisions cannot redirect persistence away
@@ -83,6 +85,13 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 			}
 			wrap = nil
 		}
+		// launchWorkerProcess returns once the worker registered or failed,
+		// so a push into the mirror waits until the instance is known.
+		release, err := launchHold.hold(ctx, request.CWD)
+		if err != nil {
+			return err
+		}
+		defer release()
 		return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
@@ -99,6 +108,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: sandboxUsable}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
+		coord.WithProjectTrust(daemonProjectTrust(cfgDir)),
 	}
 	// A daemon inside a sandbox can't run ssh for the sync or reach the
 	// projects' other checkouts, so it doesn't offer sync.
@@ -143,6 +153,90 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	}
 	writeLine(os.Stderr, "tau websocket bridge listening on %s/rpc\n", bridge.Addr())
 	return serveCoordinator(ctx, path, bridge, launch, run)
+}
+
+// daemonProjectTrust settles project trust for the instances other machines
+// start on this daemon, with the decisions and default policy in cfgDir.
+func daemonProjectTrust(cfgDir string) coord.ProjectTrust {
+	return coord.ProjectTrust{
+		Undecided: func(ctx context.Context, dir string) (bool, error) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return false, fmt.Errorf("resolve home directory: %w", err)
+			}
+			return ai.ProjectTrustUndecided(ctx, cfgDir, dir, home)
+		},
+		Grant: func(ctx context.Context, dir string) error {
+			return ai.ProjectTrustStore{Path: filepath.Join(cfgDir, "trust.json")}.Set(ctx, dir, new(true))
+		},
+	}
+}
+
+// launchHold keeps the mirror an instance starts in, and the extra roots sync
+// granted it, from being synced while the instance starts. A push checks
+// whether an instance uses the mirror under the same lock, taken
+// exclusively, so it either sees the instance or finishes first.
+type launchHold struct {
+	mirrorHold
+	home string
+}
+
+// newLaunchHold returns the hold of this daemon's launcher. It returns nil,
+// after logging why, when it can't tell where the mirrors are: a daemon that
+// never synced anything still starts instances.
+func newLaunchHold() *launchHold {
+	stateDir, err := mirrorStateDir()
+	if err != nil {
+		slog.Warn("instances start without holding synced directories", "error", err)
+		return nil
+	}
+	policyDir, err := sandbox.Dir()
+	if err != nil {
+		slog.Warn("instances start without holding synced directories", "error", err)
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		slog.Warn("instances start without holding synced directories", "error", err)
+		return nil
+	}
+	return &launchHold{mirrorHold: mirrorHold{stateDir: stateDir, policyDir: policyDir, extraRoots: grantedRoots}, home: home}
+}
+
+// hold holds the project of cwd when it is a mirror, and returns the release.
+// It holds nothing for a directory sync doesn't manage.
+func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
+	nothing := func() {}
+	if h == nil {
+		return nothing, nil
+	}
+	tree, err := projectRoot(cwd, h.home)
+	if err != nil {
+		return nil, fmt.Errorf("find the project of %s: %w", cwd, err)
+	}
+	dir, err := filepath.EvalSymlinks(tree.root)
+	if errors.Is(err, os.ErrNotExist) {
+		// The launch reports the missing directory itself.
+		return nothing, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve the project directory %s: %w", tree.root, err)
+	}
+	if !nodesync.IsMirror(h.stateDir, dir) {
+		return nothing, nil
+	}
+	release, err := holdMirror(ctx, h.mirrorHold, dir)
+	if busy, ok := errors.AsType[*mirrorBusyError](err); ok {
+		return nil, fmt.Errorf("%s is being synced; try again when the sync finishes: %w", dir, busy.err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if err := release(); err != nil {
+			slog.Warn("launch: release the synced directories", "directory", dir, "error", err)
+		}
+	}, nil
 }
 
 func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, error) {

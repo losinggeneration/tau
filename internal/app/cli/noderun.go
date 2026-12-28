@@ -124,28 +124,63 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), erro
 			Message: "the sandbox isn't usable on this node, and commands from other machines run only inside it",
 		}
 	}
+	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots, check: r.checkDirectory}, dir)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if err := release(); err != nil {
+			slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
+		}
+	}, nil
+}
+
+// mirrorHold says where holdMirror finds a mirror's lock and the extra roots
+// sync granted it.
+type mirrorHold struct {
+	stateDir, policyDir string
+	// extraRoots returns the extra roots sync granted project that are still
+	// mirrors, as grantedRoots does.
+	extraRoots func(policyDir, stateDir, project string) ([]string, error)
+	// check, when set, runs again once the directory is held.
+	check func(dir string) error
+}
+
+// mirrorBusyError reports that the locks of a mirror couldn't be taken,
+// usually because the context ended while a sync held them.
+type mirrorBusyError struct {
+	dir string
+	err error
+}
+
+func (e *mirrorBusyError) Error() string {
+	return fmt.Sprintf("keep %s from being synced: %v", e.dir, e.err)
+}
+
+func (e *mirrorBusyError) Unwrap() error { return e.err }
+
+// holdMirror keeps the mirror at dir and the extra roots sync granted it from
+// being synced, shared with other holders, until the release it returns is
+// called. A failure to take the locks is a *mirrorBusyError.
+func holdMirror(ctx context.Context, h mirrorHold, dir string) (func() error, error) {
 	for range nodeLeaseAttempts {
-		roots, err := r.extraRoots(r.policyDir, r.stateDir, dir)
+		roots, err := h.extraRoots(h.policyDir, h.stateDir, dir)
 		if err != nil {
 			return nil, err
 		}
-		release, err := nodesync.HoldMirrors(ctx, r.stateDir, append([]string{dir}, roots...)...)
+		release, err := nodesync.HoldMirrors(ctx, h.stateDir, append([]string{dir}, roots...)...)
 		if err != nil {
-			return nil, fmt.Errorf("keep %s from being synced: %w", dir, err)
+			return nil, &mirrorBusyError{dir: dir, err: err}
 		}
 		// A grant for dir is written under dir's lock, taken exclusively, so
 		// none completes while dir is held: the roots read now are the ones
-		// run mounts.
-		held, err := r.extraRoots(r.policyDir, r.stateDir, dir)
-		if err == nil {
-			err = r.checkDirectory(dir)
+		// the holder mounts.
+		held, err := h.extraRoots(h.policyDir, h.stateDir, dir)
+		if err == nil && h.check != nil {
+			err = h.check(dir)
 		}
 		if err == nil && sameRoots(roots, held) {
-			return func() {
-				if err := release(); err != nil {
-					slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
-				}
-			}, nil
+			return release, nil
 		}
 		if releaseErr := release(); releaseErr != nil {
 			err = errors.Join(err, fmt.Errorf("release the synced directories of %s: %w", dir, releaseErr))
@@ -154,7 +189,7 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), erro
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("the extra roots synced with %s kept changing while the command started; try again", dir)
+	return nil, fmt.Errorf("the extra roots synced with %s kept changing while they were being held; try again", dir)
 }
 
 // sameRoots reports whether a and b hold the same roots, in any order.
