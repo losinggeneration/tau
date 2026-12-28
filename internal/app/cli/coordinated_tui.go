@@ -25,7 +25,11 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
-const coordinatorStartupTimeout = 2 * time.Second
+const (
+	coordinatorStartupTimeout = 2 * time.Second
+	// Listing a node's sessions crosses its link and reads its disk.
+	nodeSessionListTimeout = 10 * time.Second
+)
 
 func findInteractiveCoordinator(ctx context.Context, socket string) (*client.CoordinatedClient, error) {
 	if err := checkInteractiveSocket(socket); err != nil {
@@ -184,6 +188,139 @@ func listSavedTUISessions(ctx context.Context, c *client.CoordinatedClient, cwd 
 	return sessions, nil
 }
 
+// listViewSessions lists the sessions saved for the view's directory. A
+// remote view's sessions are on its node, not on this machine.
+func listViewSessions(ctx context.Context, c *client.CoordinatedClient, node, cwd string) ([]sdk.SessionInfo, error) {
+	if node == "" {
+		return listSavedTUISessions(ctx, c, cwd)
+	}
+	summaries, err := listNodeSessions(ctx, c, node, cwd)
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]sdk.SessionInfo, 0, len(summaries))
+	for _, summary := range summaries {
+		sessions = append(sessions, sessionInfoFromSummary(summary))
+	}
+	return sessions, nil
+}
+
+func listNodeSessions(ctx context.Context, c *client.CoordinatedClient, node, cwd string) ([]coord.SessionSummary, error) {
+	if !c.CanListSessions() {
+		return nil, fmt.Errorf("this coordinator can't list the sessions saved on %s", node)
+	}
+	ctx, cancel := context.WithTimeout(ctx, nodeSessionListTimeout)
+	defer cancel()
+	summaries, err := c.ListSessions(ctx, node, cwd)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions saved on %s: %w", node, err)
+	}
+	return summaries, nil
+}
+
+// sessionInfoFromSummary has no Filename: the file is on another machine.
+func sessionInfoFromSummary(s coord.SessionSummary) sdk.SessionInfo {
+	info := sdk.SessionInfo{
+		ID: s.ID, Name: s.Name, CWD: s.CWD, Created: s.Created, LastModified: s.LastModified,
+		Model: s.Model, Status: s.Status, MessageCount: s.MessageCount, FirstPrompt: s.FirstPrompt,
+		Pinned: s.Pinned, PinnedAt: s.PinnedAt,
+		Tokens: sessionpkg.TokenCounts{Input: s.Tokens.Input, Output: s.Tokens.Output, CachedInput: s.Tokens.CachedInput},
+	}
+	if s.ParentID != "" {
+		info.ParentID = new(s.ParentID)
+	}
+	return info
+}
+
+// resolveNodeSession finds ref, a session ID or a unique ID prefix, among
+// the sessions node saved for one directory.
+func resolveNodeSession(sessions []coord.SessionSummary, node, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("session ID required")
+	}
+	var matches []string
+	for _, s := range sessions {
+		if s.ID == ref {
+			return s.ID, nil
+		}
+		if strings.HasPrefix(s.ID, ref) {
+			matches = append(matches, s.ID)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("no saved session %s on %s for this directory", ref, node)
+	case 1:
+		return matches[0], nil
+	}
+	return "", fmt.Errorf("session prefix %s is ambiguous on %s: %d sessions match", ref, node, len(matches))
+}
+
+// newInstanceDir is where new and first-prompt instances start. A node can't
+// start a new instance, so a remote view starts them from the launch
+// directory on this machine.
+func newInstanceDir(launchCWD, viewCWD, viewNode, arg string) string {
+	base := viewCWD
+	if viewNode != "" {
+		base = launchCWD
+	}
+	if arg == "" {
+		return base
+	}
+	if filepath.IsAbs(arg) {
+		return arg
+	}
+	return filepath.Join(base, arg)
+}
+
+// presentationDir picks the directory whose themes and display settings
+// apply. Presentation is this machine's, so a remote view uses the launch
+// directory.
+func presentationDir(launchCWD, viewCWD, viewNode string) string {
+	if viewNode != "" {
+		return launchCWD
+	}
+	return viewCWD
+}
+
+func coordinatedStartupLine(instanceID, node string) string {
+	line := "Daemon instance " + instanceID[:min(8, len(instanceID))]
+	if node != "" {
+		line += " on " + node
+	}
+	return line + " · F8 or /instances to switch · /quit to detach"
+}
+
+// printRemoteSessionHint replaces the resume instructions for a session saved
+// on another machine, which --resume here can't reach.
+func printRemoteSessionHint(w io.Writer, node, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	if _, err := fmt.Fprintf(w, "\nSession %s is saved on %s. Open it again from the instance picker (F8).\n", sessionID, node); err != nil {
+		return fmt.Errorf("write session hint: %w", err)
+	}
+	return nil
+}
+
+// resolveViewSession resolves a /resume reference. A remote view looks in
+// its node's sessions for the view's directory; locally the coordinator
+// locates the session in any project.
+func resolveViewSession(ctx context.Context, c *client.CoordinatedClient, node, cwd, ref string) (id, project string, err error) {
+	if node == "" {
+		return resolveSavedTUISession(ctx, c, cwd, ref)
+	}
+	sessions, err := listNodeSessions(ctx, c, node, cwd)
+	if err != nil {
+		return "", "", err
+	}
+	if id, err = resolveNodeSession(sessions, node, ref); err != nil {
+		return "", "", err
+	}
+	return id, cwd, nil
+}
+
 // A session ID names one session wherever the client runs, so the daemon
 // decides its project.
 func resolveSavedTUISession(ctx context.Context, c *client.CoordinatedClient, cwd, ref string) (id, project string, err error) {
@@ -229,6 +366,9 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		prompt, cliPrompt = prompts[0], true
 	}
 	viewCWD := cwd
+	// viewNode names the node the current view's instance runs on; empty is
+	// this machine.
+	var viewNode string
 	var savedDir savedSessionDir
 	var pickerState tui.InstancePickerState
 	var management *tui.InstancePickerJob
@@ -238,7 +378,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		management = startTUIInstanceManagement(managementCtx, socket, choice, func(result instanceManagementResult) (string, string, map[string]string) {
 			current = result.apply(choice.Action, current, drafts, &pickerState)
 			if current == "" {
-				viewCWD = cwd
+				viewCWD, viewNode = cwd, ""
 			}
 			management = nil
 			return current, result.notice, result.changes
@@ -317,7 +457,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			default:
 				// Escape must not try to attach to a worker that is stopping.
 				if management.Includes(current) {
-					current, viewCWD = "", cwd
+					current, viewCWD, viewNode = "", cwd, ""
 				}
 			}
 		case "continue", "resume-picker":
@@ -333,7 +473,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					notice = "No saved session to continue."
 				}
 			} else {
-				sessions, listErr := listSavedTUISessions(ctx, c, viewCWD)
+				sessions, listErr := listViewSessions(ctx, c, viewNode, viewCWD)
 				if listErr != nil {
 					notice = listErr.Error()
 				} else if len(sessions) == 0 {
@@ -354,18 +494,16 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			}
 			prompt, cliPrompt = "", false
 		case "new", "prompt", "resume":
-			launchDir, id := viewCWD, ""
+			var launchNode, id string
+			launchDir := newInstanceDir(cwd, viewCWD, viewNode, "")
 			if action == "prompt" {
 				launchDir, prompt, cliPrompt = cwd, arg, false
 			}
-			if action == "new" && arg != "" {
-				launchDir = arg
-				if !filepath.IsAbs(launchDir) {
-					launchDir = filepath.Join(viewCWD, launchDir)
-				}
+			if action == "new" {
+				launchDir = newInstanceDir(cwd, viewCWD, viewNode, arg)
 			}
 			if action == "resume" {
-				savedID, project, saveErr := resolveSavedTUISession(ctx, c, viewCWD, arg)
+				savedID, project, saveErr := resolveViewSession(ctx, c, viewNode, viewCWD, arg)
 				if saveErr != nil {
 					notice = "Resume: " + saveErr.Error()
 					if cliPrompt {
@@ -376,15 +514,15 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					prompt, cliPrompt, action = "", false, ""
 					continue
 				}
-				id, launchDir = savedID, project
+				id, launchDir, launchNode = savedID, project, viewNode
 			}
 			startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			var instance *coord.Instance
 			var startErr error
 			if id != "" {
-				instance, startErr = c.StartSavedSession(startCtx, launchDir, id, instanceStartOptions(cmd)...)
+				instance, startErr = c.StartSavedSession(startCtx, launchDir, id, launchOptions(cmd, launchNode)...)
 			} else {
-				instance, startErr = c.StartInstance(startCtx, launchDir, instanceStartOptions(cmd)...)
+				instance, startErr = c.StartInstance(startCtx, launchDir, launchOptions(cmd, launchNode)...)
 			}
 			cancel()
 			if startErr != nil {
@@ -399,11 +537,10 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				}
 				prompt, cliPrompt = "", false
 			} else {
-				current = instance.ID
-				viewCWD = launchDir
+				current, viewCWD, viewNode = instance.ID, launchDir, instance.Node
 			}
 		case "stop":
-			confirmed, stopErr := tui.ConfirmInstanceStop(ctx, coord.Instance{ID: current, CWD: viewCWD})
+			confirmed, stopErr := tui.ConfirmInstanceStop(ctx, coord.Instance{ID: current, CWD: viewCWD, Node: viewNode})
 			if stopErr != nil {
 				return stopErr
 			}
@@ -413,7 +550,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				} else {
 					delete(drafts, current)
 				}
-				current, viewCWD = "", cwd
+				current, viewCWD, viewNode = "", cwd, ""
 				action = "instances"
 				continue
 			}
@@ -434,21 +571,27 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 						notice += " Reattach the command-line images before retrying."
 					}
 				}
-				current, action, viewCWD = "", "", cwd
+				current, action, viewCWD, viewNode = "", "", cwd, ""
 				prompt, cliPrompt = "", false
 				continue
 			}
 			appSession = sess
 			state := sess.State()
-			viewCWD, model = state.CWD(), state.Model()
-			dir, dirErr := lookupSavedSessionDir(ctx, c, socket, viewCWD)
-			if dirErr != nil {
-				slog.Debug("resume hint: look up session directory", "error", dirErr)
+			viewCWD, model, viewNode = state.CWD(), state.Model(), sess.Node()
+			if viewNode != "" {
+				// The session is saved on the node; a local directory with the
+				// same path must not vouch for it.
+				savedDir = savedSessionDir{}
+			} else {
+				dir, dirErr := lookupSavedSessionDir(ctx, c, socket, viewCWD)
+				if dirErr != nil {
+					slog.Debug("resume hint: look up session directory", "error", dirErr)
+				}
+				if dir != "" {
+					savedDir = savedSessionDir{project: viewCWD, path: dir}
+				}
 			}
-			if dir != "" {
-				savedDir = savedSessionDir{project: viewCWD, path: dir}
-			}
-			startup = "Daemon instance " + current[:min(8, len(current))] + " · F8 or /instances to switch · /quit to detach"
+			startup = coordinatedStartupLine(current, viewNode)
 			if prompt != "" {
 				var sendErr error
 				if cliPrompt {
@@ -477,11 +620,12 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			}
 		}
 		action, arg = "", ""
-		selectedCWD := viewCWD
-		settings, settingsErr := coordinatedViewSettings(ctx, selectedCWD)
+		settingsCWD := presentationDir(cwd, viewCWD, viewNode)
+		listCWD, listNode := viewCWD, viewNode
+		settings, settingsErr := coordinatedViewSettings(ctx, settingsCWD)
 		var themes *artifacts.Loader
 		if settingsErr == nil {
-			themes, settingsErr = coordinatedThemes(selectedCWD, settings)
+			themes, settingsErr = coordinatedThemes(settingsCWD, settings)
 		}
 		startupMessages := append([]string{startup}, diagnosticsFromContext(ctx)...)
 		if settingsErr != nil {
@@ -492,12 +636,12 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			SettingsPath: filepath.Join(configDir(), "settings.json"), StartupMessages: startupMessages,
 			DisplaySettings: settings, ThemeLookup: themeLookup(themes), ThemeNames: themeNames(themes), RefreshTheme: themeRefresher(themes),
 			ReloadDisplaySettings: func(ctx context.Context) (*ai.Settings, error) {
-				return coordinatedViewSettings(ctx, selectedCWD)
+				return coordinatedViewSettings(ctx, settingsCWD)
 			},
 			InitialDraft: drafts[current], InitialNotice: notice,
 			ListSessions: func(ctx context.Context) (_ []sdk.SessionInfo, err error) {
 				if c.Err() == nil {
-					return listSavedTUISessions(ctx, c, selectedCWD)
+					return listViewSessions(ctx, c, listNode, listCWD)
 				}
 				fresh, err := findInteractiveCoordinator(ctx, socket)
 				if err != nil {
@@ -507,7 +651,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					return nil, errors.New("coordinator is not listening")
 				}
 				defer func() { err = errors.Join(err, fresh.Close()) }()
-				return listSavedTUISessions(ctx, fresh, selectedCWD)
+				return listViewSessions(ctx, fresh, listNode, listCWD)
 			},
 			InstanceAction: func(next, value, draft string) {
 				// Another client may have restarted this worker under a new ID.
@@ -529,10 +673,13 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			return fmt.Errorf("coordinated TUI: %w", err)
 		}
 		if action == "" {
-			if sess != nil {
-				return printCoordinatedResumeInstructions(os.Stdout, savedDir, cwd, sess.State())
+			if sess == nil {
+				return nil
 			}
-			return nil
+			if node := sess.Node(); node != "" {
+				return printRemoteSessionHint(os.Stdout, node, sess.State().SessionID())
+			}
+			return printCoordinatedResumeInstructions(os.Stdout, savedDir, cwd, sess.State())
 		}
 	}
 	return nil
@@ -714,9 +861,22 @@ func instanceStartOptions(cmd *cli.Command) []client.StartOption {
 	return nil
 }
 
+// launchOptions starts on node when one is named. --unsafe only applies to
+// this machine: a node never starts an instance outside its sandbox for us.
+func launchOptions(cmd *cli.Command, node string) []client.StartOption {
+	if node != "" {
+		return []client.StartOption{client.OnNode(node)}
+	}
+	return instanceStartOptions(cmd)
+}
+
 func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target coord.Instance) (*coord.Instance, bool, error) {
+	if target.Node != "" && target.Unsafe {
+		return nil, false, fmt.Errorf("instance runs outside the sandbox on %s; restart it on that machine", target.Node)
+	}
 	// Check that the daemon can resume sessions before shutting anything down.
-	if !slices.Contains(c.Welcome().Operations, coord.OperationSavedSessionLaunch) || target.SessionID == "" || !filepath.IsAbs(target.CWD) {
+	if !slices.Contains(c.Welcome().Operations, coord.OperationSavedSessionLaunch) || target.SessionID == "" || !filepath.IsAbs(target.CWD) ||
+		target.Node != "" && !c.ShowsNodeInstances() {
 		return nil, false, errors.New("instance cannot be restarted through this coordinator")
 	}
 	if err := c.StopInstanceForRestart(ctx, target.ID, target.SessionID); err != nil {
@@ -728,7 +888,10 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	startCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	var opts []client.StartOption
-	if target.Unsafe {
+	switch {
+	case target.Node != "":
+		opts = append(opts, client.OnNode(target.Node))
+	case target.Unsafe:
 		opts = append(opts, client.Unsafe())
 	}
 	instance, err := c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name, opts...)

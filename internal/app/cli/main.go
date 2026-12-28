@@ -2842,6 +2842,9 @@ func doctorInstanceLine(instance coord.Instance, now time.Time) string {
 	if link == "" {
 		link = "unknown"
 	}
+	if instance.Node != "" {
+		link += " node=" + instance.Node
+	}
 	activity := "unknown"
 	if !instance.LastActivity.IsZero() {
 		age := max(now.Sub(instance.LastActivity), 0).Round(time.Second)

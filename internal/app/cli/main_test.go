@@ -3628,6 +3628,10 @@ func TestDoctorInstanceLine(t *testing.T) {
 	assert.Contains(t, doctorInstanceLine(approval, now), "status=needs input (2)")
 
 	assert.Equal(t, "b pid=unknown status=unknown link=unknown last-activity=unknown cwd=", doctorInstanceLine(coord.Instance{ID: "b"}, now))
+
+	remote := busy
+	remote.Node, remote.LinkState = "n64", coord.LinkUnreachable
+	assert.Equal(t, "a pid=42 status=working link=unreachable node=n64 last-activity=2026-01-02T03:02:35Z (1m30s ago) cwd=/p", doctorInstanceLine(remote, now))
 }
 
 func TestMissingSourceMessage(t *testing.T) {

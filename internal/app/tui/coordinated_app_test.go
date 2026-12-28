@@ -153,6 +153,21 @@ func TestCoordinatedResetRestoresUsageLimitNotice(t *testing.T) {
 	}
 }
 
+func TestCoordinatedFooterNamesRemoteNode(t *testing.T) {
+	s, _ := openCoordTestSession(t, newCoordFake(t))
+	nextCoordEvent(t, s)
+	a := newTestApp(t)
+	a.sess, a.coordinated = s, s
+	a.footer = NewFooter(&footerData{cwd: "/work", branch: "main"})
+
+	s.mu.Lock()
+	s.node = "n64"
+	s.mu.Unlock()
+	a.refreshCoordinatedModel()
+	require.Equal(t, "n64: /work", a.footer.data.cwd)
+	require.Empty(t, a.footer.data.branch, "a branch read from this machine doesn't describe the node's directory")
+}
+
 func TestCoordinatedPluginStatusAndNotify(t *testing.T) {
 	s, _ := openCoordTestSession(t, newCoordFake(t))
 	a := newTestApp(t)

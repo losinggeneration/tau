@@ -61,6 +61,101 @@ func TestInstancePickerShowsInstanceAndSessionNames(t *testing.T) {
 	}
 }
 
+func TestInstancePickerShowsRemoteNode(t *testing.T) {
+	instances := []coord.Instance{
+		{ID: "worker-a", Name: "API work", CWD: "/a", State: coord.StateAwaitingUser},
+		{ID: "worker-r", Name: "Builds", CWD: "/srv/build", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkConnected},
+	}
+	items := instancePickerItems(instances, "/a", "", "")
+	require.Len(t, items, 3)
+	require.Equal(t, "API work | /a", items[0].Name, "a local title has no node")
+	require.Equal(t, "worker-a | awaiting user", items[0].Description)
+	require.Equal(t, "n64: Builds | /srv/build", items[1].Name)
+	require.Equal(t, "worker-r | working", items[1].Description)
+	require.True(t, pickerCanOpen(instances, "worker-r"))
+
+	filtered := instancePickerItems(instances, "/a", "", "N64")
+	require.Len(t, filtered, 1)
+	require.Equal(t, "worker-r", filtered[0].Value)
+}
+
+func TestInstancePickerListsUnreachableRemoteInstance(t *testing.T) {
+	instances := []coord.Instance{
+		{ID: "worker-a", CWD: "/a", State: coord.StateWorking, LinkState: coord.LinkDisconnected},
+		{ID: "worker-b", CWD: "/b", State: coord.StateWorking, LinkState: coord.LinkExited},
+		{ID: "worker-c", CWD: "/c", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkDisconnected},
+		{ID: "worker-d", CWD: "/d", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkExited},
+		{ID: "worker-u", CWD: "/u", Node: "n64", State: coord.StateWorking, LinkState: coord.LinkUnreachable, Outdated: true},
+	}
+	items := instancePickerItems(instances, "/a", "", "")
+	require.Len(t, items, 2, "only the unreachable remote instance and the start row are listed")
+	require.Equal(t, "worker-u", items[0].Value)
+	require.Equal(t, "n64: /u", items[0].Name)
+	require.Equal(t, "worker-u | unreachable ⟳", items[0].Description)
+	require.False(t, pickerCanOpen(instances, "worker-u"))
+	require.True(t, pickerCanOpen(instances, NewInstanceChoice))
+}
+
+func TestInstancePickerListsRemoteUnsafeInstance(t *testing.T) {
+	instances := []coord.Instance{
+		{ID: "worker-l", CWD: "/l", State: coord.StateAwaitingUser, Unsafe: true},
+		{ID: "worker-x", CWD: "/x", Node: "n64", State: coord.StateAwaitingUser, Unsafe: true},
+	}
+	items := instancePickerItems(instances, "/l", "", "")
+	require.Len(t, items, 3)
+	require.Equal(t, "worker-l | awaiting user", items[0].Description)
+	require.Equal(t, "worker-x | awaiting user · control it on n64", items[1].Description)
+	require.True(t, pickerCanOpen(instances, "worker-l"), "a local unsafe instance belongs to this machine")
+	require.False(t, pickerCanOpen(instances, "worker-x"))
+}
+
+func TestInstancePickerFollowsRemoteReachability(t *testing.T) {
+	remote := coord.Instance{ID: "worker-r", CWD: "/r", Node: "n64", State: coord.StateAwaitingUser, LinkState: coord.LinkConnected}
+	instances := []coord.Instance{{ID: "worker-a", CWD: "/a", State: coord.StateAwaitingUser}, remote}
+
+	lost := remote
+	lost.LinkState = coord.LinkUnreachable
+	instances = updatePickerInstances(instances, coord.Frame{Type: coord.TypeInstanceUpdate, InstanceID: remote.ID, Instance: &lost})
+	items := instancePickerItems(instances, "/a", "", "")
+	require.Equal(t, "worker-r | unreachable", items[1].Description)
+	require.False(t, pickerCanOpen(instances, remote.ID))
+
+	instances = updatePickerInstances(instances, coord.Frame{Type: coord.TypeInstanceUpdate, InstanceID: remote.ID, Instance: &remote})
+	items = instancePickerItems(instances, "/a", "", "")
+	require.Equal(t, "worker-r | awaiting user", items[1].Description)
+	require.True(t, pickerCanOpen(instances, remote.ID))
+}
+
+func TestInstancePickerActionsIgnoreUncontrollableInstances(t *testing.T) {
+	instances := []coord.Instance{
+		{ID: "worker-a", CWD: "/a", State: coord.StateAwaitingUser, Outdated: true},
+		{ID: "worker-u", CWD: "/u", Node: "n64", State: coord.StateAwaitingUser, LinkState: coord.LinkUnreachable, Outdated: true},
+		{ID: "worker-x", CWD: "/x", Node: "n64", State: coord.StateAwaitingUser, Unsafe: true, Outdated: true},
+	}
+	for _, focused := range []string{"worker-u", "worker-x"} {
+		for _, act := range []tauui.Action{instancePickerRestart, instancePickerStop, instancePickerRename} {
+			got, handled := instancePickerAction(act, instances, focused)
+			require.True(t, handled)
+			require.Zero(t, got, "%v on %s", act, focused)
+		}
+	}
+	got, handled := instancePickerAction(instancePickerRestartOutdated, instances, "worker-a")
+	require.True(t, handled)
+	require.Equal(t, InstanceSelection{Action: InstanceActionRestartOutdated, Targets: instances[:1]}, got)
+}
+
+func TestInstancePromptsNameRemoteNode(t *testing.T) {
+	local := coord.Instance{ID: "a", CWD: "/local", State: coord.StateWorking}
+	remote := coord.Instance{ID: "b", CWD: "/remote", Node: "n64", State: coord.StateWorking}
+
+	require.Equal(t, "Stop this worker for all clients?\n/local", instanceStopPrompt(local))
+	require.Equal(t, "Stop this worker for all clients?\nn64: /remote", instanceStopPrompt(remote))
+	require.Equal(t, "Name this instance — Enter save · Esc cancel\nn64: /remote", instanceNameHeader(remote))
+	prompt, ok := instanceManagementPrompt(InstanceActionRestart, []coord.Instance{local, remote})
+	require.True(t, ok)
+	require.Equal(t, "Restart 2 workers for all clients? Working or awaiting input:\n/local\nn64: /remote", prompt)
+}
+
 func TestInstanceNameItems(t *testing.T) {
 	require.Equal(t, "Clear name", instanceNameItems("  ")[0].Name)
 	require.Equal(t, "Save name", instanceNameItems("API")[0].Name)

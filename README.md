@@ -109,8 +109,11 @@ shells, because the link carries tau's protocol over the same stream.
 On the node, you can limit the origin's key to node links with a forced
 command in `~/.ssh/authorized_keys`, such as
 `command="~/.local/bin/tau daemon link --peer",restrict ssh-ed25519 AAAA...`.
-That key can then only connect as a peer, which lets the origin see this
-node's status and nothing else: no instances, no shell, no forwarding.
+That key can then only connect as a peer. The origin sees this node's status
+and instances, controls the instances that run in the sandbox, and runs
+commands in the sandbox. It gets no shell and no forwarding. `tau node sync`
+and `tau node fetch` run a different command on the node, so they don't work
+with that key.
 
 ## Syncing projects
 
@@ -249,6 +252,19 @@ their own project. Like the node list, the setting lives outside the
 sandbox, so an agent can't turn it on. `--max-commands N` lets this machine
 run up to 4 commands on the node at once, the most a node runs; the rest
 wait their turn.
+
+## Instances on a node
+
+Instances running on a connected node show up in the instance picker (F8 or
+`/instances`) next to this machine's, with the node's name. You can open,
+prompt, interrupt and stop them from here as if they ran locally. When a node
+can't be reached, its instances stay listed as unreachable and keep running
+there; they come back when the link does.
+
+Inside a node's instance, `/resume` lists the sessions saved on that node and
+resumes the one you pick there. An instance started outside the sandbox on a
+node is listed, but only that machine can control it. Starting a new instance
+on a node isn't available yet.
 
 ## Packages
 

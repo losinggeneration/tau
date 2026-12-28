@@ -340,9 +340,14 @@ func (a *App) refreshCoordinatedModel() {
 	}
 	state := a.coordinated.State()
 	a.currentModel = state.Model()
-	if cwd := state.CWD(); cwd != "" && a.footer.data.cwd != cwd {
-		a.footer.data.cwd = cwd
-		a.footer.data.branch = detectGitBranch(cwd)
+	node := a.coordinated.Node()
+	if cwd := state.CWD(); cwd != "" && a.footer.data.cwd != onNode(node, cwd) {
+		a.footer.data.cwd = onNode(node, cwd)
+		// Another machine's directory can't be inspected from here.
+		a.footer.data.branch = ""
+		if node == "" {
+			a.footer.data.branch = detectGitBranch(cwd)
+		}
 	}
 	a.refreshFooterStats(a.loopContext())
 }

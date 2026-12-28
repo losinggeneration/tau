@@ -364,6 +364,181 @@ func TestCoordinatedResumeHintAfterDaemonLoss(t *testing.T) {
 	require.Empty(t, out.String(), "a directory cached for one project must not vouch for another")
 }
 
+func TestSessionInfoFromSummary(t *testing.T) {
+	summary := coord.SessionSummary{
+		ID: "s-1", Name: "API work", CWD: "/srv/api", Created: "2026-01-02T03:04:05Z", LastModified: "2026-01-03T03:04:05Z",
+		Model: "anthropic/claude", Status: "idle", MessageCount: 4, FirstPrompt: "Fix auth", Pinned: true, PinnedAt: "2026-01-04T00:00:00Z",
+		Tokens: coord.SessionTokens{Input: 10, Output: 20, CachedInput: 30}, ParentID: "s-0",
+	}
+	info := sessionInfoFromSummary(summary)
+	require.Equal(t, sdk.SessionInfo{
+		ID: "s-1", Name: "API work", CWD: "/srv/api", Created: "2026-01-02T03:04:05Z", LastModified: "2026-01-03T03:04:05Z",
+		Model: "anthropic/claude", Status: "idle", MessageCount: 4, FirstPrompt: "Fix auth", Pinned: true, PinnedAt: "2026-01-04T00:00:00Z",
+		Tokens: sessionpkg.TokenCounts{Input: 10, Output: 20, CachedInput: 30}, ParentID: new("s-0"),
+	}, info)
+	require.Empty(t, info.Filename, "the session file is on another machine")
+
+	summary.ParentID = ""
+	require.Nil(t, sessionInfoFromSummary(summary).ParentID)
+}
+
+func TestResolveNodeSession(t *testing.T) {
+	sessions := []coord.SessionSummary{
+		{ID: "0190a1b2-aaaa"},
+		{ID: "0190a1b2-aaaa-child"},
+		{ID: "0190c3d4-bbbb"},
+	}
+	for _, tc := range []struct {
+		name, ref, want, err string
+	}{
+		{name: "exact ID that prefixes another", ref: "0190a1b2-aaaa", want: "0190a1b2-aaaa"},
+		{name: "unique prefix", ref: "0190c3", want: "0190c3d4-bbbb"},
+		{name: "missing", ref: "ffff", err: "no saved session ffff on n64 for this directory"},
+		{name: "ambiguous", ref: "0190a1", err: "session prefix 0190a1 is ambiguous on n64: 2 sessions match"},
+		{name: "empty", ref: " ", err: "session ID required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := resolveNodeSession(sessions, "n64", tc.ref)
+			if tc.err != "" {
+				require.EqualError(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, id)
+		})
+	}
+}
+
+func TestRemoteViewUsesLaunchDirectoryLocally(t *testing.T) {
+	const launch, local, remote = "/home/me/launch", "/home/me/project", "/srv/build"
+	require.Equal(t, local, newInstanceDir(launch, local, "", ""))
+	require.Equal(t, local+"/sub", newInstanceDir(launch, local, "", "sub"))
+	require.Equal(t, launch, newInstanceDir(launch, remote, "n64", ""), "a node can't start a new instance")
+	require.Equal(t, launch+"/sub", newInstanceDir(launch, remote, "n64", "sub"))
+	require.Equal(t, "/elsewhere", newInstanceDir(launch, remote, "n64", "/elsewhere"))
+
+	require.Equal(t, local, presentationDir(launch, local, ""))
+	require.Equal(t, launch, presentationDir(launch, remote, "n64"), "themes and display settings are this machine's")
+}
+
+func TestCoordinatedStartupLineNamesNode(t *testing.T) {
+	require.Equal(t, "Daemon instance abcd1234 · F8 or /instances to switch · /quit to detach", coordinatedStartupLine("abcd1234-5678", ""))
+	require.Equal(t, "Daemon instance abcd1234 on n64 · F8 or /instances to switch · /quit to detach", coordinatedStartupLine("abcd1234-5678", "n64"))
+}
+
+func TestPrintRemoteSessionHint(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, printRemoteSessionHint(&out, "n64", "s-1"))
+	require.Equal(t, "\nSession s-1 is saved on n64. Open it again from the instance picker (F8).\n", out.String())
+
+	out.Reset()
+	require.NoError(t, printRemoteSessionHint(&out, "n64", ""))
+	require.Empty(t, out.String())
+}
+
+// serveRestartCoordinator answers one client connection with operations in
+// its welcome. It acknowledges stops, lists no instances, starts saved
+// sessions on whichever node is named, and reports every request on frames.
+func serveRestartCoordinator(t *testing.T, operations []string) (path string, frames <-chan coord.Frame) {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	path = filepath.Join(dir, "c.sock")
+	ln, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	seen := make(chan coord.Frame, 16)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		link := coord.NewLink(conn)
+		defer func() {
+			if err := link.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("close fake coordinator link: %v", err)
+			}
+		}()
+		hello, err := link.Read()
+		if err != nil {
+			return
+		}
+		welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, Generation: "gen", ClientID: hello.ClientID, Operations: operations}
+		if link.Send(welcome) != nil {
+			return
+		}
+		for {
+			f, err := link.Read()
+			if err != nil {
+				return
+			}
+			seen <- f
+			reply := coord.Frame{Type: coord.TypeResponse, ID: f.ID, InstanceID: f.InstanceID}
+			if f.Type == coord.TypeStartInstance || f.Type == coord.TypeStartUnsafeInstance {
+				reply.Instance = &coord.Instance{ID: "replacement", Name: f.Name, CWD: f.CWD, SessionID: f.SessionID, Node: f.Node}
+			}
+			if link.Send(reply) != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close fake coordinator listener: %v", err)
+		}
+		<-done
+	})
+	return path, seen
+}
+
+func TestRestartTUIInstanceResumesOnTargetNode(t *testing.T) {
+	path, frames := serveRestartCoordinator(t, []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	c, err := client.NewCoordinatedClient(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	target := coord.Instance{ID: "remote-a", Name: "Builds", CWD: "/srv/build", SessionID: "s-1", Node: "n64"}
+	replacement, stopped, err := restartTUIInstance(ctx, c, target)
+	require.NoError(t, err)
+	require.True(t, stopped)
+	require.Equal(t, "replacement", replacement.ID)
+	require.Equal(t, "n64", replacement.Node)
+
+	stop := <-frames
+	require.Equal(t, coord.TypeStopInstance, stop.Type)
+	require.Equal(t, "remote-a", stop.InstanceID)
+	require.Equal(t, "s-1", stop.SessionID)
+	require.Equal(t, coord.TypeListInstances, (<-frames).Type)
+	start := <-frames
+	require.Equal(t, coord.TypeStartInstance, start.Type)
+	require.Equal(t, "n64", start.Node)
+	require.Equal(t, "/srv/build", start.CWD)
+	require.Equal(t, "s-1", start.SessionID)
+	require.Equal(t, "Builds", start.Name)
+}
+
+func TestRestartTUIInstanceRefusesRemoteUnsafeBeforeStopping(t *testing.T) {
+	path, frames := serveRestartCoordinator(t, []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.TypeStartUnsafeInstance})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	c, err := client.NewCoordinatedClient(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	target := coord.Instance{ID: "remote-x", CWD: "/srv/build", SessionID: "s-1", Node: "n64", Unsafe: true}
+	_, stopped, err := restartTUIInstance(ctx, c, target)
+	require.ErrorContains(t, err, "outside the sandbox on n64")
+	require.False(t, stopped)
+
+	// The listing's round trip orders it after anything the refused restart sent.
+	_, err = c.ListInstances(ctx)
+	require.NoError(t, err)
+	require.Equal(t, coord.TypeListInstances, (<-frames).Type, "nothing was sent before the listing")
+}
+
 func TestRestartTUIInstancePreservesUntouchedSession(t *testing.T) {
 	cwd, dir, sockDir := t.TempDir(), t.TempDir(), t.TempDir()
 	require.NoError(t, os.Chmod(sockDir, 0o700))

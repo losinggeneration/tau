@@ -170,11 +170,18 @@ func (c *coordFakeConn) reply(t *testing.T, f coord.Frame, result any) {
 
 func (c *coordFakeConn) serveSnapshot(t *testing.T, snapshot map[string]any) {
 	t.Helper()
+	c.serveAttachedSnapshot(t, nil, snapshot)
+}
+
+// serveAttachedSnapshot answers the attach with instance, which may be nil,
+// then serves snapshot.
+func (c *coordFakeConn) serveAttachedSnapshot(t *testing.T, instance *coord.Instance, snapshot map[string]any) {
+	t.Helper()
 	f := c.next(t)
 	if f.Type != coord.TypeAttach || f.InstanceID != coordTestInstance {
 		t.Fatalf("frame = %+v, want attach", f)
 	}
-	c.send(t, coord.Frame{Type: coord.TypeResponse, ID: f.ID, InstanceID: coordTestInstance})
+	c.send(t, coord.Frame{Type: coord.TypeResponse, ID: f.ID, InstanceID: coordTestInstance, Instance: instance})
 	f, _ = c.expectCommand(t, "get_snapshot")
 	c.reply(t, f, snapshot)
 }
@@ -681,6 +688,97 @@ func TestCoordinatedSessionReportsWorkerExit(t *testing.T) {
 	expectCoordStatus(t, s, CoordinatedExited)
 	if s.IsStreaming() || s.Connected() || len(s.PendingUIRequests()) != 0 {
 		t.Fatal("exited instance still has active state")
+	}
+}
+
+func TestCoordinatedSessionReportsNode(t *testing.T) {
+	fc := newCoordFake(t)
+	opened := coordAsync(func() (*CoordinatedSession, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return OpenCoordinatedSession(ctx, fc.path, coordTestInstance)
+	})
+	conn := fc.accept(t)
+	conn.serveAttachedSnapshot(t, &coord.Instance{ID: coordTestInstance, Node: "n64", LinkState: coord.LinkConnected}, testCoordSnapshot(2, "s1"))
+	r := <-opened
+	if r.err != nil {
+		t.Fatalf("open: %v", r.err)
+	}
+	s := r.v
+	t.Cleanup(func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Errorf("close session: %v", err)
+		}
+	})
+	nextCoordEvent(t, s)
+	if s.Node() != "n64" {
+		t.Fatalf("node = %q, want n64", s.Node())
+	}
+
+	local, _ := openCoordTestSession(t, newCoordFake(t))
+	if local.Node() != "" {
+		t.Fatalf("local node = %q", local.Node())
+	}
+}
+
+func TestCoordinatedSessionWaitsForUnreachableNode(t *testing.T) {
+	fc := newCoordFake(t)
+	opened := coordAsync(func() (*CoordinatedSession, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return OpenCoordinatedSession(ctx, fc.path, coordTestInstance)
+	})
+	conn := fc.accept(t)
+	conn.serveAttachedSnapshot(t, &coord.Instance{ID: coordTestInstance, Node: "n64", LinkState: coord.LinkConnected}, testCoordSnapshot(2, "s1"))
+	r := <-opened
+	if r.err != nil {
+		t.Fatalf("open: %v", r.err)
+	}
+	s := r.v
+	t.Cleanup(func() {
+		if err := s.Close(context.Background()); err != nil {
+			t.Errorf("close session: %v", err)
+		}
+	})
+	nextCoordEvent(t, s)
+
+	unreachable := coord.Instance{ID: coordTestInstance, Node: "n64", LinkState: coord.LinkUnreachable}
+	conn.send(t, coord.Frame{
+		Type: coord.TypeEvent, InstanceID: coordTestInstance, Instance: &unreachable,
+		Error: &coord.Error{Code: coord.CodeNodeLinkLost, Message: "node link lost"},
+	})
+	expectCoordStatus(t, s, CoordinatedReconnecting)
+
+	// The node is still unreachable: the attach is refused but the instance
+	// stays listed, so the session keeps retrying instead of reporting an exit.
+	down := fc.accept(t)
+	f := down.next(t)
+	if f.Type != coord.TypeAttach || f.InstanceID != coordTestInstance {
+		t.Fatalf("frame = %+v, want attach", f)
+	}
+	down.send(t, coord.Frame{
+		Type: coord.TypeResponse, ID: f.ID, InstanceID: f.InstanceID,
+		Error: &coord.Error{Code: coord.CodeUnavailable, Message: "node n64 is unreachable"},
+	})
+	f = down.next(t)
+	if f.Type != coord.TypeListInstances {
+		t.Fatalf("frame = %+v, want instance listing", f)
+	}
+	down.send(t, coord.Frame{Type: coord.TypeResponse, ID: f.ID, Instances: []coord.Instance{unreachable}})
+	expectCoordStatus(t, s, CoordinatedReconnecting)
+
+	// The node is back. This reply carries no instance summary, so the session
+	// keeps the node it already knew.
+	back := fc.accept(t)
+	back.serveSnapshot(t, testCoordSnapshot(7, "s1"))
+	expectCoordStatus(t, s, CoordinatedConnected)
+	ev := nextCoordEvent(t, s)
+	reset, ok := ev.Payload.(CoordinatedReset)
+	if ev.Type != CoordinatedResetEvent || !ok || reset.Reason != CoordinatedResetResync {
+		t.Fatalf("event = %+v, want resync reset", ev)
+	}
+	if !s.Connected() || s.Node() != "n64" {
+		t.Fatalf("connected=%v node=%q after the node returned", s.Connected(), s.Node())
 	}
 }
 

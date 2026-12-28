@@ -111,8 +111,10 @@ func SelectInstance(ctx context.Context, instances []coord.Instance, updates <-c
 		focus: func(items []tauui.DialogPickerItem) int {
 			return instancePickerFocus(items, previous)
 		},
-		keys:      instancePickerKey,
-		canSelect: func(item tauui.DialogPickerItem) bool { return !job.Includes(item.Value) },
+		keys: instancePickerKey,
+		canSelect: func(item tauui.DialogPickerItem) bool {
+			return !job.Includes(item.Value) && pickerCanOpen(instances, item.Value)
+		},
 		onAction: func(root *sessionSelectorRoot, act tauui.Action, ui *tauui.Ctx) bool {
 			focused, _ := root.picker.FocusedItem()
 			choice, handled := instancePickerAction(act, instances, focused.Value)
@@ -225,7 +227,7 @@ func instancePickerAction(act tauui.Action, instances []coord.Instance, focused 
 	case instancePickerRestartOutdated:
 		var targets []coord.Instance
 		for _, instance := range instances {
-			if instance.Outdated && pickerInstanceConnected(instance) {
+			if instance.Outdated && pickerInstanceControllable(instance) {
 				targets = append(targets, instance)
 			}
 		}
@@ -242,7 +244,7 @@ func findPickerInstance(instances []coord.Instance, id string) (coord.Instance, 
 		return coord.Instance{}, false
 	}
 	i := slices.IndexFunc(instances, func(instance coord.Instance) bool {
-		return instance.ID == id && pickerInstanceConnected(instance)
+		return instance.ID == id && pickerInstanceControllable(instance)
 	})
 	if i < 0 {
 		return coord.Instance{}, false
@@ -250,8 +252,42 @@ func findPickerInstance(instances []coord.Instance, id string) (coord.Instance, 
 	return instances[i], true
 }
 
+func pickerCanOpen(instances []coord.Instance, value string) bool {
+	if value == NewInstanceChoice {
+		return true
+	}
+	_, ok := findPickerInstance(instances, value)
+	return ok
+}
+
 func pickerInstanceConnected(instance coord.Instance) bool {
 	return instance.LinkState == "" || instance.LinkState == coord.LinkConnected
+}
+
+// pickerInstanceListed keeps a remote instance visible while its node is
+// unreachable, so losing a node doesn't look like its work stopped.
+func pickerInstanceListed(instance coord.Instance) bool {
+	return pickerInstanceConnected(instance) || instance.Node != "" && instance.LinkState == coord.LinkUnreachable
+}
+
+// pickerInstanceControllable reports whether this client can open, stop,
+// restart or rename instance. A node refuses every request for an instance
+// it runs outside the sandbox.
+func pickerInstanceControllable(instance coord.Instance) bool {
+	return pickerInstanceConnected(instance) && !remoteUnsafe(instance)
+}
+
+func remoteUnsafe(instance coord.Instance) bool {
+	return instance.Unsafe && instance.Node != ""
+}
+
+// onNode prefixes text with the node an instance runs on. An empty node is
+// this machine, which needs no prefix.
+func onNode(node, text string) string {
+	if node == "" {
+		return text
+	}
+	return sanitizeStatus(node) + ": " + text
 }
 
 func instancePickerFocus(items []tauui.DialogPickerItem, state InstancePickerState) int {
@@ -323,14 +359,21 @@ func instancePickerItems(instances []coord.Instance, cwd, current, filter string
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	items := make([]tauui.DialogPickerItem, 0, len(instances)+1)
 	for _, instance := range instances {
-		if !pickerInstanceConnected(instance) {
+		if !pickerInstanceListed(instance) {
 			continue
 		}
 		name := sanitizeStatus(instance.Name)
+		node := sanitizeStatus(instance.Node)
 		directory := sanitizeStatus(instance.CWD)
 		state := sanitizeStatus(instance.StatusText())
+		if instance.LinkState == coord.LinkUnreachable {
+			state = "unreachable"
+		}
 		if instance.Outdated {
 			state += " ⟳"
+		}
+		if remoteUnsafe(instance) {
+			state += " · control it on " + node
 		}
 		if instance.ID == current {
 			state += " · current"
@@ -338,13 +381,18 @@ func instancePickerItems(instances []coord.Instance, cwd, current, filter string
 		id := instance.ID[:min(8, len(instance.ID))]
 		prompt := sanitizeStatus(instance.FirstPrompt)
 		sessionName := sanitizeStatus(instance.SessionName)
-		if !strings.Contains(strings.ToLower(strings.Join([]string{name, sessionName, prompt, directory, instance.ID, instance.SessionID, state}, " ")), filter) {
+		if !strings.Contains(strings.ToLower(strings.Join([]string{name, sessionName, prompt, node, directory, instance.ID, instance.SessionID, state}, " ")), filter) {
 			continue
 		}
-		title := shortenHome(directory)
+		// Another machine's home directory isn't this one's.
+		title := directory
+		if instance.Node == "" {
+			title = shortenHome(directory)
+		}
 		if name != "" {
 			title = name + " | " + title
 		}
+		title = onNode(instance.Node, title)
 		items = append(items, tauui.DialogPickerItem{
 			Name:        title,
 			Description: id + " | " + state,
@@ -377,7 +425,7 @@ func instanceSessionText(instance coord.Instance, sessionName, prompt string) st
 // the name; ok is false when the user cancels.
 func PromptInstanceName(ctx context.Context, instance coord.Instance) (name string, ok bool, err error) {
 	root, err := runTerminalSelector(ctx, terminalSelector{
-		header: "Name this instance — Enter save · Esc cancel\n" + sanitizeStatus(instance.CWD),
+		header: instanceNameHeader(instance),
 		title:  "tau — name instance",
 		filter: instance.Name,
 		items:  instanceNameItems,
@@ -391,6 +439,10 @@ func PromptInstanceName(ctx context.Context, instance coord.Instance) (name stri
 	return strings.TrimSpace(root.picker.Filter()), true, nil
 }
 
+func instanceNameHeader(instance coord.Instance) string {
+	return "Name this instance — Enter save · Esc cancel\n" + onNode(instance.Node, sanitizeStatus(instance.CWD))
+}
+
 func instanceNameItems(input string) []tauui.DialogPickerItem {
 	if strings.TrimSpace(input) == "" {
 		return []tauui.DialogPickerItem{{Name: "Clear name", Value: "save"}}
@@ -400,10 +452,14 @@ func instanceNameItems(input string) []tauui.DialogPickerItem {
 
 // ConfirmInstanceStop requires an explicit choice before stopping shared work.
 func ConfirmInstanceStop(ctx context.Context, instance coord.Instance) (bool, error) {
-	choice, err := selectTerminalItem(ctx, "Stop this worker for all clients?\n"+sanitizeStatus(instance.CWD), "tau — stop instance", func(string) []tauui.DialogPickerItem {
+	choice, err := selectTerminalItem(ctx, instanceStopPrompt(instance), "tau — stop instance", func(string) []tauui.DialogPickerItem {
 		return []tauui.DialogPickerItem{{Name: "Keep running", Value: "keep"}, {Name: "Stop instance", Value: "stop"}}
 	}, nil)
 	return choice == "stop", err
+}
+
+func instanceStopPrompt(instance coord.Instance) string {
+	return "Stop this worker for all clients?\n" + onNode(instance.Node, sanitizeStatus(instance.CWD))
 }
 
 // ConfirmInstanceManagement asks once before restarting or stopping workers
@@ -425,7 +481,7 @@ func instanceManagementPrompt(action string, targets []coord.Instance) (string, 
 	var active []string
 	for _, target := range targets {
 		if target.Active() {
-			active = append(active, sanitizeStatus(target.CWD))
+			active = append(active, onNode(target.Node, sanitizeStatus(target.CWD)))
 		}
 	}
 	if len(active) == 0 {

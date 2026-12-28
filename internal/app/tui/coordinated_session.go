@@ -147,6 +147,7 @@ type CoordinatedSession struct {
 	mu             sync.Mutex
 	client         *rpcclient.CoordinatedClient
 	closed         bool
+	node           string
 	sessionID      string
 	model          string
 	thinking       string
@@ -216,6 +217,14 @@ func (s *CoordinatedSession) Events() <-chan sdk.Event { return s.events }
 func (s *CoordinatedSession) InstanceID() string { return s.target() }
 
 func (s *CoordinatedSession) target() string { return *s.instanceID.Load() }
+
+// Node returns the name of the node the attached instance runs on, or ""
+// for this machine.
+func (s *CoordinatedSession) Node() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.node
+}
 
 // ClientID returns the stable identity announced on every connection.
 func (s *CoordinatedSession) ClientID() string { return s.clientID }
@@ -892,6 +901,8 @@ func (s *CoordinatedSession) checkWorkerExit(ctx context.Context, client *rpccli
 			if inst.LinkState == coord.LinkExited {
 				return errCoordinatedWorkerExited
 			}
+			// A disconnected worker, or one on a node that can't be reached,
+			// is still running; keep retrying the attach.
 			return err
 		}
 	}
@@ -928,6 +939,9 @@ func (s *CoordinatedSession) install(client *rpcclient.CoordinatedClient, handof
 		return nil, ErrCoordinatedSessionClosed
 	}
 	s.client = client
+	if handoff.Instance != nil {
+		s.node = handoff.Instance.Node
+	}
 	s.mu.Unlock()
 	go s.refreshCommands()
 	return events, nil
