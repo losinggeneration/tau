@@ -40,9 +40,9 @@ const (
 	maxNodeFileBytes = 256 << 10
 	nodesFileName    = "nodes.json"
 	nodeLockRetry    = 10 * time.Millisecond
-	// maxNodeMaxCommands bounds a node's max_commands setting. The origin
-	// queues what doesn't fit.
-	maxNodeMaxCommands = 8
+	// maxNodeMaxCommands bounds a node's max_commands setting by what a node
+	// runs at once. The origin queues what doesn't fit.
+	maxNodeMaxCommands = coord.MaxNodeCommands
 )
 
 var nodeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)

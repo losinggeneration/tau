@@ -125,8 +125,9 @@ func TestSandboxCheckCachesProbe(t *testing.T) {
 	check := &sandboxCheck{
 		probe: func(ctx context.Context) bool {
 			probes++
-			_, hasDeadline := ctx.Deadline()
+			deadline, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline, "the probe has no time limit")
+			require.Less(t, time.Until(deadline), nodeStatusTimeout, "status callers give up before the probe does")
 			return answer
 		},
 		now: func() time.Time { return clock },

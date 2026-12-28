@@ -151,6 +151,7 @@ func providerBaseURL(reg *ai.ModelRegistry, provider string) string {
 // Manual scan because consumers (plugin CLI-flag discovery, settings loads)
 // run before urfave/cli parses flags.
 func promoteConfigDirFlag(args []string) {
+	args = args[:nodeRunArgsStart(args)]
 	for i := 1; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -4655,9 +4656,10 @@ func preprocessPluginCLIArgs(ctx context.Context, args []string) ([]string, map[
 	cleaned := []string{args[0]}
 	resolved := make(map[string]map[string]string)
 
+	end := nodeRunArgsStart(args)
 	for i := 1; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
+		if arg == "--" || i == end {
 			cleaned = append(cleaned, args[i:]...)
 			break
 		}
@@ -4703,6 +4705,7 @@ func preprocessPluginCLIArgs(ctx context.Context, args []string) ([]string, map[
 }
 
 func mayContainPluginCLIFlags(args []string) bool {
+	args = args[:nodeRunArgsStart(args)]
 	for _, arg := range args[1:] {
 		if arg == "--" {
 			return false

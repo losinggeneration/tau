@@ -455,7 +455,7 @@ var nodeCmd = &cli.Command{
 				once; the rest wait their turn.`,
 			Flags: []cli.Flag{
 				&cli.StringFlag{Name: "agent-commands", Usage: "Let agents run commands on the node: on or off (default: off)"},
-				&cli.IntFlag{Name: "max-commands", Usage: "Commands this machine runs on the node at once, 1 to 8 (default: 1)"},
+				&cli.IntFlag{Name: "max-commands", Usage: fmt.Sprintf("Commands this machine runs on the node at once, 1 to %d (default: 1)", maxNodeMaxCommands)},
 			},
 			Action: runNodeSet,
 		},
@@ -775,9 +775,9 @@ func hasExplicitPromptDelimiter(args []string) bool {
 
 func normalizeOptionalResumeArgs(args []string) []string {
 	out := append([]string(nil), args...)
-	for i := 1; i < len(out); i++ {
-		// What follows belongs to a command run on a node, not to Tau.
-		if out[i] == "--" || (out[i] == "run" && out[i-1] == "node") {
+	end := nodeRunArgsStart(out)
+	for i := 1; i < end; i++ {
+		if out[i] == "--" {
 			break
 		}
 		switch out[i] {

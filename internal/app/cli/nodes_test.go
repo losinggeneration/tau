@@ -498,6 +498,9 @@ func TestNodeCommands(t *testing.T) {
 	out, err = runNodeCommand(t, "set", "web", "--max-commands", "1")
 	require.NoError(t, err)
 	assert.Equal(t, "web: agent commands on, at most 1 command at once\n", out, "set changed a setting it didn't name")
+	out, err = runNodeCommand(t, "set", "web", "--max-commands", "4")
+	require.NoError(t, err)
+	assert.Equal(t, "web: agent commands on, at most 4 commands at once\n", out, "the node's own ceiling was refused")
 	_, err = runNodeCommand(t, "set", "web", "--max-commands", "2")
 	require.NoError(t, err)
 	out, err = runNodeCommand(t, "list")
@@ -539,7 +542,7 @@ func TestNodeCommands(t *testing.T) {
 		{"set", "missing", "--agent-commands", "on"},
 		{"set", "web", "--agent-commands", "yes"},
 		{"set", "web", "--max-commands", "0"},
-		{"set", "web", "--max-commands", "9"},
+		{"set", "web", "--max-commands", "5"},
 		{"set", "--agent-commands", "on"},
 	} {
 		_, err := runNodeCommand(t, args...)
@@ -599,7 +602,14 @@ func TestNodeStoreSettingsRoundTrip(t *testing.T) {
 	_, err = store.Set(t.Context(), "missing", nodeSettings{agentCommands: &on})
 	require.ErrorIs(t, err, errNoNode)
 	assert.Contains(t, err.Error(), `"missing"`)
-	for _, count := range []int{0, -1, maxNodeMaxCommands + 1} {
+	four := coord.MaxNodeCommands
+	saved, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &four})
+	require.NoError(t, err)
+	assert.Equal(t, 4, saved.MaxCommands)
+	saved, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &one})
+	require.NoError(t, err)
+	assert.Equal(t, 0, saved.MaxCommands)
+	for _, count := range []int{0, -1, 5} {
 		_, err = store.Set(t.Context(), "n64", nodeSettings{maxCommands: &count})
 		require.Error(t, err, "max commands %d was accepted", count)
 	}
@@ -614,8 +624,8 @@ func TestNodeStoreSettingsOnLoad(t *testing.T) {
 		want                []nodeConfig
 	}{
 		{name: "written before the settings", data: `{"nodes":[{"name":"a","destination":"h"}]}`, want: []nodeConfig{{Name: "a", Destination: "h"}}},
-		{name: "both settings", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":true,"max_commands":8}]}`, want: []nodeConfig{{Name: "a", Destination: "h", AgentCommands: true, MaxCommands: 8}}},
-		{name: "too many commands", data: `{"nodes":[{"name":"a","destination":"h","max_commands":9}]}`, wantErr: "max_commands"},
+		{name: "both settings", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":true,"max_commands":4}]}`, want: []nodeConfig{{Name: "a", Destination: "h", AgentCommands: true, MaxCommands: 4}}},
+		{name: "more than the node runs", data: `{"nodes":[{"name":"a","destination":"h","max_commands":5}]}`, wantErr: "max_commands"},
 		{name: "negative commands", data: `{"nodes":[{"name":"a","destination":"h","max_commands":-1}]}`, wantErr: "max_commands"},
 		{name: "agent commands not a boolean", data: `{"nodes":[{"name":"a","destination":"h","agent_commands":"on"}]}`, wantErr: "parse"},
 	} {

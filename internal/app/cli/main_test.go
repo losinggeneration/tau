@@ -1968,6 +1968,37 @@ func TestPromoteConfigDirFlag(t *testing.T) {
 	}
 }
 
+func TestRootPreScansStopAtNodeRunCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "in the remote command", args: []string{"tau", "node", "run", "n64", "mytool", "--config-dir", "/x"}},
+		{name: "inline in the remote command", args: []string{"tau", "node", "run", "n64", "mytool", "--config-dir=/x"}},
+		{name: "after the remote command's --", args: []string{"tau", "node", "run", "n64", "--", "mytool", "--config-dir", "/x"}},
+		{name: "before node run", args: []string{"tau", "--config-dir", "/tmp/d", "node", "run", "n64", "ls"}, want: "/tmp/d"},
+		{name: "another node command", args: []string{"tau", "node", "sync", "n64", "--config-dir=/tmp/e"}, want: "/tmp/e"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TAU_CONFIG_DIR", "")
+			promoteConfigDirFlag(tc.args)
+			assert.Equal(t, tc.want, os.Getenv("TAU_CONFIG_DIR"))
+		})
+	}
+
+	for _, args := range [][]string{
+		{"tau", "node", "run", "n64", "mytool", "--plugin-flag", "v"},
+		{"tau", "node", "run", "n64", "mytool", "--extension", "/x"},
+	} {
+		assert.False(t, mayContainPluginCLIFlags(args), "%q", args)
+		cleaned, flags, err := preprocessPluginCLIArgs(t.Context(), args)
+		require.NoError(t, err, "%q", args)
+		assert.Equal(t, args, cleaned, "a remote command's arguments were changed")
+		assert.Empty(t, flags, "%q", args)
+	}
+}
+
 func TestPrintModeFailsOnTheFinalReplyLikeUpstream(t *testing.T) {
 	end := func(stop, message string) sdk.Event {
 		return sdk.Event{Type: "message_end", Payload: map[string]any{"role": "assistant", "finish_reason": stop, "error_message": message}}

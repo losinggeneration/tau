@@ -54,6 +54,12 @@ type nodeCommandRunner struct {
 	// stateDir holds the state of the mirrors sync made on this machine.
 	// Only those directories run commands.
 	stateDir string
+	// policyDir is the sandbox policy directory, which records the extra
+	// roots sync granted each mirror.
+	policyDir string
+	// sandbox says whether the sandbox works here. It is the check the
+	// daemon reports in node status.
+	sandbox *sandboxCheck
 	// wrap returns the argv and extra environment that run argv in the
 	// sandbox for the project at the directory it is given.
 	wrap  workerSandbox
@@ -63,31 +69,83 @@ type nodeCommandRunner struct {
 	// reap bounds the wait for a command's processes to be gone after
 	// SIGKILL.
 	reap time.Duration
+	// signalGroup sends sig to the process group whose ID is group.
+	signalGroup func(group int, sig syscall.Signal) error
+}
+
+// signalProcessGroup sends sig to the process group whose ID is group.
+func signalProcessGroup(group int, sig syscall.Signal) error {
+	return syscall.Kill(-group, sig)
 }
 
 // newNodeCommandRunner returns the runner of a daemon whose client socket is
-// daemonSocket.
-func newNodeCommandRunner(daemonSocket string) (*nodeCommandRunner, error) {
+// daemonSocket and whose sandbox check is check.
+func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeCommandRunner, error) {
 	stateDir, err := mirrorStateDir()
 	if err != nil {
 		return nil, err
 	}
+	policyDir, err := sandbox.Dir()
+	if err != nil {
+		return nil, err
+	}
 	return &nodeCommandRunner{
-		stateDir: stateDir,
+		stateDir:  stateDir,
+		policyDir: policyDir,
+		sandbox:   check,
 		wrap: func(dir string, argv []string) ([]string, []string, error) {
 			return sandboxedNodeCommand(dir, daemonSocket, argv)
 		},
-		shell: agent.DefaultShell(),
-		grace: nodeCommandGrace,
-		reap:  nodeCommandReap,
+		shell:       agent.DefaultShell(),
+		grace:       nodeCommandGrace,
+		reap:        nodeCommandReap,
+		signalGroup: signalProcessGroup,
 	}, nil
+}
+
+// lease satisfies coord.NodeLeaseFunc. It refuses a directory that sync
+// didn't make, and any command while the sandbox doesn't work here, then
+// keeps the directory and the extra roots sync granted it from being synced
+// until the release it returns is called.
+func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), error) {
+	if err := r.checkDirectory(dir); err != nil {
+		return nil, err
+	}
+	if r.sandbox == nil || !r.sandbox.usable() {
+		return nil, &coord.Error{
+			Code:    coord.CodeUnavailable,
+			Message: "the sandbox isn't usable on this node, and commands from other machines run only inside it",
+		}
+	}
+	roots, err := grantedRoots(r.policyDir, r.stateDir, dir)
+	if err != nil {
+		return nil, err
+	}
+	release, err := nodesync.HoldMirrors(ctx, r.stateDir, append([]string{dir}, roots...)...)
+	if err != nil {
+		return nil, fmt.Errorf("keep %s from being synced: %w", dir, err)
+	}
+	return func() {
+		if err := release(); err != nil {
+			slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
+		}
+	}, nil
+}
+
+// checkDirectory refuses dir unless it is its own real path and a mirror
+// sync made on this machine.
+func (r *nodeCommandRunner) checkDirectory(dir string) error {
+	if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir || !nodesync.IsMirror(r.stateDir, dir) {
+		return &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't a directory Tau synced to this node; sync the project first"}
+	}
+	return nil
 }
 
 // run satisfies coord.NodeCommandFunc.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
-	if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir || !nodesync.IsMirror(r.stateDir, dir) {
-		return -1, &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't a directory Tau synced to this node; sync the project first"}
+	if err := r.checkDirectory(dir); err != nil {
+		return -1, err
 	}
 	// "--" keeps a command line that starts with "-" from being read as the
 	// shell's own options.
@@ -157,13 +215,16 @@ func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdo
 		return child.ProcessState.ExitCode(), nil
 	}
 	group := child.Process.Pid
-	stopErr := stopProcessGroup(exited, r.grace, r.reap, func(sig syscall.Signal) error { return syscall.Kill(-group, sig) })
+	stopErr := stopProcessGroup(exited, r.grace, r.reap, func(sig syscall.Signal) error { return r.signalGroup(group, sig) })
 	// A descendant outside the group may still hold a write end, so closing
 	// the read ends is what unblocks a copy waiting in a read. A copy
 	// waiting in a write returns because the writers fail once ctx is done.
 	closeErr = closeFiles(reads...)
 	<-copied
-	return -1, errors.Join(fmt.Errorf("command stopped: %w", context.Cause(ctx)), stopErr, closeErr)
+	if err := errors.Join(stopErr, closeErr); err != nil {
+		return -1, fmt.Errorf("command stopped, but its cleanup failed: %w", err)
+	}
+	return -1, nil
 }
 
 // waitForBoth waits until a and b are both closed, and reports false if ctx
@@ -264,26 +325,47 @@ func awaitEmptyGroup(limit time.Duration, kill func(syscall.Signal) error) error
 }
 
 // nodeLauncherEnvironment is the environment of the sandbox launcher that
-// runs a command: env without this daemon's own variables, then extra. It
-// also asks the launcher not to warn about bind-list entries it skips, which
-// would otherwise start the command's error output.
+// runs a command: the variables of env that a command from another machine
+// may see, then extra. It also asks the launcher not to warn about bind-list
+// entries it skips, which would otherwise start the command's error output.
 func nodeLauncherEnvironment(env, extra []string) []string {
 	out := append(nodeCommandEnvironment(env), extra...)
 	return append(out, sandbox.QuietEnv+"=1")
 }
 
-// nodeCommandEnvironment returns env without what belongs to this daemon:
-// Tau's own variables, the SSH session's, and its working directory.
+// nodeCommandVariables are the variables of this daemon's environment that a
+// command from another machine gets, with every LC_* variable. Anything else
+// may hold this user's keys and tokens, or reach their desktop: the display
+// variables also make the default launcher bind the display's sockets.
+var nodeCommandVariables = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ"}
+
+// nodeCommandEnvironment returns the entries of env that nodeCommandVariables
+// allows.
 func nodeCommandEnvironment(env []string) []string {
-	out := make([]string, 0, len(env))
+	var out []string
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "PWD" || strings.HasPrefix(name, "TAU_") || strings.HasPrefix(name, "SSH_") {
-			continue
+		if slices.Contains(nodeCommandVariables, name) || strings.HasPrefix(name, "LC_") {
+			out = append(out, entry)
 		}
-		out = append(out, entry)
 	}
 	return out
+}
+
+// nodeRunArgsStart returns the index in args, a whole command line, of the
+// first argument after the words "node run", or len(args) when they don't
+// come before any "--". What follows belongs to `tau node run` and to the
+// command it runs on a node, so the scans of the root's arguments stop there.
+func nodeRunArgsStart(args []string) int {
+	for i := 2; i < len(args); i++ {
+		if args[i-1] == "--" {
+			break
+		}
+		if args[i-1] == "node" && args[i] == "run" {
+			return i + 1
+		}
+	}
+	return len(args)
 }
 
 const nodeRunUsage = "usage: tau node run [flags] <node> [flags] [--] <command> [args...]; flags: [--project DIR] [--no-sync] [--timeout DURATION] [--result PATH]... [--socket PATH]"
@@ -420,22 +502,17 @@ func nodeRunStageLine(node, stage string, ahead int) string {
 	return ""
 }
 
-// nodeRunFileLines describes what became of each result file. saved lists
-// the files written here; failed holds why a file couldn't be.
-func nodeRunFileLines(o coord.CommandOutcome, saved []string, failed map[string]error) []string {
-	lines := make([]string, 0, len(o.Files))
-	for _, f := range o.Files {
+// nodeRunFileLines describes what became of each result file, from what
+// coord.ResultFiles.Commit returned.
+func nodeRunFileLines(files []coord.CommandFile) []string {
+	lines := make([]string, 0, len(files))
+	for _, f := range files {
 		path := terminalSafe(f.Path)
-		switch {
-		case failed[f.Path] != nil:
-			lines = append(lines, fmt.Sprintf("Result file %s: couldn't be saved here: %s", path, terminalSafe(failed[f.Path].Error())))
-		case f.Error != "":
+		if f.Error != "" {
 			lines = append(lines, fmt.Sprintf("Result file %s: %s", path, terminalSafe(f.Error)))
-		case !slices.Contains(saved, f.Path):
-			lines = append(lines, fmt.Sprintf("Result file %s: couldn't be saved here: it never arrived", path))
-		default:
-			lines = append(lines, fmt.Sprintf("Saved %s (%s)", path, formatBytes(f.Size)))
+			continue
 		}
+		lines = append(lines, fmt.Sprintf("Saved %s (%s)", path, formatBytes(f.Size)))
 	}
 	return lines
 }
@@ -454,7 +531,7 @@ func nodeRunEndLine(node string, timeout time.Duration, o coord.CommandOutcome) 
 	case coord.InterruptCancelled:
 		return fmt.Sprintf("%s: cancelled and stopped", node)
 	case coord.InterruptLinkLost:
-		return fmt.Sprintf("%s: the link was lost; the command was stopped there and its exit status is unknown", node)
+		return fmt.Sprintf("%s: the link was lost; the node stops the command when it notices, and its exit status is unknown", node)
 	}
 	return fmt.Sprintf("%s: stopped (%s) after %s", node, terminalSafe(o.Interrupted), elapsed)
 }
@@ -487,35 +564,30 @@ func syncSavedNodeChanges(report *coord.SyncReport) bool {
 	})
 }
 
-// resultSink writes a command's result files under the project and
-// remembers the ones that couldn't be written, so the rest still arrive.
-type resultSink struct {
-	files  *coord.ResultFiles
-	failed map[string]error
-}
-
-func (s *resultSink) write(path string, data []byte) {
-	if s.failed[path] != nil {
-		return
-	}
-	if err := s.files.Write(path, data); err != nil {
-		s.failed[path] = err
-	}
-}
-
 // nodeRunOutput writes a command's output to the terminal and remembers how
 // it ended, so the status lines after it start on a line of their own.
 type nodeRunOutput struct {
 	stdout, stderr io.Writer
 	last           byte
+	// stdoutErr and stderrErr are the first errors writing the command's
+	// output to each stream. A stream that failed gets no more of it.
+	stdoutErr, stderrErr error
 }
 
-func (o *nodeRunOutput) write(w io.Writer, data []byte) {
-	if len(data) == 0 {
+func (o *nodeRunOutput) write(w io.Writer, failed *error, data []byte) {
+	if len(data) == 0 || *failed != nil {
 		return
 	}
-	writeLine(w, "%s", data)
+	if _, err := w.Write(data); err != nil {
+		*failed = err
+		return
+	}
 	o.last = data[len(data)-1]
+}
+
+// writeErr reports why some of the command's output couldn't be written.
+func (o *nodeRunOutput) writeErr() error {
+	return errors.Join(o.stdoutErr, o.stderrErr)
 }
 
 // endLine ends the command's last line on standard error when its output
@@ -536,9 +608,43 @@ func nodeRunHandler(node string, out *nodeRunOutput) rpcclient.CommandHandler {
 				writeLine(out.stderr, "%s\n", line)
 			}
 		},
-		Stdout: func(data []byte) { out.write(out.stdout, data) },
-		Stderr: func(data []byte) { out.write(out.stderr, data) },
+		Stdout: func(data []byte) { out.write(out.stdout, &out.stdoutErr, data) },
+		Stderr: func(data []byte) { out.write(out.stderr, &out.stderrErr, data) },
 	}
+}
+
+// nodeRunReport writes what became of the result files, files as
+// coord.ResultFiles.Commit returned them, and how the command on node ended,
+// and returns the exit status of `tau node run`. Output that couldn't be
+// written here makes a command that succeeded fail.
+func nodeRunReport(w io.Writer, node string, timeout time.Duration, outcome coord.CommandOutcome, files []coord.CommandFile, out *nodeRunOutput) int {
+	for _, line := range nodeRunFileLines(files) {
+		writeLine(w, "%s\n", line)
+	}
+	writeLine(w, "%s\n", nodeRunEndLine(node, timeout, outcome))
+	code := nodeRunExitCode(outcome)
+	if err := out.writeErr(); err != nil {
+		writeLine(w, "couldn't write the command's output here: %s\n", singleLine(err.Error()))
+		if code == 0 {
+			code = ExitSubsystemError
+		}
+	}
+	return code
+}
+
+// keepExitStatus returns err, the result of `tau node run`, after a failure
+// to close what it used. A close error is printed on w rather than joined
+// onto err, which would lose the command's exit status; it fails a run that
+// had succeeded.
+func keepExitStatus(err, closeErr error, w io.Writer) error {
+	if closeErr == nil {
+		return err
+	}
+	writeLine(w, "%s\n", singleLine(closeErr.Error()))
+	if err == nil {
+		return cli.Exit("", ExitSubsystemError)
+	}
+	return err
 }
 
 func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
@@ -566,31 +672,34 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 	if err != nil {
 		return err
 	}
+	stderr := cmd.Root().ErrWriter
 	defer func() {
 		if closeErr := c.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close coordinator connection: %w", closeErr))
+			err = keepExitStatus(err, fmt.Errorf("close coordinator connection: %w", closeErr), stderr)
 		}
 	}()
 	if !c.CanRunCommands() {
 		return cli.Exit("The running daemon doesn't offer remote commands. Restart tau daemon; if that doesn't help, see its log.", ExitSubsystemError)
 	}
-	stderr := cmd.Root().ErrWriter
 	out := &nodeRunOutput{stdout: cmd.Root().Writer, stderr: stderr}
 	h := nodeRunHandler(node, out)
-	var sink *resultSink
+	var files *coord.ResultFiles
 	if len(results) > 0 {
-		files, filesErr := coord.NewResultFiles(tree.root, results)
-		if filesErr != nil {
-			return cli.Exit(fmt.Sprintf("result files: %v", filesErr), ExitSubsystemError)
+		files, err = coord.NewResultFiles(tree.root, results)
+		if err != nil {
+			return cli.Exit(fmt.Sprintf("result files: %v", err), ExitSubsystemError)
 		}
 		defer func() {
 			if closeErr := files.Close(); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close result files: %w", closeErr))
+				err = keepExitStatus(err, fmt.Errorf("close result files: %w", closeErr), stderr)
 			}
 		}()
-		sink = &resultSink{files: files, failed: make(map[string]error)}
+		// A file that fails here is reported by Commit, so the rest still
+		// arrive.
 		h.File = func(path string, data []byte) error {
-			sink.write(path, data)
+			if err := files.Write(path, data); err != nil {
+				slog.Debug("node run: result file not written", "path", path, "error", err)
+			}
 			return nil
 		}
 	}
@@ -609,18 +718,11 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 	if syncSavedNodeChanges(outcome.Sync) {
 		writeSyncReport(stderr, node, tree.root, *outcome.Sync)
 	}
-	var (
-		saved  []string
-		failed map[string]error
-	)
-	if sink != nil {
-		saved, failed = sink.files.Saved(), sink.failed
+	var saved []coord.CommandFile
+	if files != nil {
+		saved = files.Commit(outcome.Files)
 	}
-	for _, line := range nodeRunFileLines(outcome, saved, failed) {
-		writeLine(stderr, "%s\n", line)
-	}
-	writeLine(stderr, "%s\n", nodeRunEndLine(node, timeout, outcome))
-	if code := nodeRunExitCode(outcome); code != 0 {
+	if code := nodeRunReport(stderr, node, timeout, outcome, saved, out); code != 0 {
 		return cli.Exit("", code)
 	}
 	return nil

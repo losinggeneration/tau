@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -28,8 +29,8 @@ import (
 )
 
 // testNodeRunner returns a runner for a mirror made for the test, which runs
-// commands with /bin/sh outside any sandbox, and counts the commands it
-// wraps.
+// commands with /bin/sh outside any sandbox, reports the sandbox as usable,
+// and counts the commands it wraps.
 func testNodeRunner(t *testing.T) (r *nodeCommandRunner, base, mirror string, wrapped *int) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -39,18 +40,23 @@ func testNodeRunner(t *testing.T) (r *nodeCommandRunner, base, mirror string, wr
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	state := filepath.Join(base, "state")
+	policy := filepath.Join(base, "policy")
+	require.NoError(t, os.Mkdir(policy, 0o700))
 	mirror = filepath.Join(base, "mirror")
 	syncMirror(t, state, mirror)
 	wrapped = new(int)
 	r = &nodeCommandRunner{
-		stateDir: state,
+		stateDir:  state,
+		policyDir: policy,
+		sandbox:   &sandboxCheck{probe: func(context.Context) bool { return true }, now: time.Now},
 		wrap: func(_ string, argv []string) ([]string, []string, error) {
 			*wrapped++
 			return argv, nil, nil
 		},
-		shell: "/bin/sh",
-		grace: time.Second,
-		reap:  time.Second,
+		shell:       "/bin/sh",
+		grace:       time.Second,
+		reap:        time.Second,
+		signalGroup: signalProcessGroup,
 	}
 	return r, base, mirror, wrapped
 }
@@ -107,7 +113,8 @@ func TestNodeCommandRunnerRunsCommand(t *testing.T) {
 	r, _, mirror, _ := testNodeRunner(t)
 	t.Setenv("TAU_NODE_SECRET", "x")
 	t.Setenv("SSH_AUTH_SOCK", "/run/agent.sock")
-	t.Setenv("NODE_RUN_KEPT", "kept")
+	t.Setenv("ANTHROPIC_API_KEY", "secret")
+	t.Setenv("LC_TIME", "C")
 
 	var stdout, stderr bytes.Buffer
 	code, err := r.run(t.Context(), coord.NodeCommand{Directory: mirror, Command: "echo out; echo err >&2; pwd; env; exit 7"}, &stdout, &stderr)
@@ -118,7 +125,8 @@ func TestNodeCommandRunnerRunsCommand(t *testing.T) {
 	require.GreaterOrEqual(t, len(lines), 2)
 	assert.Equal(t, "out", lines[0])
 	assert.Equal(t, mirror, lines[1], "the command didn't run in the project")
-	assert.Contains(t, lines, "NODE_RUN_KEPT=kept")
+	assert.Contains(t, lines, "LC_TIME=C")
+	assert.NotContains(t, lines, "ANTHROPIC_API_KEY=secret", "the command got the daemon's API key")
 	// The test's sandbox wrapper runs the command as its own launcher, so
 	// the command sees what the launcher is asked.
 	quiet := sandbox.QuietEnv + "=1"
@@ -243,7 +251,7 @@ func TestNodeCommandRunnerStopsProcessGroup(t *testing.T) {
 	}
 	assert.Less(t, time.Since(start), r.grace+time.Second)
 	assert.Equal(t, -1, got.code)
-	require.ErrorIs(t, got.err, context.Canceled)
+	require.NoError(t, got.err)
 	assert.Eventually(t, func() bool { return processGone(child) }, time.Second, 5*time.Millisecond, "the background child outlived the command")
 }
 
@@ -380,7 +388,7 @@ func TestNodeCommandRunnerStopsDespiteEscapedDescendant(t *testing.T) {
 	cancel()
 	got := awaitRun(t, done, r.grace+time.Second)
 	assert.Equal(t, -1, got.code)
-	require.ErrorIs(t, got.err, context.Canceled)
+	require.NoError(t, got.err)
 }
 
 // failingWriter accepts its first write and fails every later one.
@@ -410,8 +418,23 @@ func TestNodeCommandRunnerSurvivesFailingWriter(t *testing.T) {
 }
 
 func TestNodeCommandEnvironment(t *testing.T) {
-	got := nodeCommandEnvironment([]string{"PATH=/bin", "TAU_COORD_TOKEN=t", "SSH_CONNECTION=1 2 3 4", "PWD=/daemon", "PWDX=kept", "MY_TAU_X=kept", "HOME=/home/u"})
-	assert.Equal(t, []string{"PATH=/bin", "PWDX=kept", "MY_TAU_X=kept", "HOME=/home/u"}, got)
+	got := nodeCommandEnvironment([]string{
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"XAUTHORITY=/home/u/.Xauthority",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"XDG_RUNTIME_DIR=/run/user/1000",
+		"ANTHROPIC_API_KEY=sk-secret",
+		"GITHUB_TOKEN=ghp-secret",
+		"TAU_X=1",
+		"SSH_AUTH_SOCK=/run/agent.sock",
+		"LC_ALL=C.UTF-8",
+		"PATH=/usr/bin:/bin",
+	})
+	assert.Equal(t, []string{"LC_ALL=C.UTF-8", "PATH=/usr/bin:/bin"}, got)
+
+	allowed := []string{"PATH=/bin", "HOME=/home/u", "USER=u", "LOGNAME=u", "SHELL=/bin/sh", "LANG=C", "LANGUAGE=en", "TERM=xterm", "TZ=UTC", "LC_TIME=C"}
+	assert.Equal(t, allowed, nodeCommandEnvironment(append(slices.Clone(allowed), "PWD=/daemon", "MY_PATH=/x")))
 }
 
 func TestNodeCommandRunnerStopsGroupAfterLeaderExits(t *testing.T) {
@@ -429,7 +452,7 @@ func TestNodeCommandRunnerStopsGroupAfterLeaderExits(t *testing.T) {
 	cancel()
 	got := awaitRun(t, done, r.grace+time.Second)
 	assert.Equal(t, -1, got.code)
-	require.ErrorIs(t, got.err, context.Canceled)
+	require.NoError(t, got.err)
 	assert.True(t, processGone(child), "the child outlived the command")
 }
 
@@ -450,12 +473,40 @@ func TestNodeCommandRunnerGivesDescendantsTheGrace(t *testing.T) {
 	start := time.Now()
 	got := awaitRun(t, done, r.grace+time.Second)
 	elapsed := time.Since(start)
-	require.ErrorIs(t, got.err, context.Canceled)
+	assert.Equal(t, -1, got.code)
+	require.NoError(t, got.err)
 	data, err := os.ReadFile(filepath.Join(mirror, "cleaned"))
 	require.NoError(t, err, "the child wasn't given the time to clean up")
 	assert.Equal(t, "done\n", string(data))
 	assert.Less(t, elapsed, r.grace, "the runner waited out the grace period after the group was gone")
 	assert.True(t, processGone(child))
+}
+
+func TestNodeCommandRunnerReportsFailedCleanup(t *testing.T) {
+	r, _, mirror, _ := testNodeRunner(t)
+	r.grace = 50 * time.Millisecond
+	r.reap = 50 * time.Millisecond
+	// The group is reported as never emptying. Only SIGKILL reaches it, so
+	// the command's leader is still reaped and run can return.
+	r.signalGroup = func(group int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			return signalProcessGroup(group, sig)
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout lockedBuffer
+	done := startRun(ctx, r, mirror, "echo $$; exec sleep 30", &stdout, io.Discard)
+	leader := readPID(t, &stdout)
+	killLeftover(t, leader)
+
+	cancel()
+	got := awaitRun(t, done, time.Second)
+	assert.Equal(t, -1, got.code)
+	require.ErrorIs(t, got.err, errProcessesRemain)
+	assert.ErrorContains(t, got.err, "command stopped, but its cleanup failed")
+	assert.True(t, processGone(leader), "the command outlived SIGKILL")
 }
 
 func TestStopProcessGroup(t *testing.T) {
@@ -783,25 +834,8 @@ func TestNodeRunReportLines(t *testing.T) {
 	assert.Equal(t, "n64: ended by a signal after 1.0s", nodeRunEndLine("n64", 0, coord.CommandOutcome{ExitCode: -1, DurationMS: 1000}))
 	assert.Equal(t, "n64: timed out after 5m0s and was stopped", nodeRunEndLine("n64", 5*time.Minute, coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptTimeout}))
 	assert.Equal(t, "n64: cancelled and stopped", nodeRunEndLine("n64", 0, coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptCancelled}))
-	assert.Equal(t, "n64: the link was lost; the command was stopped there and its exit status is unknown",
+	assert.Equal(t, "n64: the link was lost; the node stops the command when it notices, and its exit status is unknown",
 		nodeRunEndLine("n64", 0, coord.CommandOutcome{ExitCode: -1, Interrupted: coord.InterruptLinkLost}))
-
-	outcome := coord.CommandOutcome{Files: []coord.CommandFile{
-		{Path: "out/report.html", Size: 12_300},
-		{Path: "missing.txt", Error: "no such file"},
-		{Path: "big.bin", Size: 10},
-		{Path: "lost.txt", Size: 5},
-		{Path: "bad\x1b.txt", Error: "refused\x1b[2J"},
-	}}
-	failed := map[string]error{"big.bin": errors.New("result file big.bin is larger than 16 MiB")}
-	assert.Equal(t, []string{
-		"Saved out/report.html (12.3 kB)",
-		"Result file missing.txt: no such file",
-		"Result file big.bin: couldn't be saved here: result file big.bin is larger than 16 MiB",
-		"Result file lost.txt: couldn't be saved here: it never arrived",
-		"Result file bad?.txt: refused?[2J",
-	}, nodeRunFileLines(outcome, []string{"out/report.html", "big.bin"}, failed))
-	assert.Empty(t, nodeRunFileLines(coord.CommandOutcome{}, nil, nil))
 
 	assert.False(t, syncSavedNodeChanges(nil))
 	assert.False(t, syncSavedNodeChanges(&coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/p", Files: 3}}}))
@@ -810,20 +844,180 @@ func TestNodeRunReportLines(t *testing.T) {
 	}
 }
 
-func TestResultSinkKeepsOtherFiles(t *testing.T) {
-	dir := t.TempDir()
-	files, err := coord.NewResultFiles(dir, []string{"a.txt", "b/c.txt"})
-	require.NoError(t, err)
-	sink := &resultSink{files: files, failed: make(map[string]error)}
-	sink.write("a.txt", []byte("one"))
-	sink.write("unexpected.txt", []byte("x"))
-	sink.write("b/c.txt", []byte("two"))
-	require.NoError(t, files.Close())
+func TestNodeRunFileLines(t *testing.T) {
+	// What coord.ResultFiles.Commit returns: a file it moved into place, one
+	// the node reported an error for, and one that arrived short.
+	committed := []coord.CommandFile{
+		{Path: "out/report.html", Size: 12_300},
+		{Path: "missing.txt", Error: "no such file"},
+		{Path: "part.bin", Error: "arrived incomplete: 10 of 4000 bytes"},
+		{Path: "bad\x1b.txt", Error: "refused\x1b[2J"},
+	}
+	assert.Equal(t, []string{
+		"Saved out/report.html (12.3 kB)",
+		"Result file missing.txt: no such file",
+		"Result file part.bin: arrived incomplete: 10 of 4000 bytes",
+		"Result file bad?.txt: refused?[2J",
+	}, nodeRunFileLines(committed))
+	assert.Empty(t, nodeRunFileLines(nil))
+}
 
-	assert.Equal(t, []string{"a.txt", "b/c.txt"}, files.Saved())
-	require.Contains(t, sink.failed, "unexpected.txt")
-	assert.NotContains(t, sink.failed, "a.txt")
-	data, err := os.ReadFile(filepath.Join(dir, "b", "c.txt"))
+func TestNodeRunReportsOutputItCouldNotWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		outcome  coord.CommandOutcome
+		wantCode int
+	}{
+		{"a command that succeeded fails", coord.CommandOutcome{ExitCode: 0}, ExitSubsystemError},
+		{"a command that failed keeps its status", coord.CommandOutcome{ExitCode: 3}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				stdout failingWriter
+				stderr bytes.Buffer
+			)
+			out := &nodeRunOutput{stdout: &stdout, stderr: &stderr}
+			h := nodeRunHandler("n64", out)
+			h.Stdout([]byte("first\n"))
+			h.Stdout([]byte("second\n"))
+			h.Stdout([]byte("third\n"))
+			h.Stderr([]byte("err\n"))
+			assert.Equal(t, 2, stdout.writes, "output was still written to a stream that failed")
+
+			code := nodeRunReport(&stderr, "n64", 0, tc.outcome, nil, out)
+
+			assert.Equal(t, tc.wantCode, code)
+			lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+			require.Len(t, lines, 3)
+			assert.Equal(t, "err", lines[0])
+			assert.Equal(t, nodeRunEndLine("n64", 0, tc.outcome), lines[1])
+			assert.Equal(t, "couldn't write the command's output here: the reader is gone", lines[2])
+		})
+	}
+
+	var stdout, stderr bytes.Buffer
+	out := &nodeRunOutput{stdout: &stdout, stderr: &stderr}
+	nodeRunHandler("n64", out).Stdout([]byte("fine\n"))
+	assert.Zero(t, nodeRunReport(&stderr, "n64", 0, coord.CommandOutcome{}, nil, out))
+	assert.NotContains(t, stderr.String(), "couldn't write")
+}
+
+func TestKeepExitStatus(t *testing.T) {
+	closeErr := errors.New("close result files: disk gone")
+
+	var stderr bytes.Buffer
+	err := keepExitStatus(cli.Exit("", 3), closeErr, &stderr)
+	coder, ok := errors.AsType[cli.ExitCoder](err)
+	require.True(t, ok, "error %v has no exit status", err)
+	assert.Equal(t, 3, coder.ExitCode(), "the command's exit status was lost")
+	assert.Equal(t, "close result files: disk gone\n", stderr.String())
+
+	stderr.Reset()
+	err = keepExitStatus(nil, closeErr, &stderr)
+	coder, ok = errors.AsType[cli.ExitCoder](err)
+	require.True(t, ok, "error %v has no exit status", err)
+	assert.Equal(t, ExitSubsystemError, coder.ExitCode())
+	assert.Equal(t, "close result files: disk gone\n", stderr.String())
+
+	stderr.Reset()
+	want := cli.Exit("", 7)
+	assert.Equal(t, want, keepExitStatus(want, nil, &stderr))
+	assert.Nil(t, keepExitStatus(nil, nil, &stderr))
+	assert.Empty(t, stderr.String())
+}
+
+func TestNodeRunArgsStart(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"tau"}, 1},
+		{[]string{"tau", "node", "run"}, 3},
+		{[]string{"tau", "node", "run", "n64", "mytool", "--config-dir", "/x"}, 3},
+		{[]string{"tau", "--config-dir", "/c", "node", "run", "n64", "ls"}, 5},
+		{[]string{"tau", "node", "sync", "n64"}, 4},
+		{[]string{"tau", "--", "node", "run", "n64"}, 5},
+		{[]string{"tau", "run", "node"}, 3},
+	} {
+		assert.Equal(t, tc.want, nodeRunArgsStart(tc.args), "%q", tc.args)
+	}
+}
+
+// heldMirrorLocks returns, for each sync lock file under stateDir, whether
+// something else holds it now: whether an exclusive lock on it fails.
+func heldMirrorLocks(t *testing.T, stateDir string) map[string]bool {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(stateDir, "*.lock"))
 	require.NoError(t, err)
-	assert.Equal(t, "two", string(data))
+	held := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		lock := flock.New(path)
+		locked, err := lock.TryLock()
+		require.NoError(t, err)
+		held[filepath.Base(path)] = !locked
+		require.NoError(t, lock.Close())
+	}
+	return held
+}
+
+func TestNodeCommandRunnerLeaseRefusesUnsyncedDirectories(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(mirror, link))
+	before := heldMirrorLocks(t, r.stateDir)
+	require.NotEmpty(t, before)
+
+	for _, dir := range []string{plain, link, filepath.Join(base, "missing")} {
+		release, err := r.lease(t.Context(), dir)
+		assert.Nil(t, release)
+		e, ok := errors.AsType[*coord.Error](err)
+		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
+		assert.Equal(t, coord.CodeNotFound, e.Code)
+		assert.Equal(t, dir+" isn't a directory Tau synced to this node; sync the project first", e.Message)
+		assert.Equal(t, before, heldMirrorLocks(t, r.stateDir), "%s: a refused directory took a lock", dir)
+	}
+}
+
+func TestNodeCommandRunnerLeaseRefusesWithoutSandbox(t *testing.T) {
+	r, _, mirror, _ := testNodeRunner(t)
+	r.sandbox = &sandboxCheck{probe: func(context.Context) bool { return false }, now: time.Now}
+	before := heldMirrorLocks(t, r.stateDir)
+
+	release, err := r.lease(t.Context(), mirror)
+
+	assert.Nil(t, release)
+	e, ok := errors.AsType[*coord.Error](err)
+	require.True(t, ok, "error %v isn't a coordinator error", err)
+	assert.Equal(t, coord.CodeUnavailable, e.Code)
+	assert.Equal(t, "the sandbox isn't usable on this node, and commands from other machines run only inside it", e.Message)
+	assert.Equal(t, before, heldMirrorLocks(t, r.stateDir), "a refused command took a lock")
+
+	r.sandbox = nil
+	_, err = r.lease(t.Context(), mirror)
+	e, ok = errors.AsType[*coord.Error](err)
+	require.True(t, ok, "error %v isn't a coordinator error", err)
+	assert.Equal(t, coord.CodeUnavailable, e.Code, "a runner without a sandbox check accepted a command")
+}
+
+func TestNodeCommandRunnerLeaseHoldsProjectAndGrantedRoots(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, r.stateDir, lib)
+	require.NoError(t, writeGrants(r.policyDir, mirror, []string{lib}))
+	free := heldMirrorLocks(t, r.stateDir)
+	require.Len(t, free, 2, "the project and its extra root each have a lock")
+	for name, held := range free {
+		require.False(t, held, "%s is held before the lease", name)
+	}
+
+	release, err := r.lease(t.Context(), mirror)
+	require.NoError(t, err)
+
+	for name, held := range heldMirrorLocks(t, r.stateDir) {
+		assert.True(t, held, "%s could be synced during the lease", name)
+	}
+	release()
+	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
 }

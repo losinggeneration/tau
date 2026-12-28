@@ -87,13 +87,14 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	}
 	// Keep recovery state outside the socket's volatile runtime directory.
 	receiptDir := filepath.Join(cfgDir, fmt.Sprintf("coordinator-%x.workers", sha256.Sum256([]byte(path))))
+	sandboxUsable := newSandboxCheck()
 	opts := []coord.RecoverableOption{
 		coord.WithSessionDirectory(sessionDirectory),
 		coord.WithSessionLocator(func(ctx context.Context, ref, hint string) (string, string, error) {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
 		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
-		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: newSandboxCheck()}.node),
+		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: sandboxUsable}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
 	}
 	// A daemon inside a sandbox can't run ssh for the sync or reach the
@@ -107,13 +108,14 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		}
 	}
 	// Other machines' commands only ever run in the sandbox, so a daemon
-	// that doesn't sandbox its workers doesn't offer them.
-	if sandboxWorker != nil {
-		runner, err := newNodeCommandRunner(path)
+	// that doesn't sandbox its workers doesn't offer them, and neither does
+	// one where the default launcher doesn't sandbox.
+	if sandboxWorker != nil && runtime.GOOS == "linux" {
+		runner, err := newNodeCommandRunner(path, sandboxUsable)
 		if err != nil {
 			slog.Warn("commands from other machines disabled", "error", err)
 		} else {
-			opts = append(opts, coord.WithNodeCommands(runner.run))
+			opts = append(opts, coord.WithNodeCommands(runner.lease, runner.run))
 		}
 	}
 	if !cmd.Bool("restore-instances") {
@@ -268,8 +270,11 @@ func (l localNodeInfo) node() coord.Node {
 const (
 	// sandboxCheckTTL is how long a sandbox probe's answer is reused. Node
 	// status is asked for every few seconds.
-	sandboxCheckTTL     = time.Minute
-	sandboxProbeTimeout = 5 * time.Second
+	sandboxCheckTTL = time.Minute
+	// sandboxProbeTimeout stays below the wait of `tau node status`, since
+	// status callers wait for the probe. Bubblewrap answers in milliseconds
+	// when it works.
+	sandboxProbeTimeout = 2 * time.Second
 )
 
 // sandboxCheck caches whether the sandbox works on this machine.

@@ -213,10 +213,21 @@ tau node run --result out/report.html build -- go test -run 'A|B' ./...
 The sync is the same as `tau node sync`; `--no-sync` skips it and runs
 against what the node already has. The command always runs inside the
 node's sandbox, which gets the project, its git directories, and the extra
-roots synced with it, but none of Tau's own configuration. `--result` copies
-a file back to the same path here when the command ends, and `--timeout`
-stops the command after a duration such as `10m`. The exit status is the
-command's own.
+roots synced with it, but none of Tau's own configuration. A node takes
+commands from other machines only on Linux with a working bubblewrap, and
+while a command runs there, no sync changes its directory or extra roots.
+
+The command gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
+`LANGUAGE`, `TERM`, `TZ`, and the `LC_*` variables from the node's daemon,
+so API keys, tokens, and the display stay out of reach. A command that needs
+another variable sets it itself, as in
+`tau node run build 'GOFLAGS=-v go test ./...'`.
+
+`--result` copies a file back to the same path here when the command ends,
+only once it has arrived whole, and `--timeout` stops the command after a
+duration such as `10m`. The exit status is the command's own. If the link to
+the node is lost, the node stops the command when it notices, within about
+a minute, and the exit status is unknown.
 
 Tau's flags go before the node or right after it, so
 `tau node run build --no-sync go test -v ./...` skips the sync and runs
@@ -236,7 +247,8 @@ tau node set build --agent-commands on
 Agents on this machine then get a tool that runs commands on `build` against
 their own project. Like the node list, the setting lives outside the
 sandbox, so an agent can't turn it on. `--max-commands N` lets this machine
-run up to 8 commands on the node at once; the rest wait their turn.
+run up to 4 commands on the node at once, the most a node runs; the rest
+wait their turn.
 
 ## Packages
 
