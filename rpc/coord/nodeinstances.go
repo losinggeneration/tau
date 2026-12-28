@@ -133,7 +133,8 @@ func nodeUnreachable(name string) *Error {
 }
 
 // nodeMovedAfterStart refuses a retry of a lost start once the node's
-// endpoint changed after the start was relayed.
+// endpoint differs from the one the start was relayed over, also when the
+// node was removed and added again under the same name.
 func nodeMovedAfterStart(name string) *Error {
 	return &Error{Code: CodeOutcomeUnknown, Message: boundedText(fmt.Sprintf(
 		"node %s was reconfigured after this start was sent to it; whether an instance started on the earlier machine is unknown, so start again as a new request", name))}
@@ -262,9 +263,12 @@ func (co *coordinator) forgetNode(name string) {
 	co.forgetNodeLocked(name)
 }
 
+// forgetNodeLocked forgets the instances and generation of a node that is
+// no longer configured. Its lost starts are kept: each records the link it
+// went over, so a retry after the node is added again elsewhere is still
+// refused, and maxLostStarts bounds them.
 func (co *coordinator) forgetNodeLocked(name string) {
 	delete(co.nodeGenerations, name)
-	co.lostStarts = slices.DeleteFunc(co.lostStarts, func(l lostStart) bool { return l.node == name })
 	gone := &Error{Code: CodeNotFound, Message: fmt.Sprintf("node %s is no longer configured", name)}
 	for id, ri := range co.remotes {
 		if ri.node == name {

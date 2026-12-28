@@ -2086,6 +2086,94 @@ func TestNodeStartRetryRefusedOnceTheNodeMoved(t *testing.T) {
 	wantNothingHeld(t, origin)
 }
 
+// removeN64 removes n64 from r's configuration and returns once origin
+// forgot the node.
+func removeN64(t *testing.T, r *nodeRig, origin *coordinator) {
+	t.Helper()
+	r.config.mu.Lock()
+	r.config.peers = nil
+	r.config.mu.Unlock()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		origin.mu.Lock()
+		_, known := origin.nodeGenerations["n64"]
+		origin.mu.Unlock()
+		if !known {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("origin never forgot the removed node")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// readdN64 configures n64 again as p and returns the node's link once
+// origin applied its listing.
+func readdN64(t *testing.T, r *nodeRig, n *scriptNode, origin *coordinator, p Peer) *scriptLink {
+	t.Helper()
+	r.config.mu.Lock()
+	r.config.peers = []Peer{p}
+	r.config.mu.Unlock()
+	s := n.next(t)
+	s.list(t)
+	awaitListing(t, origin)
+	return s
+}
+
+func TestNodeStartRetryRefusedOnceTheNodeIsAddedAgainElsewhere(t *testing.T) {
+	n := newScriptNode("first", nodeStartOps...)
+	r, s, syncs, c, origin := startableOrigin(t, n)
+	launchID := newLaunchID()
+	mustSend(t, c, nodeStart("start", launchID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	s.expect(t, TypeStartInstance)
+	removeN64(t, r, origin)
+	wantError(t, readFrame(t, c), "start", CodeOutcomeUnknown)
+	readdN64(t, r, n, origin, Peer{Name: "n64", Destination: "n64.elsewhere"})
+
+	moved := nodeMovedAfterStart("n64").Message
+	wantMessage(t, request(t, c, nodeStart("retry", launchID, "/work/a")), "retry", CodeOutcomeUnknown, moved)
+	noCalls(t, syncs)
+	if relayed := r.count(TypeStartInstance); relayed != 1 {
+		t.Fatalf("origin relayed %d starts, want only the first", relayed)
+	}
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeStartRetryAfterTheNodeIsAddedAgainUnchanged(t *testing.T) {
+	n := newScriptNode("first", nodeStartOps...)
+	r, s, syncs, c, origin := startableOrigin(t, n)
+	configured, err := r.config.list()
+	if err != nil || len(configured) != 1 {
+		t.Fatalf("configured nodes = %+v, %v; want n64 alone", configured, err)
+	}
+	launchID := newLaunchID()
+	mustSend(t, c, nodeStart("start", launchID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	s.expect(t, TypeStartInstance)
+	removeN64(t, r, origin)
+	wantError(t, readFrame(t, c), "start", CodeOutcomeUnknown)
+	s = readdN64(t, r, n, origin, configured[0])
+
+	// A push would block on the fake sync, so a retry that pushed would
+	// never be relayed.
+	mustSend(t, c, nodeStart("retry", launchID, "/work/a"))
+	retry := s.expect(t, TypeStartInstance)
+	if retry.RequestID != launchID || retry.CWD != "/work/a" {
+		t.Fatalf("relayed retry = %+v, want /work/a under %s", retry, launchID)
+	}
+	noCalls(t, syncs)
+	inst := Instance{ID: "started", SessionID: "started-session", CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, retry, inst)
+	got := readFrame(t, c)
+	wantStarted(t, got, "retry", inst)
+	if got.Sync != nil {
+		t.Fatalf("retry reports sync %+v", got.Sync)
+	}
+	wantNothingHeld(t, origin)
+}
+
 func TestNodeStartRetryAnsweredInconclusivelyStaysLost(t *testing.T) {
 	n := newScriptNode("first", nodeStartOps...)
 	r, s, syncs, c, origin := startableOrigin(t, n)
@@ -2140,8 +2228,13 @@ func TestLostStartsAreBounded(t *testing.T) {
 	if co.startLost("n64", "launch-0") || co.startLost("n64", "launch-1") || !co.startLost("n64", newest) || !co.startLost("pi", "launch-pi") || co.startLost("pi", newest) {
 		t.Fatalf("lost starts = %+v, want the newest %d", co.lostStarts, maxLostStarts)
 	}
+	kept := slices.Clone(co.lostStarts)
 	co.forgetNodeLocked("n64")
-	if want := []lostStart{{node: "pi", launchID: "launch-pi", peer: Peer{Name: "pi"}}}; !slices.Equal(co.lostStarts, want) {
-		t.Fatalf("lost starts after forgetting n64 = %+v, want %+v", co.lostStarts, want)
+	if !slices.Equal(co.lostStarts, kept) {
+		t.Fatalf("lost starts after forgetting n64 = %+v, want %+v kept", co.lostStarts, kept)
+	}
+	co.rememberLostStart(Peer{Name: "n64"}, "launch-later")
+	if len(co.lostStarts) != maxLostStarts || !co.startLost("n64", "launch-later") || co.startLost("n64", "launch-2") {
+		t.Fatalf("lost starts = %+v, want the newest %d", co.lostStarts, maxLostStarts)
 	}
 }

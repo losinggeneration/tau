@@ -175,7 +175,8 @@ type coordinator struct {
 	nodeGenerations map[string]string
 	// lostStarts holds, oldest first, the starts relayed to a node whose link
 	// was lost before the node answered. A retry of one is relayed without a
-	// push, for the node to reconcile against its receipt.
+	// push, for the node to reconcile against its receipt, or refused once
+	// the node's name leads to another link. They outlive the node's removal.
 	lostStarts []lostStart
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
