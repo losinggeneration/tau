@@ -185,7 +185,7 @@ func (b *CoordinatedBridge) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	guard := b.guard(token)
 	dialCtx, cancel := context.WithTimeout(b.ctx, coordBridgeIOTimeout)
-	link, welcome, err := b.dial(dialCtx, b.socket, coord.Frame{Role: coord.RoleClient, Operations: []string{coord.OperationInstanceNodes}})
+	link, welcome, err := b.dial(dialCtx, b.socket, coord.Frame{Role: coord.RoleClient, Operations: []string{coord.OperationInstanceNodes, coord.OperationNodeStart}})
 	cancel()
 	if err != nil {
 		http.Error(w, "coordinator unavailable", http.StatusServiceUnavailable)
@@ -335,6 +335,9 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	}
 	if in.Type != coord.TypeStartInstance && (in.NoSync || in.Trust != "") {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "no_sync and trust apply only to start_instance"}
+	}
+	if in.Trust != "" && in.Trust != coord.TrustYes && in.Trust != coord.TrustNo {
+		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "trust must be yes or no"}
 	}
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {

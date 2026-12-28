@@ -2120,8 +2120,10 @@ func TestRunCommandSkipsNilHandlers(t *testing.T) {
 
 func TestHelloAsksForNodeInstances(t *testing.T) {
 	_, _, hello := fakeCoordinator(t, coordinatedEventBuffer)
-	if !slices.Contains(hello.Operations, coord.OperationInstanceNodes) {
-		t.Fatalf("hello operations = %q, want %q", hello.Operations, coord.OperationInstanceNodes)
+	for _, op := range []string{coord.OperationInstanceNodes, coord.OperationNodeStart} {
+		if !slices.Contains(hello.Operations, op) {
+			t.Fatalf("hello operations = %q, want %q", hello.Operations, op)
+		}
 	}
 }
 

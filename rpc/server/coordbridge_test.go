@@ -824,8 +824,8 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 	conn := h.dial(t, websocket.DefaultDialer, http.Header{"Authorization": {"Bearer " + h.static}})
 	select {
 	case hello := <-hellos:
-		if hello.Role != coord.RoleClient || !slices.Contains(hello.Operations, coord.OperationInstanceNodes) {
-			t.Fatalf("bridge hello = %+v, want a client asking for %s", hello, coord.OperationInstanceNodes)
+		if hello.Role != coord.RoleClient || !slices.Contains(hello.Operations, coord.OperationInstanceNodes) || !slices.Contains(hello.Operations, coord.OperationNodeStart) {
+			t.Fatalf("bridge hello = %+v, want a client asking for %s and %s", hello, coord.OperationInstanceNodes, coord.OperationNodeStart)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not dial the coordinator")
@@ -867,6 +867,12 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 	relaySend(t, conn, `{"type":"start_instance","id":"long-trust","cwd":"/work/a","node":"n64","trust":"`+strings.Repeat("y", maxBrowserIDBytes+1)+`"}`)
 	if obj, _ := relayRead(t, conn); obj["error"] == nil {
 		t.Fatalf("oversized trust = %v, want rejection", obj)
+	}
+
+	relaySend(t, conn, `{"type":"start_instance","id":"bad-trust","node":"n64","cwd":"/work/a","trust":"maybe"}`)
+	refused = relayResponse(t, conn, "bad-trust")
+	if e, _ := refused["error"].(map[string]any); e["code"] != coord.CodeInvalidFrame || e["message"] != "trust must be yes or no" {
+		t.Fatalf("start_instance with trust maybe = %v, want %s refusal", refused, coord.CodeInvalidFrame)
 	}
 
 	// None of the refused frames reached the coordinator, so this is next.

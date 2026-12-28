@@ -231,7 +231,7 @@ func dialCoordinated(ctx context.Context, path string, eventBuffer int, opts ...
 		Version:    coord.Version,
 		Role:       coord.RoleClient,
 		ClientID:   clientID,
-		Operations: []string{coord.OperationInstancePrompts, coord.OperationInstanceNames, coord.OperationInstanceBuild, coord.OperationInstanceReplacement, coord.OperationInstanceRename, coord.OperationInstanceNodes},
+		Operations: []string{coord.OperationInstancePrompts, coord.OperationInstanceNames, coord.OperationInstanceBuild, coord.OperationInstanceReplacement, coord.OperationInstanceRename, coord.OperationInstanceNodes, coord.OperationNodeStart},
 	})
 	if err != nil {
 		return nil, err
@@ -993,8 +993,9 @@ type NodeStarted struct {
 	// Sync reports the push that preceded the start. It is also set when
 	// the start failed after the push.
 	Sync *coord.SyncReport
-	// Joined reports that a sync was asked for and skipped because an
-	// instance on the node already uses the directory.
+	// Joined reports that a sync was asked for but nothing was pushed for
+	// this request: an instance on the node already works in the directory,
+	// or the request repeats a launch ID the node was already asked to start.
 	Joined bool
 }
 
