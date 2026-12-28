@@ -845,30 +845,53 @@ func TestPushWaitsForMirrorLock(t *testing.T) {
 	assert.Equal(t, "hello\n", readFile(t, target, "README.md"))
 }
 
+// serveWaitingPush sends s a push of dir, lets it run for wait after s has
+// read the request, then cancels Serve's context and returns its error. A
+// push still waiting for the mirror's lock then fails with an error naming
+// the lock.
+func serveWaitingPush(t *testing.T, s *Server, dir string, wait time.Duration) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	in, origin := io.Pipe()
+	t.Cleanup(func() { assert.NoError(t, origin.Close()) })
+	served := make(chan error, 1)
+	go func() {
+		err := s.Serve(ctx, in, io.Discard)
+		served <- errors.Join(err, in.Close())
+	}()
+	for _, msg := range []any{hello{TauSync: protocolVersion}, request{Op: opPush, Dir: dir, Snapshot: strings.Repeat("0", 40)}} {
+		line, err := encodeLine(msg)
+		require.NoError(t, err)
+		// A write to the pipe returns only once Serve has read all of it.
+		_, err = origin.Write(line)
+		require.NoError(t, err)
+	}
+	time.Sleep(wait)
+	cancel()
+	require.NoError(t, origin.Close())
+	return <-served
+}
+
 func TestPushWaitsWhileMirrorIsHeld(t *testing.T) {
 	h := newHarness(t)
 	src := newOriginRepo(t)
 	target := newTarget(t)
 	root := Root{Dir: src, Target: target}
 	h.mustPush(root)
+	dir := realTarget(t, target)
 	release, err := HoldMirrors(t.Context(), h.server.StateDir, target)
 	require.NoError(t, err)
+	released := sync.OnceValue(release)
+	t.Cleanup(func() { assert.NoError(t, released()) })
+
+	err = serveWaitingPush(t, h.server, dir, 100*time.Millisecond)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "lock "+h.server.lockPath(dir), "the push wasn't waiting for the mirror's lock")
+	require.NoError(t, released())
 	writeFile(t, src, "README.md", "changed\n")
-	pushed := make(chan pushOutcome, 1)
-	go func() { pushed <- h.push(t.Context(), root) }()
-
-	select {
-	case out := <-pushed:
-		require.NoError(t, release())
-		t.Fatalf("the push finished while the mirror was held: %v, %v", out.err, out.serveErr)
-	case <-time.After(100 * time.Millisecond):
-	}
-	assert.Equal(t, "hello\n", readFile(t, target, "README.md"))
-	require.NoError(t, release())
-
-	out := <-pushed
-	require.NoError(t, out.err)
-	require.NoError(t, out.serveErr)
+	h.mustPush(root)
 	assert.Equal(t, "changed\n", readFile(t, target, "README.md"))
 }
 
@@ -942,20 +965,18 @@ func TestHoldingProjectAndRootBlocksPushOfEither(t *testing.T) {
 	h.mustPush(Root{Dir: project, Target: projectTarget}, Root{Dir: lib, Target: libTarget})
 	release, err := HoldMirrors(t.Context(), h.server.StateDir, projectTarget, libTarget)
 	require.NoError(t, err)
+	released := sync.OnceValue(release)
+	t.Cleanup(func() { assert.NoError(t, released()) })
 
-	for _, root := range []Root{{Dir: project, Target: projectTarget}, {Dir: lib, Target: libTarget}} {
-		writeFile(t, root.Dir, "README.md", "changed\n")
-		serveCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		h.serveCtx = serveCtx
-		out := h.push(t.Context(), root)
-		cancel()
-		assert.ErrorIs(t, out.serveErr, context.DeadlineExceeded, root.Target)
-		require.Error(t, out.err, root.Target)
-		assert.Equal(t, "hello\n", readFile(t, root.Target, "README.md"), root.Target)
+	for _, target := range []string{projectTarget, libTarget} {
+		dir := realTarget(t, target)
+		err := serveWaitingPush(t, h.server, dir, 50*time.Millisecond)
+		require.ErrorIs(t, err, context.Canceled, target)
+		assert.ErrorContains(t, err, "lock "+h.server.lockPath(dir), "the push wasn't waiting for the mirror's lock")
 	}
-	h.serveCtx = nil
 
-	require.NoError(t, release())
+	require.NoError(t, released())
+	writeFile(t, lib, "README.md", "changed\n")
 	h.mustPush(Root{Dir: lib, Target: libTarget})
 	assert.Equal(t, "changed\n", readFile(t, libTarget, "README.md"))
 }
