@@ -75,13 +75,19 @@ declare -A seen=()
 # /usr/bin at /bin, and tools that find their files relative to themselves
 # (gcc looking in /bin/../libexec) would look in the wrong place. Recreate the
 # link instead and bind what it points to.
+#
+# A bind is kept as one line of tab-separated fields, so a path or a link
+# target with a tab or a line break in it would be read back as other binds.
 add() {
-	local mode="$1" path="$2"
+	local mode="$1" path="$2" target
 	[[ -e "$path" ]] || return 0
+	[[ "$path" != *[$'\t\n\r']* ]] || die "refusing to bind $(printf %q "$path"): its path holds a tab or a line break"
 	if [[ -L "$path" ]]; then
+		target="$(readlink "$path")"
+		[[ "$target" != *[$'\t\n\r']* ]] || die "refusing to bind $(printf %q "$path"): it links to $(printf %q "$target"), which holds a tab or a line break"
 		if [[ -z "${seen[link$'\t'$path]:-}" ]]; then
 			seen[link$'\t'$path]=1
-			binds+=(link$'\t'"$path"$'\t'"$(readlink "$path")")
+			binds+=(link$'\t'"$path"$'\t'"$target")
 		fi
 		add "$mode" "$(realpath "$path")"
 		return

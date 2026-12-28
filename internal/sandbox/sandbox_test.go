@@ -158,3 +158,20 @@ func TestCommand(t *testing.T) {
 		"--", "tau", "worker",
 	}, got, "a protected entry must follow its writable parent")
 }
+
+func TestDefaultScriptRefusesPathsThatSplitABind(t *testing.T) {
+	script := string(defaultScript)
+	add := strings.Index(script, "\nadd() {")
+	require.GreaterOrEqual(t, add, 0)
+	body := script[add:]
+	body = body[:strings.Index(body, "\n}\n")]
+	record := strings.Index(body, "binds+=(")
+	require.GreaterOrEqual(t, record, 0)
+	for _, checked := range []string{`"$path"`, `"$target"`} {
+		refusal := checked + ` != *[$'\t\n\r']* ]] || die `
+		at := strings.Index(body, refusal)
+		require.GreaterOrEqual(t, at, 0, "add no longer refuses a tab or a line break in %s", checked)
+		require.Less(t, at, record, "add records a bind before it checks %s", checked)
+	}
+	require.NotContains(t, body, `"$(readlink "$path")")`, "a link's target is recorded without the check")
+}
