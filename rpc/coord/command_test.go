@@ -64,8 +64,17 @@ func fakeCommands(calls chan<- *fakeCall) NodeCommandFunc {
 }
 
 // grantLease grants every lease at once.
-func grantLease(context.Context, string) (func(), error) {
-	return func() {}, nil
+func grantLease(context.Context, string) (NodeLease, error) {
+	return NodeLease{}, nil
+}
+
+// leaseUnder grants every lease at once with root as its Root, recording
+// each lease and release in events.
+func leaseUnder(root string, events *leaseLog) NodeLeaseFunc {
+	return func(context.Context, string) (NodeLease, error) {
+		events.add("lease")
+		return NodeLease{Root: root, Release: func() { events.add("release") }}, nil
+	}
 }
 
 // startNode runs a coordinator that runs commands for peers.
@@ -99,19 +108,19 @@ func (l *leaseLog) all() []string {
 // when it is set, and then refuses with refuse or grants a release that
 // records itself.
 func (l *leaseLog) lease(gate <-chan struct{}, refuse error) NodeLeaseFunc {
-	return func(ctx context.Context, _ string) (func(), error) {
+	return func(ctx context.Context, _ string) (NodeLease, error) {
 		l.add("lease")
 		if gate != nil {
 			select {
 			case <-gate:
 			case <-ctx.Done():
-				return nil, context.Cause(ctx)
+				return NodeLease{}, context.Cause(ctx)
 			}
 		}
 		if refuse != nil {
-			return nil, refuse
+			return NodeLease{}, refuse
 		}
-		return func() { l.add("release") }, nil
+		return NodeLease{Release: func() { l.add("release") }}, nil
 	}
 }
 
@@ -992,10 +1001,10 @@ func TestNodeCommandWaitsForLease(t *testing.T) {
 func TestNodeCommandLeaseGrantedAfterTimeout(t *testing.T) {
 	var events leaseLog
 	// The lease ignores its context's end and is granted only afterwards.
-	lease := func(ctx context.Context, _ string) (func(), error) {
+	lease := func(ctx context.Context, _ string) (NodeLease, error) {
 		events.add("lease")
 		<-ctx.Done()
-		return func() { events.add("release") }, nil
+		return NodeLease{Release: func() { events.add("release") }}, nil
 	}
 	h, calls := startLeasedNode(t, &events, lease)
 	writeTree(t, h.cwd, map[string][]byte{"report.txt": []byte("done")})
@@ -1242,21 +1251,121 @@ func TestNodeCommandResultTotalLimit(t *testing.T) {
 	}
 }
 
+// wantDirectoryRefusal fails unless reply refuses the command because its
+// directory couldn't be opened for its result files.
+func wantDirectoryRefusal(t *testing.T, updates []CommandUpdate, reply Frame, id string) {
+	t.Helper()
+	if len(updates) != 0 {
+		t.Fatalf("updates = %+v, want none", updates)
+	}
+	wantError(t, reply, id, CodeCommandFailed)
+	if !strings.HasPrefix(reply.Error.Message, "couldn't open the command's directory for its result files: ") || reply.Outcome != nil {
+		t.Fatalf("reply = %+v (error %v), want only the refusal", reply, reply.Error)
+	}
+}
+
 func TestNodeCommandResultsWithoutProjectDirectory(t *testing.T) {
-	h, calls := startNode(t)
+	var events leaseLog
+	h, calls := startLeasedNode(t, &events, events.lease(nil, nil))
 	p := dialPeer(t, h)
 	f := commandFrame("r", filepath.Join(h.cwd, "gone"), "make")
 	f.Run.Results = []string{"a.txt", "b.txt"}
-	p.start(calls, f).finish(0, nil)
+	p.send(f)
 	updates, reply := p.collect("r")
-	o := wantOutcome(t, reply, "r")
-	if len(updates) != 0 || len(o.Files) != 2 {
-		t.Fatalf("updates = %+v, files = %+v", updates, o.Files)
+	wantDirectoryRefusal(t, updates, reply, "r")
+	noFakeCalls(t, calls)
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events when the reply arrived = %q, want the lease released", got)
 	}
-	for i, file := range o.Files {
-		if file.Path != f.Run.Results[i] || file.Size != 0 || !strings.HasPrefix(file.Error, "unreadable: ") {
-			t.Fatalf("file %d = %+v, want it unreadable", i, file)
-		}
+}
+
+func TestNodeCommandReceivesTheLeaseRoot(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "project")
+	writeTree(t, dir, map[string][]byte{"report.txt": []byte("done")})
+	var events leaseLog
+	calls := make(chan *fakeCall, 1)
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(leaseUnder(root, &events), fakeCommands(calls)))
+	p := dialPeer(t, h)
+	f := commandFrame("r", dir, "make")
+	f.Run.Results = []string{"report.txt"}
+	call := p.start(calls, f)
+	if want := (NodeCommand{Directory: dir, Command: "make", Root: root}); call.cmd != want {
+		t.Fatalf("command = %+v, want %+v", call.cmd, want)
+	}
+	call.finish(0, nil)
+	updates, reply := p.collect("r")
+	if o := wantOutcome(t, reply, "r"); !reflect.DeepEqual(o.Files, []CommandFile{{Path: "report.txt", Size: 4}}) {
+		t.Fatalf("files = %+v", o.Files)
+	}
+	if _, data, _ := fileUpdates(t, updates); string(data["report.txt"]) != "done" {
+		t.Fatalf("file data = %q", data)
+	}
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events when the reply arrived = %q, want the lease released", got)
+	}
+}
+
+func TestNodeCommandResultsComeFromWhereItRan(t *testing.T) {
+	base := t.TempDir()
+	mirror, outside := filepath.Join(base, "mirror"), filepath.Join(base, "outside")
+	sub, moved := filepath.Join(mirror, "sub"), filepath.Join(mirror, "sub.old")
+	writeTree(t, base, map[string][]byte{
+		"mirror/sub/secret.txt": []byte("before the command"),
+		"outside/secret.txt":    []byte("outside the mirror"),
+	})
+	const written = "from the command"
+	var events leaseLog
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(leaseUnder(mirror, &events),
+		// The command moves its directory aside and leaves a link to outside
+		// the mirror in its place.
+		func(context.Context, NodeCommand, io.Writer, io.Writer) (int, error) {
+			if err := os.Rename(sub, moved); err != nil {
+				return 0, err
+			}
+			if err := os.Symlink(outside, sub); err != nil {
+				return 0, err
+			}
+			return 0, os.WriteFile(filepath.Join(moved, "secret.txt"), []byte(written), 0o644)
+		}))
+	p := dialPeer(t, h)
+	f := commandFrame("r", sub, "swap")
+	f.Run.Results = []string{"secret.txt"}
+	p.send(f)
+	updates, reply := p.collect("r")
+	if len(updates) == 0 || !reflect.DeepEqual(updates[0], CommandUpdate{Stage: CommandRunning}) {
+		t.Fatalf("updates = %+v, want running first", updates)
+	}
+	if o := wantOutcome(t, reply, "r"); !reflect.DeepEqual(o.Files, []CommandFile{{Path: "secret.txt", Size: int64(len(written))}}) {
+		t.Fatalf("files = %+v", o.Files)
+	}
+	if _, data, _ := fileUpdates(t, updates[1:]); string(data["secret.txt"]) != written {
+		t.Fatalf("secret.txt arrived as %q, want %q", data["secret.txt"], written)
+	}
+}
+
+func TestNodeCommandRefusedThroughALinkOutOfTheLeaseRoot(t *testing.T) {
+	base := t.TempDir()
+	mirror, outside := filepath.Join(base, "mirror"), filepath.Join(base, "outside")
+	writeTree(t, base, map[string][]byte{"outside/secret.txt": []byte("outside the mirror")})
+	if err := os.Mkdir(mirror, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(mirror, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	var events leaseLog
+	calls := make(chan *fakeCall, 1)
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(leaseUnder(mirror, &events), fakeCommands(calls)))
+	p := dialPeer(t, h)
+	f := commandFrame("r", filepath.Join(mirror, "sub"), "cat secret.txt")
+	f.Run.Results = []string{"secret.txt"}
+	p.send(f)
+	updates, reply := p.collect("r")
+	wantDirectoryRefusal(t, updates, reply, "r")
+	noFakeCalls(t, calls)
+	if got := events.all(); !slices.Equal(got, []string{"lease", "release"}) {
+		t.Fatalf("events when the reply arrived = %q, want the lease released", got)
 	}
 }
 

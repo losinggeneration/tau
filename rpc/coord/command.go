@@ -52,6 +52,8 @@ type NodeCommand struct {
 	// Merge gives the command one pipe for standard output and standard
 	// error, copied to stdout, so their order is kept.
 	Merge bool
+	// Root is the NodeLease.Root the command's lease returned.
+	Root string
 }
 
 // NodeCommandFunc runs cmd for another machine, inside the sandbox, with
@@ -67,12 +69,24 @@ type NodeCommand struct {
 // command_failed.
 type NodeCommandFunc func(ctx context.Context, cmd NodeCommand, stdout, stderr io.Writer) (exitCode int, err error)
 
+// NodeLease is what a NodeLeaseFunc holds for one command.
+type NodeLease struct {
+	// Root is the directory, the command's own or one above it, that the
+	// command's sandbox may write. Result files are opened through it, so a
+	// link the command leaves on the way to its directory can't lead them
+	// out. Empty means the command's own directory.
+	Root string
+	// Release ends the hold.
+	Release func()
+}
+
 // NodeLeaseFunc checks that dir may run commands for other machines and
-// keeps it from being synced until release is called. It waits while a sync
-// of dir is in progress, until ctx, which carries the command's timeout,
-// ends. To refuse with a specific code it
-// returns an *Error; any other error is reported as command_failed.
-type NodeLeaseFunc func(ctx context.Context, dir string) (release func(), err error)
+// keeps it from being synced until the lease's Release is called; a nil
+// Release has nothing to release. It waits while a sync of dir is in
+// progress, until ctx, which carries the command's timeout, ends. To refuse
+// with a specific code it returns an *Error; any other error is reported as
+// command_failed.
+type NodeLeaseFunc func(ctx context.Context, dir string) (NodeLease, error)
 
 // WithNodeCommands lets other machines' coordinators run commands here.
 // lease runs first, within the command's timeout, and is held until the
@@ -215,7 +229,10 @@ func (co *coordinator) runCommand(life context.Context, c *client, f Frame, cmd 
 // connection is gone and nothing can be reported. The lease is released
 // before it returns. The command's timeout starts before the lease is asked
 // for, so it covers the wait for a sync of the directory; output and result
-// files are still delivered after it.
+// files are still delivered after it. A command with result files runs only
+// once its directory is open through the lease's root, and the files are
+// read through that handle, which follows the directory if the command
+// renames it.
 func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandStream) (Frame, bool) {
 	reply := Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID}
 	var (
@@ -229,13 +246,13 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	}
 	defer stop()
 
-	release, err := co.nodeLease(run, f.CWD)
-	if err == nil && release == nil {
-		release = func() {}
+	lease, err := co.nodeLease(run, f.CWD)
+	if err == nil && lease.Release == nil {
+		lease.Release = func() {}
 	}
 	if reason, lost, ended := leaseWaitEnded(life, run, err); ended {
 		if err == nil {
-			release()
+			lease.Release()
 		}
 		reply.Outcome = &CommandOutcome{ExitCode: -1, Interrupted: reason}
 		return reply, lost
@@ -244,7 +261,21 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 		reply.Error = commandError(err)
 		return reply, false
 	}
-	defer release()
+	defer lease.Release()
+
+	var dir *os.Root
+	if len(f.Run.Results) > 0 {
+		dir, err = openCommandDir(lease.Root, f.CWD)
+		if err != nil {
+			reply.Error = &Error{Code: CodeCommandFailed, Message: boundedText("couldn't open the command's directory for its result files: " + err.Error())}
+			return reply, false
+		}
+		defer func() {
+			if err := dir.Close(); err != nil {
+				logf("close %s: %v", f.CWD, err)
+			}
+		}()
+	}
 
 	stopRunWake := s.wakeOn(run)
 	defer stopRunWake()
@@ -252,7 +283,8 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	res := nodeResult{err: s.update(life, CommandUpdate{Stage: CommandRunning})}
 	if res.err == nil {
 		start := time.Now()
-		res.code, res.err = co.nodeCommand(run, NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge}, s.writer(run, stdoutStream), s.writer(run, stderrStream))
+		cmd := NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Root: lease.Root}
+		res.code, res.err = co.nodeCommand(run, cmd, s.writer(run, stdoutStream), s.writer(run, stderrStream))
 		res.elapsed = time.Since(start)
 		if res.err != nil && run.Err() != nil {
 			// This is the only trace on the node of a command that may have
@@ -265,7 +297,32 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	if lost {
 		return Frame{}, true
 	}
-	return finishCommand(life, f, s, res), false
+	return finishCommand(life, f, s, dir, res), false
+}
+
+// openCommandDir opens dir through root, or opens dir itself when root is
+// empty. os.Root refuses a path that leaves it, so a link on the way from
+// root to dir can't lead elsewhere.
+func openCommandDir(root, dir string) (*os.Root, error) {
+	if root == "" || root == dir {
+		return os.OpenRoot(dir)
+	}
+	rel, err := filepath.Rel(root, dir)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("%s isn't inside %s", dir, root)
+	}
+	top, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := top.OpenRoot(rel)
+	if closeErr := top.Close(); closeErr != nil {
+		logf("close %s: %v", root, closeErr)
+	}
+	return sub, err
 }
 
 // leaseWaitEnded says whether the wait for the lease, which returned err,
@@ -308,9 +365,10 @@ func interruption(ctx context.Context) (reason string, lost bool) {
 }
 
 // finishCommand delivers what the command's writers still hold and its
-// result files, and returns its reply. A command that failed, interrupted or
-// not, gets its error as the reply and sends no result files.
-func finishCommand(life context.Context, f Frame, s *commandStream, res nodeResult) Frame {
+// result files, read through dir, and returns its reply. A command that
+// failed, interrupted or not, gets its error as the reply and sends no
+// result files.
+func finishCommand(life context.Context, f Frame, s *commandStream, dir *os.Root, res nodeResult) Frame {
 	reply := Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID}
 	drained := s.drain(life) == nil
 	if res.err != nil {
@@ -319,7 +377,7 @@ func finishCommand(life context.Context, f Frame, s *commandStream, res nodeResu
 	}
 	outcome := CommandOutcome{ExitCode: res.code, DurationMS: res.elapsed.Milliseconds(), Interrupted: res.interrupted}
 	if drained && res.interrupted != InterruptCancelled && len(f.Run.Results) > 0 {
-		outcome.Files = sendResults(life, s, f.CWD, f.Run.Results)
+		outcome.Files = sendResults(life, s, dir, f.Run.Results)
 	}
 	reply.Outcome = &outcome
 	return reply
@@ -515,22 +573,10 @@ func (w streamWriter) Write(p []byte) (int, error) {
 }
 
 // sendResults sends each result file in paths through s and reports what
-// became of it. Every lookup goes through the project directory's root, so
-// a symlink can't lead outside it.
-func sendResults(ctx context.Context, s *commandStream, dir string, paths []string) []CommandFile {
+// became of it. Every lookup goes through root, the command's directory
+// opened before the command ran, so a symlink can't lead outside it.
+func sendResults(ctx context.Context, s *commandStream, root *os.Root, paths []string) []CommandFile {
 	files := make([]CommandFile, 0, len(paths))
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		for _, p := range paths {
-			files = append(files, CommandFile{Path: p, Error: unreadable(err)})
-		}
-		return files
-	}
-	defer func() {
-		if err := root.Close(); err != nil {
-			logf("close %s: %v", dir, err)
-		}
-	}()
 	var total int64
 	for _, p := range paths {
 		if ctx.Err() != nil {
