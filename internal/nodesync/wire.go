@@ -23,6 +23,9 @@ const (
 	maxLineBytes    = 1 << 20
 	maxChunkBytes   = 64 << 10
 	maxMessageBytes = 1024
+	// maxDropped bounds the dropped snapshots one reply may list. A request
+	// makes at most one capture, so it normally drops one.
+	maxDropped = 16
 
 	opPush  = "push"
 	opGrant = "grant"
@@ -92,22 +95,51 @@ type request struct {
 	Exclude  string   `json:"exclude,omitzero"`
 	Have     []string `json:"have,omitzero"`
 	Roots    []string `json:"roots,omitzero"`
+	// Name is the captured snapshot a fetch asks for; empty means the
+	// newest.
+	Name string `json:"name,omitzero"`
 }
 
 type response struct {
-	Have     []string   `json:"have,omitzero"`
-	Need     bool       `json:"need,omitzero"`
-	Result   *result    `json:"result,omitzero"`
-	Snapshot string     `json:"snapshot,omitzero"`
-	Name     string     `json:"name,omitzero"`
-	None     bool       `json:"none,omitzero"`
-	Error    *wireError `json:"error,omitzero"`
+	Have     []string `json:"have,omitzero"`
+	Need     bool     `json:"need,omitzero"`
+	Result   *result  `json:"result,omitzero"`
+	Snapshot string   `json:"snapshot,omitzero"`
+	Name     string   `json:"name,omitzero"`
+	// Dropped, sent with a fetch's Snapshot, names the captured snapshots
+	// the fetch's capture deleted.
+	Dropped []string   `json:"dropped,omitzero"`
+	None    bool       `json:"none,omitzero"`
+	Error   *wireError `json:"error,omitzero"`
 }
 
 type result struct {
 	Unchanged bool     `json:"unchanged,omitzero"`
 	Captured  string   `json:"captured,omitzero"`
 	Dropped   []string `json:"dropped,omitzero"`
+	// Kept is the name under refs/tau/kept/ that a push wrote in the
+	// mirror's .git, if any.
+	Kept string `json:"kept,omitzero"`
+}
+
+// checkNames refuses a reply whose snapshot or kept-ref names sync wouldn't
+// create, or that lists more than maxDropped dropped snapshots. Empty names
+// are allowed.
+func checkNames(dropped []string, names ...string) error {
+	if len(dropped) > maxDropped {
+		return errorf(CodeFailed, "the target dropped more than %d captured snapshots at once", maxDropped)
+	}
+	for _, name := range names {
+		if name != "" && !capturePattern.MatchString(name) {
+			return errorf(CodeFailed, "the target sent an invalid snapshot name %q", clipMessage(name))
+		}
+	}
+	for _, name := range dropped {
+		if !capturePattern.MatchString(name) {
+			return errorf(CodeFailed, "the target sent an invalid snapshot name %q", clipMessage(name))
+		}
+	}
+	return nil
 }
 
 type wireError struct {

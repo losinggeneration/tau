@@ -4,8 +4,11 @@
 //
 // The origin builds a snapshot commit of the working tree in a private bare
 // store, without touching the project's index, refs, or objects, and sends it
-// as a git pack. The target applies the snapshot to a mirror repository,
-// first committing any changes it finds there as a captured snapshot. Both
+// as a git pack. The target keeps its own repository outside the synced
+// directory and applies the snapshot with that directory as the work tree,
+// first committing any changes it finds there as a captured snapshot. It
+// then writes the directory's .git as plain files, so that git works there
+// without sync ever trusting what a program in the directory wrote. Both
 // ends talk over one byte stream that the caller supplies; see Push, Fetch,
 // and Server.Serve.
 package nodesync
@@ -51,7 +54,9 @@ type gitRunner struct {
 }
 
 // projectGit runs git in a user's project. It keeps the user's global and
-// system configuration so that git sees what it normally would.
+// system configuration so that git sees what it normally would. Sync adds
+// GIT_DIR, GIT_COMMON_DIR, and GIT_WORK_TREE before it trusts the runner;
+// see openProject.
 func projectGit(dir string) *gitRunner {
 	return &gitRunner{dir: dir, args: baseGitArgs}
 }
@@ -68,12 +73,21 @@ func (g *gitRunner) with(env ...string) *gitRunner {
 	return &gitRunner{dir: g.dir, env: slices.Concat(g.env, env), args: g.args}
 }
 
+// withArgs returns a runner that also passes args, such as -c options,
+// before every command.
+func (g *gitRunner) withArgs(args ...string) *gitRunner {
+	return &gitRunner{dir: g.dir, env: g.env, args: slices.Concat(g.args, args)}
+}
+
 func (g *gitRunner) command(ctx context.Context, args []string) (*exec.Cmd, *tailBuffer) {
 	cmd := exec.CommandContext(ctx, "git", slices.Concat(g.args, args)...)
 	cmd.Dir = g.dir
 	inherited := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "GIT_") })
 	cmd.Env = slices.Concat(inherited,
-		[]string{"GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_LITERAL_PATHSPECS=1"},
+		[]string{
+			"GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_LITERAL_PATHSPECS=1",
+			"GIT_NO_REPLACE_OBJECTS=1",
+		},
 		g.env)
 	cmd.WaitDelay = gitWaitDelay
 	tail := &tailBuffer{}
@@ -258,17 +272,24 @@ func resolveCommit(ctx context.Context, g *gitRunner, rev string) (string, error
 	return out, nil
 }
 
-// currentBranch returns the short name of the branch HEAD points at, or ""
-// when HEAD is detached.
+// currentBranch returns the name of the branch HEAD points at, without
+// refs/heads/, or "" when HEAD is detached. A symbolic HEAD that points
+// outside refs/heads/ is an *Error with CodeUnsupportedProject.
 func currentBranch(ctx context.Context, g *gitRunner) (string, error) {
-	out, err := g.line(ctx, "symbolic-ref", "-q", "--short", "HEAD")
+	// --short would print heads/main when a tag is also called main.
+	out, err := g.line(ctx, "symbolic-ref", "-q", "HEAD")
 	if exitCode(err) == 1 {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return out, nil
+	branch, ok := strings.CutPrefix(out, "refs/heads/")
+	if !ok || branch == "" {
+		return "", errorf(CodeUnsupportedProject,
+			"HEAD points at %s, which isn't a branch; check out a branch or detach HEAD", clipMessage(out))
+	}
+	return branch, nil
 }
 
 // hasCommit reports whether the repository has the commit id. id must be a

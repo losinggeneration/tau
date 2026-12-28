@@ -111,6 +111,34 @@ func TestDecodeLineIsStrict(t *testing.T) {
 	assert.Error(t, decodeLine([]byte(`not json`), &req))
 }
 
+func TestNewWireFieldsEncoding(t *testing.T) {
+	name := "20260102T030405Z-0123abcd"
+	for want, msg := range map[string]any{
+		`{"op":"fetch","dir":"/x","name":"` + name + `"}`:                   request{Op: opFetch, Dir: "/x", Name: name},
+		`{"op":"fetch","dir":"/x"}`:                                         request{Op: opFetch, Dir: "/x"},
+		`{"result":{"kept":"` + name + `"}}`:                                response{Result: &result{Kept: name}},
+		`{"result":{}}`:                                                     response{Result: &result{}},
+		`{"snapshot":"s","name":"` + name + `","dropped":["` + name + `"]}`: response{Snapshot: "s", Name: name, Dropped: []string{name}},
+	} {
+		line, err := encodeLine(msg)
+		require.NoError(t, err)
+		assert.Equal(t, want+"\n", string(line))
+	}
+	var resp response
+	require.NoError(t, decodeLine([]byte(`{"snapshot":"s","name":"n","dropped":["a","b"]}`), &resp))
+	assert.Equal(t, []string{"a", "b"}, resp.Dropped)
+}
+
+func TestCheckNames(t *testing.T) {
+	name := "20260102T030405Z-0123abcd"
+	require.NoError(t, checkNames(nil, "", name))
+	require.NoError(t, checkNames([]string{name}, name))
+	requireCode(t, checkNames(nil, "../heads/main"), CodeFailed)
+	requireCode(t, checkNames([]string{""}), CodeFailed)
+	requireCode(t, checkNames([]string{"x\x1b"}), CodeFailed)
+	requireCode(t, checkNames(make([]string, maxDropped+1)), CodeFailed)
+}
+
 func TestServerRejectsOversizedRequest(t *testing.T) {
 	input := `{"tau_sync":1}` + "\n" + strings.Repeat(" ", maxLineBytes) + "\n"
 	var out bytes.Buffer

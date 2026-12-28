@@ -96,7 +96,7 @@ func (s *projectSyncer) syncProject(ctx context.Context, req coord.SyncRequest) 
 		reports, err = nodesync.Push(ctx, conn, origin, roots)
 	} else {
 		var report nodesync.RootReport
-		report, err = nodesync.Fetch(ctx, conn, origin, roots[0])
+		report, err = nodesync.Fetch(ctx, conn, origin, roots[0], req.Capture)
 		reports = []nodesync.RootReport{report}
 	}
 	if err != nil {

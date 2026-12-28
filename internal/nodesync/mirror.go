@@ -1,6 +1,7 @@
 package nodesync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,9 +31,12 @@ const (
 
 // Server is the target end.
 //
-// A mirror is a git repository that Server created in a target directory.
-// Its trusted state lives outside it, under StateDir, because programs
-// confined to the mirror can change anything inside it.
+// A mirror is a target directory that Server syncs into. Programs confined
+// to a mirror can change anything inside it, so Server never runs git with
+// the mirror's .git as a repository. It keeps a repository of its own for
+// each mirror under StateDir, uses the mirror only as a work tree, and
+// writes the mirror's .git as plain files so that git run in the mirror sees
+// the origin's commit, branch, and status.
 type Server struct {
 	// StateDir holds the state of every mirror. It must be absolute and is
 	// created with mode 0700.
@@ -45,6 +49,23 @@ type Server struct {
 	Grant func(ctx context.Context, project string, roots []string) error
 
 	now func() time.Time
+}
+
+// IsMirror reports whether dir is a directory that sync on this machine
+// keeps state for under stateDir.
+func IsMirror(stateDir, dir string) bool {
+	if !cleanAbs(stateDir) || !cleanAbs(dir) {
+		return false
+	}
+	resolved, err := realPath(dir)
+	if err != nil {
+		return false
+	}
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(stateDir, dirKey(resolved)))
+	return err == nil && info.IsDir()
 }
 
 // Serve answers requests from in on out until in ends.
@@ -190,14 +211,63 @@ func validateTargetDir(dir string) error {
 	if dir == string(filepath.Separator) {
 		return errorf(CodeInvalidRequest, "the target directory can't be %s", dir)
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" && within(dir, filepath.Clean(home)) {
-		return errorf(CodeInvalidRequest, "target directory %s is the home directory or contains it", dir)
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	homes := []string{filepath.Clean(home)}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		homes = append(homes, resolved)
+	}
+	for _, h := range homes {
+		if within(dir, h) {
+			return errorf(CodeInvalidRequest, "target directory %s is the home directory or contains it", dir)
+		}
 	}
 	return nil
 }
 
+// resolveTargetDir validates dir and returns its real path, so that two
+// paths to one directory share a lock and a state directory.
+func resolveTargetDir(dir string) (string, error) {
+	if err := validateTargetDir(dir); err != nil {
+		return "", err
+	}
+	resolved, err := realPath(dir)
+	if err != nil {
+		return "", err
+	}
+	if err := validateTargetDir(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// realPath returns dir with the symlinks in its longest existing prefix
+// resolved and the rest appended.
+func realPath(dir string) (string, error) {
+	var rest []string
+	for p := dir; ; {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			slices.Reverse(rest)
+			return filepath.Join(append([]string{resolved}, rest...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("resolve %s: %w", dir, err)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", fmt.Errorf("resolve %s: %w", dir, err)
+		}
+		rest = append(rest, filepath.Base(p))
+		p = parent
+	}
+}
+
 func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
-	if err := validateTargetDir(req.Dir); err != nil {
+	dir, err := resolveTargetDir(req.Dir)
+	if err != nil {
 		return err
 	}
 	if !validObjectID(req.Snapshot) {
@@ -206,22 +276,23 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 	if len(req.Exclude) > maxExcludeBytes {
 		return errorf(CodeInvalidRequest, "the ignore rules exceed %d bytes", maxExcludeBytes)
 	}
-	release, err := s.lock(ctx, req.Dir)
+	release, err := s.lock(ctx, dir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, release()) }()
-	if err := s.InUse(ctx, req.Dir); err != nil {
+	if err := s.InUse(ctx, dir); err != nil {
 		return &Error{Code: CodeInUse, Message: err.Error()}
 	}
-	m, err := s.prepareMirror(ctx, req.Dir)
+	m, err := s.prepareMirror(ctx, dir)
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, m.removeScratch()) }()
 	if _, err := m.git.run(ctx, "gc", "--auto", "--quiet"); err != nil {
 		return err
 	}
-	st, err := m.readRefs(ctx)
+	st, err := m.readApplied(ctx)
 	if err != nil {
 		return err
 	}
@@ -233,7 +304,7 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 		return err
 	}
 	if !has {
-		if err := m.git.feed(ctx, newChunkReader(p.r), "index-pack", "--stdin", "--fix-thin"); err != nil {
+		if err := m.git.feed(ctx, newChunkReader(p.r), "index-pack", "--stdin", "--fix-thin", "--strict"); err != nil {
 			return fmt.Errorf("receive snapshot %s: %w", req.Snapshot, err)
 		}
 	}
@@ -241,38 +312,49 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := m.readWorkTree(ctx, &st, req.Snapshot); err != nil {
-		return err
+	var incoming string
+	if req.Snapshot != st.id {
+		incoming = req.Snapshot
 	}
-	if st.clean && st.applied == req.Snapshot {
-		return p.send(response{Result: &result{Unchanged: true}})
-	}
-
-	var res result
-	if !st.clean && st.current != emptyTreeID {
-		c, err := m.capture(ctx, st, s.clock())
-		if err != nil {
-			return err
-		}
-		res.Captured, res.Dropped = c.name, c.dropped
-	}
-	// The exclude rules change only after the capture, so that the capture
-	// used the rules the previous push installed.
-	if err := m.writeExclude(req.Exclude); err != nil {
-		return err
-	}
-	if _, err := m.indexGit().run(ctx, "read-tree", "--reset", "-u", req.Snapshot); err != nil {
-		return err
-	}
-	if err := m.pointHead(ctx, meta.Branch, snap.parents[0]); err != nil {
-		return err
-	}
-	tree, err := m.workTree(ctx, meta.Include)
+	current, err := m.stage(ctx, st.meta.Include, incoming)
 	if err != nil {
 		return err
 	}
+	if incoming == "" && current == snap.tree {
+		return s.pushUnchanged(ctx, p, m, snap.parents[0], meta.Branch, req.Exclude)
+	}
+
+	var c captureResult
+	if st.needsCapture(current, snap.tree) {
+		if c, err = m.capture(ctx, current, st.captureParents(), s.clock()); err != nil {
+			return err
+		}
+	}
+	// The ignore rules change only after the capture, so that the capture
+	// used the rules the previous push installed.
+	if err := m.writeStateExclude(req.Exclude); err != nil {
+		return err
+	}
+	if err := m.promoteStage(); err != nil {
+		return err
+	}
+	tree, c, err := m.applySnapshot(ctx, st, req.Snapshot, snap.tree, meta.Include, current, c, s.clock())
+	if err != nil {
+		return err
+	}
+	var res result
+	if c.name != "" {
+		dropped, err := m.dropOldCaptures(ctx, c.name)
+		if err != nil {
+			return err
+		}
+		res.Captured, res.Dropped = c.name, dropped
+	}
+	if res.Kept, err = m.export(ctx, snap.parents[0], meta.Branch, req.Exclude, s.clock()); err != nil {
+		return err
+	}
 	if tree != snap.tree {
-		return errorf(CodeFailed, "%s doesn't match the snapshot after applying it", req.Dir)
+		return errorf(CodeFailed, "%s doesn't match the snapshot after applying it", dir)
 	}
 	// refs/tau/applied moves last, so that an interrupted push leaves a
 	// mirror the next push sees as changed.
@@ -282,8 +364,27 @@ func (s *Server) push(ctx context.Context, p *peer, req request) (err error) {
 	return p.send(response{Result: &res})
 }
 
+// pushUnchanged answers a push whose snapshot is already applied and whose
+// work tree still matches it. Only when the mirror's .git no longer says
+// what the last export wrote does it export again.
+func (s *Server) pushUnchanged(ctx context.Context, p *peer, m *mirror, commit, branch, exclude string) error {
+	current, err := m.exportCurrent(commit, branch)
+	if err != nil {
+		return err
+	}
+	if current {
+		return p.send(response{Result: &result{Unchanged: true}})
+	}
+	kept, err := m.export(ctx, commit, branch, exclude, s.clock())
+	if err != nil {
+		return err
+	}
+	return p.send(response{Result: &result{Kept: kept}})
+}
+
 func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
-	if err := validateTargetDir(req.Dir); err != nil {
+	dir, err := resolveTargetDir(req.Dir)
+	if err != nil {
 		return err
 	}
 	if len(req.Have) > maxHaves {
@@ -294,39 +395,45 @@ func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
 			return errorf(CodeInvalidRequest, "base commit %q isn't an object ID", clipMessage(id))
 		}
 	}
-	release, err := s.lock(ctx, req.Dir)
+	if req.Name != "" && !capturePattern.MatchString(req.Name) {
+		return errorf(CodeInvalidRequest, "%q isn't the name of a captured snapshot", clipMessage(req.Name))
+	}
+	release, err := s.lock(ctx, dir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, release()) }()
-	m, err := s.openMirror(req.Dir)
+	m, err := s.openMirror(dir)
 	if err != nil {
 		return err
 	}
-	st, err := m.readState(ctx)
+	if err := m.ensureRepo(ctx); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, m.removeScratch()) }()
+	st, err := m.readApplied(ctx)
 	if err != nil {
 		return err
 	}
-	newest, err := m.newestCapture(ctx)
+	current, err := m.stage(ctx, st.meta.Include, "")
 	if err != nil {
 		return err
 	}
-	if !st.clean && st.current != emptyTreeID {
-		var reuse bool
-		if newest.id != "" {
-			c, err := readCommit(ctx, m.git, newest.id)
-			if err != nil {
-				return err
-			}
-			reuse = c.tree == st.current && slices.Equal(c.parents, st.captureParents())
+	var dropped []string
+	if st.needsCapture(current, "") {
+		c, err := m.capture(ctx, current, st.captureParents(), s.clock())
+		if err != nil {
+			return err
 		}
-		if !reuse {
-			if newest, err = m.capture(ctx, st, s.clock()); err != nil {
-				return err
-			}
+		if dropped, err = m.dropOldCaptures(ctx, c.name); err != nil {
+			return err
 		}
 	}
-	if newest.id == "" {
+	chosen, err := m.findCapture(ctx, req.Name)
+	if err != nil {
+		return err
+	}
+	if chosen.id == "" {
 		return p.send(response{None: true})
 	}
 	var bases []string
@@ -339,26 +446,30 @@ func (s *Server) fetch(ctx context.Context, p *peer, req request) (err error) {
 			bases = append(bases, id)
 		}
 	}
-	if err := p.send(response{Snapshot: newest.id, Name: newest.name}); err != nil {
+	if err := p.send(response{Snapshot: chosen.id, Name: chosen.name, Dropped: dropped}); err != nil {
 		return err
 	}
-	_, err = sendPack(ctx, m.git, p.w, newest.id, bases)
+	_, err = sendPack(ctx, m.git, p.w, chosen.id, bases)
 	return err
 }
 
 func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
-	if err := validateTargetDir(req.Dir); err != nil {
+	project, err := resolveTargetDir(req.Dir)
+	if err != nil {
 		return err
 	}
 	if len(req.Roots) >= maxRoots {
 		return errorf(CodeInvalidRequest, "a grant lists at most %d extra roots", maxRoots-1)
 	}
+	roots := make([]string, 0, len(req.Roots))
 	for _, root := range req.Roots {
-		if err := validateTargetDir(root); err != nil {
+		resolved, err := resolveTargetDir(root)
+		if err != nil {
 			return err
 		}
+		roots = append(roots, resolved)
 	}
-	dirs := slices.Concat([]string{req.Dir}, req.Roots)
+	dirs := slices.Concat([]string{project}, roots)
 	release, err := s.lock(ctx, dirs...)
 	if err != nil {
 		return err
@@ -369,8 +480,8 @@ func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
 			return err
 		}
 	}
-	if err := s.Grant(ctx, req.Dir, append([]string{}, req.Roots...)); err != nil {
-		return errorf(CodeFailed, "grant %s access to its extra roots: %v", req.Dir, err)
+	if err := s.Grant(ctx, project, roots); err != nil {
+		return errorf(CodeFailed, "grant %s access to its extra roots: %v", project, err)
 	}
 	return p.send(response{Result: &result{}})
 }
@@ -379,14 +490,24 @@ func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
 type mirror struct {
 	dir   string
 	state string
-	git   *gitRunner
+	// repo is the bare repository sync keeps for the mirror.
+	repo string
+	git  *gitRunner
 }
 
 func (s *Server) newMirror(dir string) *mirror {
-	// GIT_DIR and GIT_WORK_TREE override what the mirror's own files say,
-	// so that core.worktree or a .git file can't point git elsewhere.
-	g := isolatedGit(dir).with("GIT_DIR="+filepath.Join(dir, ".git"), "GIT_WORK_TREE="+dir)
-	return &mirror{dir: dir, state: s.statePath(dir), git: g}
+	state := s.statePath(dir)
+	repo := filepath.Join(state, "git")
+	// Every location git would otherwise look up is fixed, so that nothing
+	// in the mirror, including its .git, can point git elsewhere. Git skips
+	// .git entries in a work tree.
+	g := isolatedGit(dir).with(
+		"GIT_DIR="+repo,
+		"GIT_COMMON_DIR="+repo,
+		"GIT_OBJECT_DIRECTORY="+filepath.Join(repo, "objects"),
+		"GIT_WORK_TREE="+dir,
+	)
+	return &mirror{dir: dir, state: state, repo: repo, git: g}
 }
 
 // openMirror returns the mirror at dir, which must already be one.
@@ -399,9 +520,6 @@ func (s *Server) openMirror(dir string) (*mirror, error) {
 	if err != nil {
 		return nil, fmt.Errorf("check mirror state: %w", err)
 	}
-	if err := m.claim(); err != nil {
-		return nil, err
-	}
 	return m, nil
 }
 
@@ -412,15 +530,10 @@ func (s *Server) prepareMirror(ctx context.Context, dir string) (*mirror, error)
 	_, err := os.Lstat(m.state)
 	switch {
 	case err == nil:
-		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
-			if err := m.init(ctx); err != nil {
-				return nil, err
-			}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create %s: %w", dir, err)
 		}
-		if err := m.claim(); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return m, m.ensureRepo(ctx)
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("check mirror state: %w", err)
 	}
@@ -432,8 +545,8 @@ func (s *Server) prepareMirror(ctx context.Context, dir string) (*mirror, error)
 		return nil, errorf(CodeNotAMirror,
 			"%s already exists and isn't empty; Tau syncs only into a new or empty directory", dir)
 	}
-	if err := m.init(ctx); err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", dir, err)
 	}
 	if err := os.Mkdir(m.state, 0o700); err != nil {
 		return nil, fmt.Errorf("create mirror state: %w", err)
@@ -441,10 +554,7 @@ func (s *Server) prepareMirror(ctx context.Context, dir string) (*mirror, error)
 	if err := os.WriteFile(filepath.Join(m.state, "dir"), []byte(dir+"\n"), 0o600); err != nil {
 		return nil, fmt.Errorf("write mirror state: %w", err)
 	}
-	if err := m.claim(); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return m, m.ensureRepo(ctx)
 }
 
 func emptyOrMissing(dir string) (bool, error) {
@@ -465,36 +575,51 @@ func emptyOrMissing(dir string) (bool, error) {
 	return len(entries) == 0, nil
 }
 
-func (m *mirror) init(ctx context.Context) (err error) {
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", m.dir, err)
+// ensureRepo creates the mirror's repository when it is missing. A mirror
+// without one counts as never synced.
+func (m *mirror) ensureRepo(ctx context.Context) error {
+	_, err := os.Lstat(m.repo)
+	if err == nil {
+		return nil
 	}
-	if _, err := isolatedGit(m.dir).run(ctx, "init", "-q"); err != nil {
-		return err
+	if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("check mirror repository: %w", err)
 	}
-	root, err := os.OpenRoot(m.dir)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", m.dir, err)
-	}
-	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close %s: %w", m.dir, closeErr))
-		}
-	}()
-	// The sandbox protects .git/hooks only when it exists.
-	if err := root.MkdirAll(filepath.Join(".git", "hooks"), 0o755); err != nil {
-		return fmt.Errorf("create hooks directory in %s: %w", m.dir, err)
-	}
-	return nil
+	_, err = isolatedGit(m.state).run(ctx, "init", "-q", "--bare", "--template=", "--", m.repo)
+	return err
 }
 
-// claim checks the mirror's directories and replaces its configuration. It
-// runs before any git command in an existing mirror.
-func (m *mirror) claim() error {
-	if err := m.checkDirs(); err != nil {
-		return err
+func (m *mirror) syncIndex() string    { return filepath.Join(m.state, "index") }
+func (m *mirror) stageIndex() string   { return filepath.Join(m.state, "index.stage") }
+func (m *mirror) captureIndex() string { return filepath.Join(m.state, "index.capture") }
+func (m *mirror) exportIndex() string  { return filepath.Join(m.state, "index.export") }
+
+func (m *mirror) indexGit(index string) *gitRunner {
+	return m.git.with("GIT_INDEX_FILE=" + index)
+}
+
+// removeScratch removes the temporary indexes a request may leave behind.
+func (m *mirror) removeScratch() error {
+	return errors.Join(
+		removeIfExists(m.stageIndex()),
+		removeIfExists(m.captureIndex()),
+		removeIfExists(m.exportIndex()),
+	)
+}
+
+// promoteStage makes the staged index the sync index.
+func (m *mirror) promoteStage() error {
+	_, err := os.Lstat(m.stageIndex())
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return removeIfExists(m.syncIndex())
+	case err != nil:
+		return fmt.Errorf("check staged index: %w", err)
 	}
-	return m.writeConfig()
+	if err := os.Rename(m.stageIndex(), m.syncIndex()); err != nil {
+		return fmt.Errorf("replace sync index: %w", err)
+	}
+	return nil
 }
 
 // inRoot calls fn with a root opened on the mirror's directory.
@@ -514,25 +639,23 @@ func (m *mirror) inRoot(fn func(root *os.Root) error) (err error) {
 // writeConfig makes .git/config hold exactly mirrorConfig. A regular file
 // is rewritten in place, because replacing it would detach a read-only
 // mount that a sandbox holds on it.
-func (m *mirror) writeConfig() error {
+func (m *mirror) writeConfig(root *os.Root) error {
 	name := filepath.Join(".git", "config")
-	return m.inRoot(func(root *os.Root) error {
-		info, err := root.Lstat(name)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return m.createConfig(root, name)
-		case err != nil:
-			return fmt.Errorf("check %s in %s: %w", name, m.dir, err)
-		case info.IsDir():
-			return errorf(CodeNotAMirror, "%s must be a file, not a directory", filepath.Join(m.dir, name))
-		case info.Mode().IsRegular():
-			return m.rewriteConfig(root, name)
-		}
-		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove %s in %s: %w", name, m.dir, err)
-		}
+	info, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return m.createConfig(root, name)
-	})
+	case err != nil:
+		return fmt.Errorf("check %s in %s: %w", name, m.dir, err)
+	case info.IsDir():
+		return errorf(CodeNotAMirror, "%s must be a file, not a directory", filepath.Join(m.dir, name))
+	case info.Mode().IsRegular():
+		return m.rewriteConfig(root, name)
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s in %s: %w", name, m.dir, err)
+	}
+	return m.createConfig(root, name)
 }
 
 // rewriteConfig writes mirrorConfig into the existing regular file name,
@@ -542,7 +665,7 @@ func (m *mirror) rewriteConfig(root *os.Root, name string) (err error) {
 	if err != nil || current == mirrorConfig {
 		return err
 	}
-	f, err := root.OpenFile(name, os.O_WRONLY|os.O_TRUNC, 0)
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_TRUNC|openNonblock, 0)
 	if err != nil {
 		return fmt.Errorf("open %s in %s: %w", name, m.dir, err)
 	}
@@ -556,7 +679,7 @@ func (m *mirror) rewriteConfig(root *os.Root, name string) (err error) {
 // readConfig returns the start of name, at most one byte longer than
 // mirrorConfig.
 func (m *mirror) readConfig(root *os.Root, name string) (_ string, err error) {
-	f, err := root.Open(name)
+	f, err := root.OpenFile(name, os.O_RDONLY|openNonblock, 0)
 	if err != nil {
 		return "", fmt.Errorf("open %s in %s: %w", name, m.dir, err)
 	}
@@ -607,139 +730,92 @@ func (m *mirror) closeFile(f *os.File, name string, err *error) {
 	}
 }
 
-// checkDirs refuses a mirror whose directory or .git isn't a real
-// directory.
-func (m *mirror) checkDirs() error {
-	for _, path := range []string{m.dir, filepath.Join(m.dir, ".git")} {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return fmt.Errorf("check mirror: %w", err)
-		}
-		if !info.IsDir() {
-			return errorf(CodeNotAMirror, "%s must be a directory, not a symlink or file", path)
-		}
-	}
-	return nil
+// appliedState is the snapshot last applied to a mirror.
+type appliedState struct {
+	id     string
+	commit commitInfo
+	meta   snapshotMeta
 }
 
-func (m *mirror) indexGit() *gitRunner {
-	return m.git.with("GIT_INDEX_FILE=" + filepath.Join(m.state, "index"))
-}
-
-// mirrorState is what a mirror holds before a push or fetch changes it.
-type mirrorState struct {
-	applied       string
-	appliedCommit commitInfo
-	appliedMeta   snapshotMeta
-	current       string
-	head          string
-	branch        string
-	clean         bool
-}
-
-// bases lists the commits the mirror has that may serve as a pack base.
-func (st mirrorState) bases() []string {
+// bases lists the commits the mirror's repository has that may serve as a
+// pack base.
+func (st appliedState) bases() []string {
 	have := []string{}
-	if st.applied != "" {
-		have = append(have, st.applied)
-	}
-	if st.head != "" && st.head != st.applied {
-		have = append(have, st.head)
+	if st.id != "" {
+		have = append(have, st.id)
 	}
 	return have
 }
 
-// captureParents keeps the last applied snapshot and, when the target
-// committed on top of what sync set, the target's own commits reachable.
-func (st mirrorState) captureParents() []string {
-	var parents []string
-	if st.applied != "" {
-		parents = append(parents, st.applied)
+func (st appliedState) captureParents() []string {
+	if st.id == "" {
+		return nil
 	}
-	if st.head != "" && st.head != st.applied && (st.applied == "" || st.head != st.appliedCommit.parents[0]) {
-		parents = append(parents, st.head)
-	}
-	return parents
+	return []string{st.id}
 }
 
-// readState reads the mirror's refs and records its working tree.
-func (m *mirror) readState(ctx context.Context) (mirrorState, error) {
-	st, err := m.readRefs(ctx)
+// needsCapture reports whether the staged tree current holds something
+// that neither the applied snapshot nor the incoming tree, which may be
+// empty, has. A mirror never applied to needs none only while it holds no
+// files.
+func (st appliedState) needsCapture(current, incoming string) bool {
+	if current == incoming {
+		return false
+	}
+	if st.id == "" {
+		return current != emptyTreeID
+	}
+	return current != st.commit.tree
+}
+
+func (m *mirror) readApplied(ctx context.Context) (appliedState, error) {
+	var st appliedState
+	id, err := resolveCommit(ctx, m.git, appliedRef)
+	if err != nil || id == "" {
+		return st, err
+	}
+	c, err := readCommit(ctx, m.git, id)
 	if err != nil {
 		return st, err
 	}
-	err = m.readWorkTree(ctx, &st, "")
-	return st, err
-}
-
-// readRefs reads the applied snapshot, HEAD, and the branch, leaving
-// current and clean unset.
-func (m *mirror) readRefs(ctx context.Context) (mirrorState, error) {
-	var st mirrorState
-	applied, err := resolveCommit(ctx, m.git, appliedRef)
-	if err != nil {
-		return st, err
-	}
-	if applied != "" {
-		c, err := readCommit(ctx, m.git, applied)
-		if err != nil {
-			return st, err
-		}
-		// A damaged refs/tau/applied counts as missing: the mirror is then
-		// changed, and the next push captures and replaces it.
-		if meta, err := parseSnapshotMessage(c.message); err == nil && len(c.parents) == 1 {
-			st.applied, st.appliedCommit, st.appliedMeta = applied, c, meta
-		}
-	}
-	if st.head, err = resolveCommit(ctx, m.git, "HEAD"); err != nil {
-		return st, err
-	}
-	if st.branch, err = currentBranch(ctx, m.git); err != nil {
-		return st, err
+	// A damaged refs/tau/applied counts as missing: the mirror is then
+	// changed, and the next push captures and replaces it.
+	if meta, err := parseSnapshotMessage(c.message); err == nil && len(c.parents) == 1 {
+		st = appliedState{id: id, commit: c, meta: meta}
 	}
 	return st, nil
 }
 
-// readWorkTree records the working tree in the sync index and sets
-// st.current and st.clean. When incoming names a snapshot other than the
-// applied one, the index also records what on disk applying incoming would
-// replace, so that the mirror counts as changed and a capture keeps it.
-func (m *mirror) readWorkTree(ctx context.Context, st *mirrorState, incoming string) error {
-	if err := m.stageWorkTree(ctx, st.appliedMeta.Include); err != nil {
-		return err
-	}
-	if incoming != "" && incoming != st.applied {
-		paths, err := m.collisions(ctx, incoming)
-		if err != nil {
-			return err
-		}
-		if err := addForced(ctx, m.indexGit(), paths); err != nil {
-			return err
-		}
-	}
-	tree, err := m.writeTree(ctx)
-	if err != nil {
-		return err
-	}
-	st.current = tree
-	st.clean = st.applied != "" &&
-		st.current == st.appliedCommit.tree &&
-		st.head == st.appliedCommit.parents[0] &&
-		st.branch == st.appliedMeta.Branch
-	return nil
-}
-
-// workTree records the working tree, untracked files git doesn't ignore,
-// and the included paths in the sync index, and returns their tree.
-func (m *mirror) workTree(ctx context.Context, includes []string) (string, error) {
-	if err := m.stageWorkTree(ctx, includes); err != nil {
+// stage records the work tree in a fresh copy of the sync index and returns
+// its tree, leaving the sync index alone. The copy also records the
+// included paths that exist and, when incoming isn't empty, what on disk
+// applying incoming would replace, so that a capture keeps it.
+func (m *mirror) stage(ctx context.Context, includes []string, incoming string) (string, error) {
+	if err := copyFile(m.syncIndex(), m.stageIndex()); err != nil {
 		return "", err
 	}
-	return m.writeTree(ctx)
+	g := m.indexGit(m.stageIndex())
+	if err := m.addWorkTree(ctx, g, includes); err != nil {
+		return "", err
+	}
+	if incoming != "" {
+		paths, err := m.collisions(ctx, g, incoming)
+		if err != nil {
+			return "", err
+		}
+		if err := addForced(ctx, g, paths); err != nil {
+			return "", err
+		}
+	}
+	if err := m.checkNested(ctx, g); err != nil {
+		return "", err
+	}
+	return m.writeTree(ctx, g)
 }
 
-func (m *mirror) stageWorkTree(ctx context.Context, includes []string) error {
-	g := m.indexGit()
+// addWorkTree records the working tree, untracked files git doesn't
+// ignore, and the included paths in the index g uses.
+func (m *mirror) addWorkTree(ctx context.Context, g *gitRunner, includes []string) error {
 	if _, err := g.run(ctx, "add", "-A", "--", "."); err != nil {
 		return err
 	}
@@ -750,8 +826,27 @@ func (m *mirror) stageWorkTree(ctx context.Context, includes []string) error {
 	return addForced(ctx, g, present)
 }
 
-func (m *mirror) writeTree(ctx context.Context) (string, error) {
-	tree, err := m.indexGit().line(ctx, "write-tree")
+// checkNested refuses an index that holds a nested repository, which sync
+// can't capture or replace faithfully.
+func (m *mirror) checkNested(ctx context.Context, g *gitRunner) error {
+	out, err := g.run(ctx, "ls-files", "-s", "-z")
+	if err != nil {
+		return err
+	}
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
+		if !bytes.HasPrefix(entry, []byte("160000 ")) {
+			continue
+		}
+		_, p, _ := bytes.Cut(entry, []byte{'\t'})
+		return errorf(CodeUnsupportedProject,
+			"%s holds a nested git repository at %s, which sync can't capture or replace; move it out of %s or ignore it",
+			m.dir, p, m.dir)
+	}
+	return nil
+}
+
+func (m *mirror) writeTree(ctx context.Context, g *gitRunner) (string, error) {
+	tree, err := g.line(ctx, "write-tree")
 	if err != nil {
 		return "", err
 	}
@@ -761,12 +856,98 @@ func (m *mirror) writeTree(ctx context.Context) (string, error) {
 	return tree, nil
 }
 
-// collisions returns what is on disk in the mirror, untracked by the sync
-// index, that applying snapshot would replace: anything at the path of one
+// applySnapshot applies the snapshot id to the work tree and returns the
+// tree the work tree then holds.
+//
+// Files the old ignore rules hid become visible once the snapshot brings
+// the new ones. When any remain that the snapshot doesn't have,
+// applySnapshot extends the capture c, or makes one, with them on top of
+// current, the tree staged before applying, and applies again. It returns
+// the capture that holds what the push removed or overwrote.
+func (m *mirror) applySnapshot(ctx context.Context, st appliedState, id, want string, includes []string,
+	current string, c captureResult, now time.Time,
+) (string, captureResult, error) {
+	tree, err := m.applyAndStage(ctx, id, includes)
+	if err != nil || tree == want {
+		return tree, c, err
+	}
+	extra, err := m.extraPaths(ctx, id)
+	if err != nil || len(extra) == 0 {
+		return tree, c, err
+	}
+	extended, err := m.extendTree(ctx, current, extra)
+	if err != nil {
+		return tree, c, err
+	}
+	next, err := m.capture(ctx, extended, st.captureParents(), now)
+	if err != nil {
+		return tree, c, err
+	}
+	if c.made && c.name != next.name {
+		if err := deleteRefs(ctx, m.git, []string{capturedPrefix + c.name}); err != nil {
+			return tree, c, err
+		}
+	}
+	tree, err = m.applyAndStage(ctx, id, includes)
+	return tree, next, err
+}
+
+// applyAndStage makes the work tree hold the snapshot id, removing what the
+// sync index records and id doesn't have, then stages the work tree in the
+// sync index and returns its tree.
+func (m *mirror) applyAndStage(ctx context.Context, id string, includes []string) (string, error) {
+	g := m.indexGit(m.syncIndex())
+	if _, err := g.run(ctx, "read-tree", "--reset", "-u", id); err != nil {
+		return "", err
+	}
+	if err := m.addWorkTree(ctx, g, includes); err != nil {
+		return "", err
+	}
+	if err := m.checkNested(ctx, g); err != nil {
+		return "", err
+	}
+	return m.writeTree(ctx, g)
+}
+
+// extraPaths returns the paths the sync index has that snapshot doesn't,
+// or has with other content.
+func (m *mirror) extraPaths(ctx context.Context, snapshot string) ([]string, error) {
+	out, err := m.indexGit(m.syncIndex()).run(ctx,
+		"diff-index", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=AMT", snapshot, "--")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for p := range strings.SplitSeq(string(out), "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// extendTree returns base with paths added as the work tree holds them.
+func (m *mirror) extendTree(ctx context.Context, base string, paths []string) (_ string, err error) {
+	index := m.captureIndex()
+	if err := removeIfExists(index); err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, removeIfExists(index)) }()
+	g := m.indexGit(index)
+	if _, err := g.run(ctx, "read-tree", base); err != nil {
+		return "", err
+	}
+	if err := addForced(ctx, g, paths); err != nil {
+		return "", err
+	}
+	return m.writeTree(ctx, g)
+}
+
+// collisions returns what is on disk in the mirror, untracked by the index
+// g uses, that applying snapshot would replace: anything at the path of one
 // of its files, and anything but a directory at the path of one of its
 // directories.
-func (m *mirror) collisions(ctx context.Context, snapshot string) ([]string, error) {
-	g := m.indexGit()
+func (m *mirror) collisions(ctx context.Context, g *gitRunner, snapshot string) ([]string, error) {
 	files, err := g.run(ctx, "ls-tree", "-r", "-z", "--name-only", snapshot)
 	if err != nil {
 		return nil, err
@@ -864,23 +1045,20 @@ func (c *collisionFinder) lstat(p string) (fs.FileInfo, bool, error) {
 	}
 }
 
-func (m *mirror) existing(paths []string) (_ []string, err error) {
+func (m *mirror) existing(paths []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
-	root, err := os.OpenRoot(m.dir)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", m.dir, err)
-	}
-	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close %s: %w", m.dir, closeErr))
-		}
-	}()
-	return existingPaths(paths, func(p string) error {
-		_, err := root.Lstat(p)
+	var present []string
+	err := m.inRoot(func(root *os.Root) error {
+		var err error
+		present, err = existingPaths(paths, func(p string) error {
+			_, err := root.Lstat(p)
+			return err
+		})
 		return err
 	})
+	return present, err
 }
 
 // checkSnapshot validates the snapshot commit id and its metadata against
@@ -931,16 +1109,38 @@ func (m *mirror) checkBranch(ctx context.Context, branch string) error {
 }
 
 type captureResult struct {
-	name    string
-	id      string
-	dropped []string
+	name string
+	id   string
+	// made reports that this request created the capture rather than
+	// reusing one.
+	made bool
 }
 
-// capture commits st.current as a captured snapshot, then deletes all but
-// the newest keepCaptured captured snapshots.
-func (m *mirror) capture(ctx context.Context, st mirrorState, now time.Time) (captureResult, error) {
-	args := []string{"commit-tree", "--no-gpg-sign", st.current}
-	for _, parent := range st.captureParents() {
+// timedName names a captured snapshot or a kept ref: the UTC time and the
+// first 8 characters of id.
+func timedName(now time.Time, id string) string {
+	return now.UTC().Format(captureTimeLayout) + "-" + id[:8]
+}
+
+// capture returns a captured snapshot of tree on parents. It reuses the
+// newest captured snapshot when that has the same tree and parents, so that
+// a retried request doesn't capture the same state twice.
+func (m *mirror) capture(ctx context.Context, tree string, parents []string, now time.Time) (captureResult, error) {
+	newest, err := m.findCapture(ctx, "")
+	if err != nil {
+		return captureResult{}, err
+	}
+	if newest.id != "" {
+		c, err := readCommit(ctx, m.git, newest.id)
+		if err != nil {
+			return captureResult{}, err
+		}
+		if c.tree == tree && slices.Equal(c.parents, parents) {
+			return newest, nil
+		}
+	}
+	args := []string{"commit-tree", "--no-gpg-sign", tree}
+	for _, parent := range parents {
 		args = append(args, "-p", parent)
 	}
 	args = append(args, "-m", "tau capture")
@@ -951,25 +1151,40 @@ func (m *mirror) capture(ctx context.Context, st mirrorState, now time.Time) (ca
 	if !validObjectID(id) {
 		return captureResult{}, fmt.Errorf("git commit-tree: unexpected output %q", id)
 	}
-	c := captureResult{name: now.UTC().Format(captureTimeLayout) + "-" + id[:8], id: id}
+	c := captureResult{name: timedName(now, id), id: id, made: true}
 	if _, err := m.git.run(ctx, "update-ref", capturedPrefix+c.name, id); err != nil {
 		return captureResult{}, err
 	}
+	return c, nil
+}
+
+// dropOldCaptures deletes all but the newest keepCaptured captured
+// snapshots and returns the names it deleted. It never deletes keep, the
+// capture of the current request, however its name sorts: a clock can jump
+// backwards.
+func (m *mirror) dropOldCaptures(ctx context.Context, keep string) ([]string, error) {
 	names, err := m.capturedNames(ctx)
 	if err != nil {
-		return captureResult{}, err
+		return nil, err
 	}
-	if len(names) > keepCaptured {
-		c.dropped = slices.Clone(names[:len(names)-keepCaptured])
-		refs := make([]string, 0, len(c.dropped))
-		for _, name := range c.dropped {
-			refs = append(refs, capturedPrefix+name)
+	excess := len(names) - keepCaptured
+	var dropped []string
+	for _, name := range names {
+		if len(dropped) >= excess {
+			break
 		}
-		if err := deleteRefs(ctx, m.git, refs); err != nil {
-			return captureResult{}, err
+		if name != keep {
+			dropped = append(dropped, name)
 		}
 	}
-	return c, nil
+	refs := make([]string, 0, len(dropped))
+	for _, name := range dropped {
+		refs = append(refs, capturedPrefix+name)
+	}
+	if err := deleteRefs(ctx, m.git, refs); err != nil {
+		return nil, err
+	}
+	return dropped, nil
 }
 
 // capturedNames returns the names of the captured snapshots, oldest first.
@@ -989,12 +1204,27 @@ func (m *mirror) capturedNames(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-func (m *mirror) newestCapture(ctx context.Context) (captureResult, error) {
+// findCapture returns the captured snapshot called name, or the newest when
+// name is empty. With no captured snapshots and an empty name, it returns
+// none.
+func (m *mirror) findCapture(ctx context.Context, name string) (captureResult, error) {
 	names, err := m.capturedNames(ctx)
-	if err != nil || len(names) == 0 {
+	if err != nil {
 		return captureResult{}, err
 	}
-	name := names[len(names)-1]
+	switch {
+	case name == "" && len(names) == 0:
+		return captureResult{}, nil
+	case name == "":
+		name = names[len(names)-1]
+	case !slices.Contains(names, name):
+		kept := "none"
+		if len(names) > 0 {
+			kept = strings.Join(names, ", ")
+		}
+		return captureResult{}, errorf(CodeInvalidRequest,
+			"%s has no captured snapshot %s; the captured snapshots it keeps are: %s", m.dir, name, kept)
+	}
 	id, err := resolveCommit(ctx, m.git, capturedPrefix+name)
 	if err != nil {
 		return captureResult{}, err
@@ -1005,47 +1235,55 @@ func (m *mirror) newestCapture(ctx context.Context) (captureResult, error) {
 	return captureResult{name: name, id: id}, nil
 }
 
-// writeExclude installs the origin's ignore rules as .git/info/exclude,
-// writing only through a root opened on the mirror.
-func (m *mirror) writeExclude(text string) (err error) {
-	root, err := os.OpenRoot(m.dir)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", m.dir, err)
+// writeStateExclude installs the origin's ignore rules where sync's own git
+// reads them.
+func (m *mirror) writeStateExclude(text string) error {
+	info := filepath.Join(m.repo, "info")
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", info, err)
 	}
-	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close %s: %w", m.dir, closeErr))
-		}
-	}()
-	info := filepath.Join(".git", "info")
-	if err := root.MkdirAll(info, 0o755); err != nil {
-		return fmt.Errorf("create %s in %s: %w", info, m.dir, err)
-	}
-	if err := root.WriteFile(filepath.Join(info, "exclude"), []byte(text), 0o644); err != nil {
-		return fmt.Errorf("write ignore rules in %s: %w", m.dir, err)
+	if err := os.WriteFile(filepath.Join(info, "exclude"), []byte(text), 0o644); err != nil {
+		return fmt.Errorf("write ignore rules for %s: %w", m.dir, err)
 	}
 	return nil
 }
 
-// pointHead points HEAD at commit, on branch when it isn't empty and
-// detached otherwise, resets the default index to it without touching the
-// working tree, and deletes every other branch.
-func (m *mirror) pointHead(ctx context.Context, branch, commit string) error {
-	var keep string
-	if branch != "" {
-		keep = "refs/heads/" + branch
-		if _, err := m.git.run(ctx, "symbolic-ref", "HEAD", keep); err != nil {
-			return err
-		}
-	} else if _, err := m.git.run(ctx, "update-ref", "--no-deref", "HEAD", commit); err != nil {
+// copyFile replaces dst with a copy of src, or removes dst when src doesn't
+// exist.
+func copyFile(src, dst string) (err error) {
+	if err := removeIfExists(dst); err != nil {
 		return err
 	}
-	if _, err := m.git.run(ctx, "reset", "-q", "--mixed", commit, "--"); err != nil {
-		return err
+	in, err := os.Open(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	refs, err := listRefs(ctx, m.git, "refs/heads/")
 	if err != nil {
-		return err
+		return fmt.Errorf("open %s: %w", src, err)
 	}
-	return deleteRefs(ctx, m.git, slices.DeleteFunc(refs, func(ref string) bool { return ref == keep }))
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", src, closeErr))
+		}
+	}()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", dst, err)
+	}
+	defer func() {
+		if closeErr := out.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", dst, closeErr))
+		}
+	}()
+	if _, err := io.Copy(out, in); err != nil {
+		return fmt.Errorf("copy %s: %w", src, err)
+	}
+	return nil
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	return nil
 }

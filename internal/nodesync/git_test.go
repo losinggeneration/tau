@@ -84,6 +84,43 @@ func TestGitRunnerDropsInheritedGitVariables(t *testing.T) {
 	assert.Empty(t, status)
 }
 
+func TestGitRunnerIgnoresReplaceRefs(t *testing.T) {
+	requireGit(t)
+	repo := newOriginRepo(t)
+	head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+	other := strings.TrimSpace(runGit(t, repo, "commit-tree", "-m", "replacement", head+"^{tree}"))
+	runGit(t, repo, "replace", head, other)
+
+	for name, g := range map[string]*gitRunner{"project": projectGit(repo), "isolated": isolatedGit(repo)} {
+		c, err := readCommit(t.Context(), g, head)
+		require.NoError(t, err, name)
+		assert.Equal(t, "initial\n", c.message, name)
+	}
+}
+
+func TestCurrentBranch(t *testing.T) {
+	requireGit(t)
+	repo := newOriginRepo(t)
+	g := projectGit(repo)
+	runGit(t, repo, "tag", "main")
+
+	branch, err := currentBranch(t.Context(), g)
+	require.NoError(t, err)
+	assert.Equal(t, "main", branch, "a tag of the same name mustn't add heads/")
+
+	runGit(t, repo, "update-ref", "refs/x/y", "HEAD")
+	runGit(t, repo, "symbolic-ref", "HEAD", "refs/x/y")
+	_, err = currentBranch(t.Context(), g)
+	e := requireCode(t, err, CodeUnsupportedProject)
+	assert.Contains(t, e.Message, "refs/x/y")
+
+	head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+	runGit(t, repo, "update-ref", "--no-deref", "HEAD", head)
+	branch, err = currentBranch(t.Context(), g)
+	require.NoError(t, err)
+	assert.Empty(t, branch)
+}
+
 func TestGitErrorHasExitStatusAndBoundedStderr(t *testing.T) {
 	requireGit(t)
 	dir := t.TempDir()

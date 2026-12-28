@@ -3,6 +3,8 @@ package nodesync
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -126,11 +128,17 @@ type fetchOutcome struct {
 	serveErr error
 }
 
+// fetch fetches the newest captured snapshot of root.
 func (h *harness) fetch(root Root) fetchOutcome {
+	return h.fetchCapture(root, "")
+}
+
+// fetchCapture fetches the captured snapshot of root that name names.
+func (h *harness) fetchCapture(root Root, name string) fetchOutcome {
 	var out fetchOutcome
 	ctx := h.t.Context()
 	out.serveErr = h.connect(ctx, func(conn io.ReadWriter) {
-		out.report, out.err = Fetch(ctx, conn, h.origin, root)
+		out.report, out.err = Fetch(ctx, conn, h.origin, root, name)
 	})
 	return out
 }
@@ -314,7 +322,7 @@ func TestPushOfUnchangedTreeWritesNothing(t *testing.T) {
 		return times
 	}
 	before := stat()
-	applied := runGit(t, target, "rev-parse", appliedRef)
+	applied := runState(t, h, target, "rev-parse", appliedRef)
 
 	second := h.mustPush(Root{Dir: src, Target: target})
 
@@ -325,7 +333,7 @@ func TestPushOfUnchangedTreeWritesNothing(t *testing.T) {
 	assert.Empty(t, r.Captured)
 	assert.Equal(t, first[0].Snapshot, r.Snapshot)
 	assert.Equal(t, before, stat())
-	assert.Equal(t, applied, runGit(t, target, "rev-parse", appliedRef))
+	assert.Equal(t, applied, runState(t, h, target, "rev-parse", appliedRef))
 }
 
 func TestSnapshotIDIsStable(t *testing.T) {
@@ -450,11 +458,11 @@ func TestPushRefusesUnsupportedProjects(t *testing.T) {
 	}{
 		"not a repository": {
 			setup: func(t *testing.T) string { return t.TempDir() },
-			cause: "isn't in a git repository",
+			cause: "isn't the top of a git work tree",
 		},
 		"subdirectory": {
 			setup: func(t *testing.T) string { return filepath.Join(newOriginRepo(t), "src") },
-			cause: "is inside the git work tree",
+			cause: "isn't the top of a git work tree",
 		},
 		"no commits": {
 			setup: func(t *testing.T) string {
@@ -620,8 +628,7 @@ func TestFetchBringsTargetChangesBack(t *testing.T) {
 	require.NoError(t, again.err)
 	assert.Equal(t, r.Captured, again.report.Captured)
 	assert.Equal(t, r.Fetched, again.report.Fetched)
-	assert.Equal(t, "refs/tau/captured/"+r.Captured+"\n",
-		runGit(t, target, "for-each-ref", "--format=%(refname)", "refs/tau/captured/"))
+	assert.Equal(t, []string{capturedPrefix + r.Captured}, capturedRefs(t, h, target))
 }
 
 func TestFetchWithNothingCaptured(t *testing.T) {
@@ -693,4 +700,373 @@ func TestPushReturnsWhenContextIsCancelled(t *testing.T) {
 
 	assert.ErrorIs(t, out.err, context.Canceled)
 	assert.Empty(t, out.reports)
+}
+
+// pushRefused pushes roots over a connection that records writes and
+// requires Push to fail with code before writing anything.
+func pushRefused(t *testing.T, code string, roots ...Root) *Error {
+	t.Helper()
+	var conn recordingConn
+	origin := Origin{StoreDir: filepath.Join(t.TempDir(), "store"), Node: "node1"}
+	_, err := Push(t.Context(), &conn, origin, roots)
+	e := requireCode(t, err, code)
+	assert.Zero(t, conn.written.Len(), "Push wrote to the connection before refusing")
+	return e
+}
+
+// buildTestSnapshot builds a snapshot of dir in a new store.
+func buildTestSnapshot(t *testing.T, dir string) (*store, snapshot) {
+	t.Helper()
+	proj, err := openProject(t.Context(), dir)
+	require.NoError(t, err)
+	st, err := openStore(t.Context(), filepath.Join(t.TempDir(), "store"), proj)
+	require.NoError(t, err)
+	snap, err := st.buildSnapshot(t.Context(), proj, nil)
+	require.NoError(t, err)
+	return st, snap
+}
+
+func snapshotBlob(t *testing.T, st *store, id, path string) string {
+	t.Helper()
+	out, err := st.git.run(t.Context(), "cat-file", "blob", id+":"+path)
+	require.NoError(t, err)
+	return string(out)
+}
+
+// removeInfoExclude removes the repository's info/exclude, which git init
+// usually creates, and returns its path.
+func removeInfoExclude(t *testing.T, repo string) string {
+	t.Helper()
+	path := filepath.Join(repo, ".git", "info", "exclude")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	return path
+}
+
+// moveAndLink moves path elsewhere and leaves a symlink to it.
+func moveAndLink(t *testing.T, path string) {
+	t.Helper()
+	moved := filepath.Join(t.TempDir(), filepath.Base(path))
+	require.NoError(t, os.Rename(path, moved))
+	require.NoError(t, os.Symlink(moved, path))
+}
+
+// scriptedConn answers reads from r and records writes.
+type scriptedConn struct {
+	r       io.Reader
+	written bytes.Buffer
+}
+
+func (c *scriptedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func (c *scriptedConn) Write(p []byte) (int, error) { return c.written.Write(p) }
+
+// sentRequests decodes the requests among the lines the origin wrote. It
+// suits fetches, where the origin writes no pack data.
+func sentRequests(written []byte) []request {
+	var reqs []request
+	for line := range bytes.Lines(written) {
+		var req request
+		if err := json.Unmarshal(line, &req); err == nil && req.Op != "" {
+			reqs = append(reqs, req)
+		}
+	}
+	return reqs
+}
+
+func TestPushRefusesSpecialInfoExclude(t *testing.T) {
+	requireGit(t)
+	for name, plant := range map[string]func(t *testing.T, path string){
+		"symlink to a file outside the repository": func(t *testing.T, path string) {
+			secret := filepath.Join(t.TempDir(), "id_ed25519")
+			require.NoError(t, os.WriteFile(secret, []byte("PRIVATE KEY\n"), 0o600))
+			require.NoError(t, os.Symlink(secret, path))
+		},
+		"directory": func(t *testing.T, path string) {
+			require.NoError(t, os.Mkdir(path, 0o755))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := newOriginRepo(t)
+			exclude := removeInfoExclude(t, src)
+			plant(t, exclude)
+
+			e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+			assert.Contains(t, e.Message, exclude)
+		})
+	}
+}
+
+func TestExcludeTextPutsRepositoryRulesLast(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	writeFile(t, src, ".git/info/exclude", "cache\n")
+	globalIgnore := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "git", "ignore")
+	writeFile(t, filepath.Dir(globalIgnore), "ignore", "!cache\n")
+	t.Cleanup(func() { assert.NoError(t, os.Remove(globalIgnore)) })
+	writeFile(t, src, "cache", "cached\n")
+	require.Contains(t, runGit(t, src, "status", "--porcelain", "--ignored", "--", "cache"), "!! cache")
+	proj, err := openProject(t.Context(), src)
+	require.NoError(t, err)
+
+	text, err := proj.excludeText(t.Context())
+
+	require.NoError(t, err)
+	scratch := t.TempDir()
+	_, err = isolatedGit(scratch).run(t.Context(), "init", "-q")
+	require.NoError(t, err)
+	writeFile(t, scratch, ".git/info/exclude", text)
+	writeFile(t, scratch, "cache", "cached\n")
+	status, err := isolatedGit(scratch).run(t.Context(), "status", "--porcelain", "--ignored", "--", "cache")
+	require.NoError(t, err)
+	assert.Contains(t, string(status), "!! cache", "the merged rules should ignore cache: %q", text)
+}
+
+func TestSnapshotIgnoresIndexFlags(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	runGit(t, src, "update-index", "--assume-unchanged", "README.md")
+	runGit(t, src, "update-index", "--skip-worktree", "src/main.go")
+	writeFile(t, src, "README.md", "edited behind assume-unchanged\n")
+	writeFile(t, src, "src/main.go", "package main // edited behind skip-worktree\n")
+	index := readFile(t, src, ".git/index")
+
+	st, snap := buildTestSnapshot(t, src)
+
+	assert.Equal(t, "edited behind assume-unchanged\n", snapshotBlob(t, st, snap.id, "README.md"))
+	assert.Equal(t, "package main // edited behind skip-worktree\n", snapshotBlob(t, st, snap.id, "src/main.go"))
+	assert.Equal(t, index, readFile(t, src, ".git/index"))
+	assert.Equal(t, "h README.md\n", runGit(t, src, "ls-files", "-v", "README.md"))
+	assert.Equal(t, "S src/main.go\n", runGit(t, src, "ls-files", "-v", "src/main.go"))
+}
+
+func TestPushRefusesFilterBeforeRunningIt(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	marker := filepath.Join(t.TempDir(), "filtered")
+	runGit(t, src, "config", "filter.mark.clean", "touch '"+marker+"' && cat")
+	writeFile(t, src, ".gitattributes", "*.dat filter=mark\n")
+	writeFile(t, src, "data.dat", "data\n")
+
+	e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, `data.dat uses the git filter "mark"`)
+	assert.NoFileExists(t, marker)
+}
+
+func TestSnapshotKeepsLineEndings(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	runGit(t, src, "config", "core.autocrlf", "true")
+	writeFile(t, src, "dos.txt", "one\r\ntwo\r\n")
+
+	st, snap := buildTestSnapshot(t, src)
+
+	assert.Equal(t, "one\r\ntwo\r\n", snapshotBlob(t, st, snap.id, "dos.txt"))
+}
+
+func TestPushRefusesPlantedCommondir(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	planted := filepath.Join(t.TempDir(), "planted.git")
+	runGit(t, src, "clone", "-q", "--bare", src, planted)
+	marker := filepath.Join(t.TempDir(), "ran")
+	// The runner overrides core.fsmonitor and core.hooksPath, but not a
+	// filter, which git add runs from the configuration it reads.
+	runGit(t, planted, "config", "filter.planted.clean", "touch '"+marker+"' && cat")
+	runGit(t, planted, "config", "core.bare", "false")
+	writeFile(t, planted, "info/attributes", "* filter=planted\n")
+	writeFile(t, src, ".git/commondir", planted+"\n")
+
+	e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, "commondir")
+	assert.NoFileExists(t, marker)
+}
+
+func TestPushRefusesBorrowedObjectsAndRefs(t *testing.T) {
+	requireGit(t)
+	cases := map[string]struct {
+		plant func(t *testing.T, gitDir string)
+		cause string
+	}{
+		"alternates": {
+			plant: func(t *testing.T, gitDir string) {
+				other := newOriginRepo(t)
+				writeFile(t, gitDir, "objects/info/alternates", filepath.Join(other, ".git", "objects")+"\n")
+			},
+			cause: "alternates",
+		},
+		"symlinked objects": {
+			plant: func(t *testing.T, gitDir string) { moveAndLink(t, filepath.Join(gitDir, "objects")) },
+			cause: "symlink",
+		},
+		"symlinked refs": {
+			plant: func(t *testing.T, gitDir string) { moveAndLink(t, filepath.Join(gitDir, "refs")) },
+			cause: "symlink",
+		},
+		"symlinked pack directory": {
+			plant: func(t *testing.T, gitDir string) { moveAndLink(t, filepath.Join(gitDir, "objects", "pack")) },
+			cause: "symlink",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			src := newOriginRepo(t)
+			tc.plant(t, filepath.Join(src, ".git"))
+
+			e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+			assert.Contains(t, e.Message, tc.cause)
+		})
+	}
+}
+
+func TestPushSyncsLinkedWorktree(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, src, "worktree", "add", "-q", wt)
+	writeFile(t, wt, "wip.txt", "worktree work\n")
+	target := newTarget(t)
+
+	reports := h.mustPush(Root{Dir: wt, Target: target})
+
+	assert.False(t, reports[0].Unchanged)
+	assert.Equal(t, without(treeFiles(t, wt), ".git"), treeFiles(t, target))
+}
+
+func TestPushRefusesWorktreeOfAnotherRepository(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, src, "worktree", "add", "-q", wt)
+	other := newOriginRepo(t)
+	writeFile(t, src, ".git/worktrees/wt/commondir", filepath.Join(other, ".git")+"\n")
+
+	e := pushRefused(t, CodeUnsupportedProject, Root{Dir: wt, Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, "isn't a worktree of")
+}
+
+func TestSnapshotNamesBranchShadowedByTag(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	runGit(t, src, "tag", "main")
+
+	st, snap := buildTestSnapshot(t, src)
+
+	c, err := readCommit(t.Context(), st.git, snap.id)
+	require.NoError(t, err)
+	meta, err := parseSnapshotMessage(c.message)
+	require.NoError(t, err)
+	assert.Equal(t, "main", meta.Branch)
+}
+
+func TestPushRefusesHeadOutsideBranches(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	runGit(t, src, "update-ref", "refs/x/y", "HEAD")
+	runGit(t, src, "symbolic-ref", "HEAD", "refs/x/y")
+
+	e := pushRefused(t, CodeUnsupportedProject, Root{Dir: src, Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, "refs/x/y")
+}
+
+func TestPushChecksEveryRootBeforeSending(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+
+	e := pushRefused(t, CodeUnsupportedProject,
+		Root{Dir: src, Target: newTarget(t)}, Root{Dir: t.TempDir(), Target: newTarget(t)})
+
+	assert.Contains(t, e.Message, "isn't the top of a git work tree")
+}
+
+func TestFetchSendsCaptureName(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	origin := Origin{StoreDir: filepath.Join(t.TempDir(), "store"), Node: "node1"}
+	root := Root{Dir: src, Target: newTarget(t)}
+	name, dropped := "20261228T101500Z-0123abcd", "20261201T000000Z-89abcdef"
+	conn := &scriptedConn{r: strings.NewReader(`{"tau_sync":1}` + "\n" + `{"none":true,"dropped":["` + dropped + `"]}` + "\n")}
+
+	report, err := Fetch(t.Context(), conn, origin, root, name)
+
+	require.NoError(t, err)
+	assert.Empty(t, report.Fetched)
+	assert.Equal(t, []string{dropped}, report.Dropped)
+	reqs := sentRequests(conn.written.Bytes())
+	require.Len(t, reqs, 1)
+	assert.Equal(t, opFetch, reqs[0].Op)
+	assert.Equal(t, name, reqs[0].Name)
+
+	bad := &scriptedConn{r: strings.NewReader(`{"tau_sync":1}` + "\n" + `{"none":true,"dropped":["../x"]}` + "\n")}
+	_, err = Fetch(t.Context(), bad, origin, root, "")
+	requireCode(t, err, CodeFailed)
+
+	for _, invalid := range []string{"latest", "../../etc/passwd", name + "\n"} {
+		var refused recordingConn
+		_, err := Fetch(t.Context(), &refused, origin, root, invalid)
+		requireCode(t, err, CodeInvalidRequest)
+		assert.Zero(t, refused.written.Len(), invalid)
+	}
+}
+
+func TestFetchSkipsBaseWithMissingObjects(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	writeFile(t, src, "untracked.txt", "only in a loose object of the project\n")
+	blob := strings.TrimSpace(runGit(t, src, "hash-object", "-w", "untracked.txt"))
+	head := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD"))
+	st, snap := buildTestSnapshot(t, src)
+	_, err := st.git.run(t.Context(), "update-ref", sentRefPrefix+"node1", snap.id)
+	require.NoError(t, err)
+
+	bases, err := st.fetchBases(t.Context(), "node1", head)
+	require.NoError(t, err)
+	assert.Equal(t, []string{snap.id, head}, bases)
+
+	require.NoError(t, os.Remove(filepath.Join(src, ".git", "objects", blob[:2], blob[2:])))
+	bases, err = st.fetchBases(t.Context(), "node1", head)
+	require.NoError(t, err)
+	assert.Equal(t, []string{head}, bases)
+}
+
+func TestFetchAgainOffersFetchedCapture(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	writeFile(t, target, "result.txt", "made on the target\n")
+	first := h.fetch(root)
+	require.NoError(t, first.err)
+	require.NoError(t, first.serveErr)
+	require.NotEmpty(t, first.report.Fetched)
+
+	var (
+		written bytes.Buffer
+		again   fetchOutcome
+	)
+	ctx := t.Context()
+	again.serveErr = h.connect(ctx, func(conn io.ReadWriter) {
+		rec := struct {
+			io.Reader
+			io.Writer
+		}{conn, io.MultiWriter(conn, &written)}
+		again.report, again.err = Fetch(ctx, rec, h.origin, root, first.report.Captured)
+	})
+
+	require.NoError(t, again.err)
+	require.NoError(t, again.serveErr)
+	assert.Equal(t, first.report.Snapshot, again.report.Snapshot)
+	reqs := sentRequests(written.Bytes())
+	require.Len(t, reqs, 1)
+	assert.Equal(t, first.report.Captured, reqs[0].Name)
+	assert.Contains(t, reqs[0].Have, first.report.Snapshot)
 }

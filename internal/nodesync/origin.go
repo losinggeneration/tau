@@ -22,6 +22,8 @@ const (
 	maxPathBytes    = 4096
 	maxExcludeBytes = 256 << 10
 	maxHaves        = 16
+	// maxLayoutBytes bounds a .git or commondir file, which holds one path.
+	maxLayoutBytes = maxPathBytes + 64
 
 	appliedRef       = "refs/tau/applied"
 	capturedPrefix   = "refs/tau/captured/"
@@ -33,6 +35,10 @@ var (
 	nodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	// maxFetchBytes is a variable so that tests can lower it.
 	maxFetchBytes int64 = 2 << 30
+	// stagingArgs keep git add from rewriting line endings, so that a
+	// snapshot holds the bytes in the working tree. Attributes in the tree
+	// still apply.
+	stagingArgs = []string{"-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}
 )
 
 // Root is one directory to sync: a project or another checkout it builds
@@ -70,6 +76,9 @@ type RootReport struct {
 	// Captured names the snapshot of the target's own changes that a push
 	// committed before overwriting them, or that a fetch brought back.
 	Captured string
+	// Kept names the commit of the target's own that a push found and kept
+	// under refs/tau/kept/ on the target.
+	Kept string
 	// Dropped names the captured snapshots the target deleted to keep only
 	// the newest few.
 	Dropped []string
@@ -81,11 +90,12 @@ type RootReport struct {
 // Push makes each root's target directory equal to its working tree.
 // roots[0] is the project; the rest are its extra roots.
 //
-// Push validates every root before it sends anything, then pushes the roots
-// in order and stops at the first error, returning the reports of the roots
-// that finished. After all roots succeed it asks the target to let programs
-// confined to the project read the extra roots. A blocked read or write on
-// conn can't be interrupted; the caller closes conn to abandon a push.
+// Push validates every root and builds every snapshot before it sends
+// anything, then pushes the roots in order and stops at the first error,
+// returning the reports of the roots that finished. After all roots succeed
+// it asks the target to let programs confined to the project read the extra
+// roots. A blocked read or write on conn can't be interrupted; the caller
+// closes conn to abandon a push.
 func Push(ctx context.Context, conn io.ReadWriter, origin Origin, roots []Root) ([]RootReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -96,15 +106,23 @@ func Push(ctx context.Context, conn io.ReadWriter, origin Origin, roots []Root) 
 	if err := validateRoots(roots); err != nil {
 		return nil, err
 	}
+	prepared := make([]preparedRoot, 0, len(roots))
+	for _, root := range roots {
+		prep, err := prepareRoot(ctx, origin, root)
+		if err != nil {
+			return nil, fmt.Errorf("push %s: %w", root.Dir, err)
+		}
+		prepared = append(prepared, prep)
+	}
 	p, err := dial(conn)
 	if err != nil {
 		return nil, err
 	}
 	reports := make([]RootReport, 0, len(roots))
-	for _, root := range roots {
-		report, err := pushRoot(ctx, p, origin, root)
+	for _, prep := range prepared {
+		report, err := pushRoot(ctx, p, origin, prep)
 		if err != nil {
-			return reports, fmt.Errorf("push %s: %w", root.Dir, err)
+			return reports, fmt.Errorf("push %s: %w", prep.root.Dir, err)
 		}
 		reports = append(reports, report)
 	}
@@ -121,14 +139,15 @@ func Push(ctx context.Context, conn io.ReadWriter, origin Origin, roots []Root) 
 	return reports, nil
 }
 
-// Fetch brings the target's newest captured snapshot of root into the
-// origin repository as a ref.
+// Fetch brings a captured snapshot of root from the target into the origin
+// repository as a ref: the newest when capture is empty, or the one capture
+// names.
 //
 // The ref is refs/tau/<node>/<name>. The target first captures its current
 // state when it differs from the last push. Fetch never changes the origin's
 // working tree, index, branches, or HEAD. When the target has nothing to
 // fetch, the report's Fetched is empty and the error is nil.
-func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root) (RootReport, error) {
+func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, capture string) (RootReport, error) {
 	report := RootReport{Dir: root.Dir, Target: root.Target}
 	if err := ctx.Err(); err != nil {
 		return report, err
@@ -139,6 +158,9 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root) (R
 	if err := validateRoots([]Root{root}); err != nil {
 		return report, err
 	}
+	if capture != "" && !capturePattern.MatchString(capture) {
+		return report, errorf(CodeInvalidRequest, "captured snapshot name %q must match %s", clipMessage(capture), capturePattern)
+	}
 	proj, err := openProject(ctx, root.Dir)
 	if err != nil {
 		return report, err
@@ -147,34 +169,32 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root) (R
 	if err != nil {
 		return report, err
 	}
-	sent, err := resolveCommit(ctx, st.git, sentRefPrefix+origin.Node)
+	haves, err := st.fetchBases(ctx, origin.Node, proj.head)
 	if err != nil {
 		return report, err
-	}
-	var haves []string
-	if sent != "" {
-		haves = append(haves, sent)
-	}
-	if proj.head != sent {
-		haves = append(haves, proj.head)
 	}
 
 	p, err := dial(conn)
 	if err != nil {
 		return report, err
 	}
-	if err := p.send(request{Op: opFetch, Dir: root.Target, Have: haves}); err != nil {
+	if err := p.send(request{Op: opFetch, Dir: root.Target, Name: capture, Have: haves}); err != nil {
 		return report, err
 	}
 	reply, err := p.receiveResponse()
 	if err != nil {
 		return report, err
 	}
+	if err := checkNames(reply.Dropped); err != nil {
+		return report, err
+	}
+	report.Dropped = reply.Dropped
 	if reply.None && reply.Snapshot == "" && reply.Result == nil {
 		return report, nil
 	}
 	if reply.None || reply.Result != nil || len(reply.Have) > 0 ||
-		!validObjectID(reply.Snapshot) || !capturePattern.MatchString(reply.Name) {
+		!validObjectID(reply.Snapshot) || !capturePattern.MatchString(reply.Name) ||
+		(capture != "" && reply.Name != capture) {
 		return report, errorf(CodeFailed, "the target sent an invalid fetch reply")
 	}
 	dest := "refs/tau/" + origin.Node + "/" + reply.Name
@@ -202,8 +222,9 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root) (R
 	if _, err := st.git.run(ctx, "update-ref", fetchedRefPrefix+origin.Node, reply.Snapshot); err != nil {
 		return report, err
 	}
-	_, err = proj.git.run(ctx, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-		"--no-auto-maintenance", st.path, "+"+fetchedRefPrefix+origin.Node+":"+dest)
+	_, err = proj.git.withArgs("-c", "fetch.writeCommitGraph=false").run(ctx, "fetch", "-q", "--no-tags",
+		"--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", st.path,
+		"+"+fetchedRefPrefix+origin.Node+":"+dest)
 	if err != nil {
 		return report, err
 	}
@@ -300,27 +321,37 @@ func cleanIncludes(paths []string) ([]string, error) {
 	return slices.Compact(cleaned), nil
 }
 
-func pushRoot(ctx context.Context, p *peer, origin Origin, root Root) (RootReport, error) {
-	report := RootReport{Dir: root.Dir, Target: root.Target}
+// preparedRoot is a root whose snapshot is built and ready to send.
+type preparedRoot struct {
+	root Root
+	st   *store
+	snap snapshot
+}
+
+func prepareRoot(ctx context.Context, origin Origin, root Root) (preparedRoot, error) {
 	includes, err := cleanIncludes(root.Include)
 	if err != nil {
-		return report, err
+		return preparedRoot{}, err
 	}
 	proj, err := openProject(ctx, root.Dir)
 	if err != nil {
-		return report, err
+		return preparedRoot{}, err
 	}
 	st, err := openStore(ctx, origin.StoreDir, proj)
 	if err != nil {
-		return report, err
+		return preparedRoot{}, err
 	}
 	snap, err := st.buildSnapshot(ctx, proj, includes)
 	if err != nil {
-		return report, err
+		return preparedRoot{}, err
 	}
-	report.Snapshot = snap.id
+	return preparedRoot{root: root, st: st, snap: snap}, nil
+}
 
-	if err := p.send(request{Op: opPush, Dir: root.Target, Snapshot: snap.id, Exclude: snap.exclude}); err != nil {
+func pushRoot(ctx context.Context, p *peer, origin Origin, prep preparedRoot) (RootReport, error) {
+	st, snap := prep.st, prep.snap
+	report := RootReport{Dir: prep.root.Dir, Target: prep.root.Target, Snapshot: snap.id}
+	if err := p.send(request{Op: opPush, Dir: prep.root.Target, Snapshot: snap.id, Exclude: snap.exclude}); err != nil {
 		return report, err
 	}
 	reply, err := p.receiveResponse()
@@ -344,12 +375,10 @@ func pushRoot(ctx context.Context, p *peer, origin Origin, root Root) (RootRepor
 	if err != nil {
 		return report, err
 	}
-	for i, name := range slices.Concat([]string{res.Captured}, res.Dropped) {
-		if (i > 0 || name != "") && !capturePattern.MatchString(name) {
-			return report, errorf(CodeFailed, "the target sent an invalid snapshot name %q", clipMessage(name))
-		}
+	if err := checkNames(res.Dropped, res.Captured, res.Kept); err != nil {
+		return report, err
 	}
-	report.Unchanged, report.Captured, report.Dropped = res.Unchanged, res.Captured, res.Dropped
+	report.Unchanged, report.Captured, report.Kept, report.Dropped = res.Unchanged, res.Captured, res.Kept, res.Dropped
 	if !res.Unchanged {
 		if report.Files, err = countFiles(ctx, st.git, snap.id, bases); err != nil {
 			return report, err
@@ -362,15 +391,15 @@ func pushRoot(ctx context.Context, p *peer, origin Origin, root Root) (RootRepor
 }
 
 // project is a git work tree on the origin that passed the checks sync
-// needs.
+// needs. Its git runs with the git directories pinned.
 type project struct {
-	dir         string
-	git         *gitRunner
-	objects     string
-	index       string
-	infoExclude string
-	head        string
-	branch      string
+	dir       string
+	commonDir string
+	git       *gitRunner
+	objects   string
+	index     string
+	head      string
+	branch    string
 }
 
 func openProject(ctx context.Context, dir string) (*project, error) {
@@ -383,30 +412,30 @@ func openProject(ctx context.Context, dir string) (*project, error) {
 	case !info.IsDir():
 		return nil, errorf(CodeUnsupportedProject, "%s isn't a directory", dir)
 	}
-	g := projectGit(dir)
-	out, err := g.line(ctx, "rev-parse", "--is-bare-repository", "--is-shallow-repository", "--show-object-format",
-		"--path-format=absolute", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude")
+	l, err := findLayout(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Git otherwise rediscovers the layout itself and follows a commondir
+	// file, core.worktree, or a .git file that changed since findLayout.
+	g := projectGit(dir).with("GIT_DIR="+l.gitDir, "GIT_COMMON_DIR="+l.commonDir, "GIT_WORK_TREE="+dir)
+	out, err := g.line(ctx, "rev-parse", "--is-shallow-repository", "--show-object-format")
 	if exitCode(err) > 0 {
-		return nil, errorf(CodeUnsupportedProject, "%s isn't in a git repository; sync works on git work trees", dir)
+		return nil, errorf(CodeUnsupportedProject, "git can't read the repository in %s: %v", l.gitDir, err)
 	}
 	if err != nil {
 		return nil, err
 	}
 	fields := strings.Split(out, "\n")
-	if len(fields) != 6 {
+	if len(fields) != 2 {
 		return nil, fmt.Errorf("git rev-parse in %s: unexpected output %q", dir, out)
 	}
 	switch {
 	case fields[0] == "true":
-		return nil, errorf(CodeUnsupportedProject, "%s is a bare repository; sync needs a work tree", dir)
-	case fields[1] == "true":
 		return nil, errorf(CodeUnsupportedProject,
 			"%s is a shallow clone, which sync doesn't support; run git fetch --unshallow there first", dir)
-	case fields[2] != "sha1":
-		return nil, errorf(CodeUnsupportedProject, "%s uses %s object IDs; sync supports only SHA-1 repositories", dir, fields[2])
-	}
-	if err := checkTopLevel(ctx, g, dir); err != nil {
-		return nil, err
+	case fields[1] != "sha1":
+		return nil, errorf(CodeUnsupportedProject, "%s uses %s object IDs; sync supports only SHA-1 repositories", dir, fields[1])
 	}
 	sparse, err := g.line(ctx, "config", "--type=bool", "--get", "core.sparseCheckout")
 	if err != nil && exitCode(err) != 1 {
@@ -428,46 +457,254 @@ func openProject(ctx context.Context, dir string) (*project, error) {
 		return nil, err
 	}
 	return &project{
-		dir:         dir,
-		git:         g,
-		objects:     fields[3],
-		index:       fields[4],
-		infoExclude: fields[5],
-		head:        head,
-		branch:      branch,
+		dir:       dir,
+		commonDir: l.commonDir,
+		git:       g,
+		objects:   filepath.Join(l.commonDir, "objects"),
+		index:     filepath.Join(l.gitDir, "index"),
+		head:      head,
+		branch:    branch,
 	}, nil
 }
 
-func checkTopLevel(ctx context.Context, g *gitRunner, dir string) error {
-	top, err := g.line(ctx, "rev-parse", "--show-toplevel")
-	if exitCode(err) > 0 {
-		return errorf(CodeUnsupportedProject, "%s isn't the top of a git work tree", dir)
+// layout is where a project's git directory and common directory are.
+type layout struct {
+	gitDir    string
+	commonDir string
+}
+
+// findLayout works out dir's git directories from plain files, without
+// running git, because git follows a commondir file in the git directory
+// to a configuration that can run commands.
+func findLayout(dir string) (l layout, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return l, fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", dir, closeErr))
+		}
+	}()
+	dotGit := filepath.Join(dir, ".git")
+	info, err := root.Lstat(".git")
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return l, errorf(CodeUnsupportedProject, "%s isn't the top of a git work tree: it has no .git", dir)
+	case err != nil:
+		return l, fmt.Errorf("check %s: %w", dotGit, err)
+	case info.IsDir():
+		_, statErr := root.Lstat(filepath.Join(".git", "commondir"))
+		switch {
+		case statErr == nil:
+			return l, errorf(CodeUnsupportedProject,
+				"%s has a commondir file, which can point git at another repository; sync refuses it", dotGit)
+		case !errors.Is(statErr, fs.ErrNotExist):
+			return l, fmt.Errorf("check %s: %w", filepath.Join(dotGit, "commondir"), statErr)
+		}
+		l = layout{gitDir: dotGit, commonDir: dotGit}
+	case info.Mode().IsRegular():
+		if l, err = linkedLayout(root, dir); err != nil {
+			return l, err
+		}
+	default:
+		return l, errorf(CodeUnsupportedProject,
+			"%s isn't the top of a git work tree: its .git is a %s, not a directory or a file", dir, fileKind(info.Mode()))
+	}
+	return l, checkCommonDir(l.commonDir)
+}
+
+// linkedLayout reads the .git file of a linked worktree at dir.
+func linkedLayout(root *os.Root, dir string) (layout, error) {
+	dotGit := filepath.Join(dir, ".git")
+	data, err := readRegularIn(root, ".git", dotGit, maxLayoutBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return layout{}, errorf(CodeUnsupportedProject, "%s isn't the top of a git work tree: its .git disappeared", dir)
 	}
 	if err != nil {
-		return err
+		return layout{}, err
 	}
-	realTop, err := filepath.EvalSymlinks(top)
+	if len(data) > maxLayoutBytes {
+		return layout{}, errorf(CodeUnsupportedProject, "%s is longer than %d bytes", dotGit, maxLayoutBytes)
+	}
+	// Like git, ignore white space at the end.
+	path, ok := strings.CutPrefix(strings.TrimRight(string(data), " \t\r\n\v\f"), "gitdir: ")
+	if !ok || path == "" || strings.ContainsAny(path, "\x00\n") {
+		return layout{}, errorf(CodeUnsupportedProject, "%s isn't a gitdir file: it doesn't hold one gitdir: line", dotGit)
+	}
+	gitDir := resolvePath(dir, path)
+	common, err := readCommondir(dotGit, gitDir)
 	if err != nil {
-		return fmt.Errorf("resolve %s: %w", top, err)
+		return layout{}, err
 	}
-	realDir, err := filepath.EvalSymlinks(dir)
+	name := filepath.Base(gitDir)
+	if filepath.Dir(gitDir) != filepath.Join(common, "worktrees") || name == "." || name == ".." {
+		return layout{}, errorf(CodeUnsupportedProject,
+			"%s names the git directory %s, which isn't a worktree of the repository %s that its commondir file names",
+			dotGit, gitDir, common)
+	}
+	// Git never puts a worktree's repository inside the worktree, and
+	// anything in the work tree can be written from the sandbox.
+	if within(dir, common) || within(dir, gitDir) {
+		return layout{}, errorf(CodeUnsupportedProject,
+			"%s names the git directory %s inside the work tree; sync refuses it", dotGit, gitDir)
+	}
+	return layout{gitDir: gitDir, commonDir: common}, nil
+}
+
+// readCommondir returns the common directory that gitDir's commondir file
+// names.
+func readCommondir(dotGit, gitDir string) (_ string, err error) {
+	info, err := os.Lstat(gitDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", errorf(CodeUnsupportedProject, "%s names the git directory %s, which doesn't exist", dotGit, gitDir)
+	case err != nil:
+		return "", fmt.Errorf("check %s: %w", gitDir, err)
+	case !info.IsDir():
+		return "", errorf(CodeUnsupportedProject,
+			"%s names the git directory %s, which is a %s", dotGit, gitDir, fileKind(info.Mode()))
+	}
+	root, err := os.OpenRoot(gitDir)
 	if err != nil {
-		return fmt.Errorf("resolve %s: %w", dir, err)
+		return "", fmt.Errorf("open %s: %w", gitDir, err)
 	}
-	if realTop != realDir {
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", gitDir, closeErr))
+		}
+	}()
+	file := filepath.Join(gitDir, "commondir")
+	data, err := readRegularIn(root, "commondir", file, maxLayoutBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", errorf(CodeUnsupportedProject,
+			"%s has no commondir file; sync supports a .git file only in a linked worktree", gitDir)
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxLayoutBytes {
+		return "", errorf(CodeUnsupportedProject, "%s is longer than %d bytes", file, maxLayoutBytes)
+	}
+	path := strings.TrimRight(string(data), "\r\n")
+	if path == "" || strings.ContainsAny(path, "\x00\n") {
+		return "", errorf(CodeUnsupportedProject, "%s doesn't hold one path", file)
+	}
+	return resolvePath(gitDir, path), nil
+}
+
+func resolvePath(base, p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(base, p)
+}
+
+// checkCommonDir refuses a repository whose refs or objects could come
+// from another repository: through alternates or through symlinks.
+func checkCommonDir(common string) error {
+	objects := filepath.Join(common, "objects")
+	for _, p := range []string{common, objects, filepath.Join(common, "refs")} {
+		info, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return errorf(CodeUnsupportedProject, "%s doesn't exist; sync needs a complete git repository", p)
+		case err != nil:
+			return fmt.Errorf("check %s: %w", p, err)
+		case !info.IsDir():
+			return errorf(CodeUnsupportedProject, "%s is a %s; sync needs a real directory there", p, fileKind(info.Mode()))
+		}
+	}
+	alternates := filepath.Join(objects, "info", "alternates")
+	_, err := os.Lstat(alternates)
+	switch {
+	case err == nil:
 		return errorf(CodeUnsupportedProject,
-			"%s is inside the git work tree %s; sync the top of the work tree instead", dir, top)
+			"%s exists; sync doesn't support a repository that borrows objects from another", alternates)
+	case !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+		return fmt.Errorf("check %s: %w", alternates, err)
+	}
+	// A symlinked fan-out or pack directory brings in another repository's
+	// objects without naming any of them.
+	for _, dir := range []string{objects, filepath.Join(objects, "pack")} {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read %s: %w", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.Type()&fs.ModeSymlink != 0 {
+				return errorf(CodeUnsupportedProject,
+					"%s is a symlink; sync refuses objects that live outside the repository", filepath.Join(dir, entry.Name()))
+			}
+		}
 	}
 	return nil
 }
 
-// excludeText returns the project's ignore rules that live outside the
-// tree: the repository's info/exclude, then the global ignore file.
-func (p *project) excludeText(ctx context.Context) (string, error) {
-	local, err := readOptionalFile(p.infoExclude)
-	if err != nil {
-		return "", err
+func fileKind(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeSymlink != 0:
+		return "symlink"
+	case mode.IsDir():
+		return "directory"
+	case mode.IsRegular():
+		return "regular file"
+	case mode&fs.ModeNamedPipe != 0:
+		return "named pipe"
+	case mode&fs.ModeSocket != 0:
+		return "socket"
+	case mode&fs.ModeDevice != 0:
+		return "device"
 	}
+	return "special file"
+}
+
+// readRegularIn reads at most limit+1 bytes of name in root. name must be
+// a regular file, not a symlink or anything else, both before it is opened,
+// so that opening can't block on a FIFO, and once open, so that it can't be
+// swapped for another file in between. When name doesn't exist the error
+// wraps fs.ErrNotExist. display names the file in errors.
+func readRegularIn(root *os.Root, name, display string, limit int64) (data []byte, err error) {
+	before, err := root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return nil, fmt.Errorf("read %s: %w", display, fs.ErrNotExist)
+	case err != nil:
+		return nil, fmt.Errorf("check %s: %w", display, err)
+	case !before.Mode().IsRegular():
+		return nil, errorf(CodeUnsupportedProject,
+			"%s is a %s; sync reads only a regular file there", display, fileKind(before.Mode()))
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", display, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", display, closeErr))
+		}
+	}()
+	after, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("check %s: %w", display, err)
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return nil, errorf(CodeUnsupportedProject, "%s changed while sync opened it", display)
+	}
+	data, err = io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", display, err)
+	}
+	return data, nil
+}
+
+// excludeText returns the project's ignore rules that live outside the
+// tree: the global ignore file, then the repository's info/exclude, which
+// git gives precedence by reading it later.
+func (p *project) excludeText(ctx context.Context) (string, error) {
 	globalPath, err := p.globalExcludesFile(ctx)
 	if err != nil {
 		return "", err
@@ -478,15 +715,40 @@ func (p *project) excludeText(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
-	text := string(local) + "\n" + string(global)
+	localPath := filepath.Join(p.commonDir, "info", "exclude")
+	local, err := p.readInfoExclude(localPath)
+	if err != nil {
+		return "", err
+	}
+	text := string(global) + "\n" + string(local)
 	if len(text) > maxExcludeBytes {
 		return "", errorf(CodeUnsupportedProject,
-			"the ignore rules in %s and %s total more than %d bytes", p.infoExclude, globalPath, maxExcludeBytes)
+			"the ignore rules in %s and %s total more than %d bytes", globalPath, localPath, maxExcludeBytes)
 	}
 	if !utf8.ValidString(text) {
-		return "", errorf(CodeUnsupportedProject, "the ignore rules in %s or %s aren't valid UTF-8", p.infoExclude, globalPath)
+		return "", errorf(CodeUnsupportedProject, "the ignore rules in %s or %s aren't valid UTF-8", globalPath, localPath)
 	}
 	return text, nil
+}
+
+// readInfoExclude reads the repository's info/exclude through a root on
+// the common directory, which the sandbox can write, so that a symlink
+// there can't send another file to the target.
+func (p *project) readInfoExclude(display string) (data []byte, err error) {
+	root, err := os.OpenRoot(p.commonDir)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", p.commonDir, err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", p.commonDir, closeErr))
+		}
+	}()
+	data, err = readRegularIn(root, filepath.Join("info", "exclude"), display, maxExcludeBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return data, err
 }
 
 func (p *project) globalExcludesFile(ctx context.Context) (string, error) {
@@ -513,12 +775,20 @@ func (p *project) globalExcludesFile(ctx context.Context) (string, error) {
 }
 
 // readOptionalFile reads at most one byte more than maxExcludeBytes from
-// path, and nothing when path doesn't exist.
+// path, and nothing when path doesn't exist. It follows symlinks, because
+// path comes from configuration the sandbox can't write, but reads only a
+// regular file.
 func readOptionalFile(path string) (data []byte, err error) {
-	f, err := os.Open(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("check %s: %w", path, err)
+	case !info.Mode().IsRegular():
+		return nil, errorf(CodeUnsupportedProject, "%s is a %s; sync reads only a regular file there", path, fileKind(info.Mode()))
 	}
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -527,6 +797,12 @@ func readOptionalFile(path string) (data []byte, err error) {
 			err = errors.Join(err, fmt.Errorf("close %s: %w", path, closeErr))
 		}
 	}()
+	if info, err = f.Stat(); err != nil {
+		return nil, fmt.Errorf("check %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errorf(CodeUnsupportedProject, "%s changed while sync opened it", path)
+	}
 	data, err = io.ReadAll(io.LimitReader(f, maxExcludeBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
@@ -601,12 +877,12 @@ func (s *store) buildSnapshot(ctx context.Context, proj *project, includes []str
 	if err := copyFileIfExists(proj.index, index); err != nil {
 		return snap, err
 	}
-	g := proj.git.with(
+	g := proj.git.withArgs(stagingArgs...).with(
 		"GIT_INDEX_FILE="+index,
 		"GIT_OBJECT_DIRECTORY="+filepath.Join(s.path, "objects"),
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES="+proj.objects,
 	)
-	if _, err := g.run(ctx, "add", "-A", "--", "."); err != nil {
+	if err := clearIndexFlags(ctx, g); err != nil {
 		return snap, err
 	}
 	present, err := existingPaths(includes, func(p string) error {
@@ -614,6 +890,12 @@ func (s *store) buildSnapshot(ctx context.Context, proj *project, includes []str
 		return err
 	})
 	if err != nil {
+		return snap, err
+	}
+	if err := checkFiltersBeforeStaging(ctx, g, present); err != nil {
+		return snap, err
+	}
+	if _, err := g.run(ctx, "add", "-A", "--", "."); err != nil {
 		return snap, err
 	}
 	if err := addForced(ctx, g, present); err != nil {
@@ -640,6 +922,75 @@ func (s *store) buildSnapshot(ctx context.Context, proj *project, includes []str
 	return snapshot{id: id, exclude: exclude}, nil
 }
 
+// clearIndexFlags clears the assume-unchanged and skip-worktree bits in the
+// index g uses, so that git add looks at every tracked file.
+func clearIndexFlags(ctx context.Context, g *gitRunner) error {
+	out, err := g.run(ctx, "ls-files", "-z", "-v")
+	if err != nil {
+		return err
+	}
+	var assumed, skipped bytes.Buffer
+	for entry := range bytes.SplitSeq(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		if len(entry) < 3 || entry[1] != ' ' {
+			return fmt.Errorf("git ls-files: malformed entry %q", entry)
+		}
+		tag, path := entry[0], entry[2:]
+		// -v shows assume-unchanged entries in lowercase. Unmerged entries
+		// (M) have no stage-0 entry to update.
+		if tag == 'M' || tag == 'm' {
+			continue
+		}
+		if tag >= 'a' && tag <= 'z' {
+			assumed.Write(path)
+			assumed.WriteByte(0)
+		}
+		if tag == 'S' || tag == 's' {
+			skipped.Write(path)
+			skipped.WriteByte(0)
+		}
+	}
+	// update-index applies only the first of these options to a path, so
+	// each needs its own run.
+	for _, pass := range []struct {
+		option string
+		paths  *bytes.Buffer
+	}{{"--no-assume-unchanged", &assumed}, {"--no-skip-worktree", &skipped}} {
+		if pass.paths.Len() == 0 {
+			continue
+		}
+		if _, err := g.runInput(ctx, pass.paths, "update-index", "-z", pass.option, "--stdin"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkFiltersBeforeStaging refuses files with a filter attribute among
+// those git add would stage: tracked files, untracked files git doesn't
+// ignore, and every file under the included paths. git add would run the
+// filter.
+func checkFiltersBeforeStaging(ctx context.Context, g *gitRunner, includes []string) error {
+	lists := [][]string{
+		{"ls-files", "-z"},
+		{"ls-files", "-z", "--others", "--exclude-standard"},
+	}
+	if len(includes) > 0 {
+		lists = append(lists, slices.Concat([]string{"ls-files", "-z", "--others", "--"}, includes))
+	}
+	var paths bytes.Buffer
+	for _, args := range lists {
+		out, err := g.run(ctx, args...)
+		if err != nil {
+			return err
+		}
+		paths.Write(out)
+	}
+	return checkFilters(ctx, g, &paths)
+}
+
 // checkIndex refuses gitlinks and files with a filter attribute in the
 // index g uses.
 func checkIndex(ctx context.Context, g *gitRunner) error {
@@ -663,10 +1014,16 @@ func checkIndex(ctx context.Context, g *gitRunner) error {
 		paths.Write(path)
 		paths.WriteByte(0)
 	}
+	return checkFilters(ctx, g, &paths)
+}
+
+// checkFilters refuses any of the NUL-terminated paths that has a filter
+// attribute.
+func checkFilters(ctx context.Context, g *gitRunner, paths *bytes.Buffer) error {
 	if paths.Len() == 0 {
 		return nil
 	}
-	attrs, err := g.runInput(ctx, &paths, "check-attr", "--stdin", "-z", "filter")
+	attrs, err := g.runInput(ctx, paths, "check-attr", "--stdin", "-z", "filter")
 	if err != nil {
 		return err
 	}
@@ -699,7 +1056,19 @@ func existingPaths(paths []string, lstat func(string) error) ([]string, error) {
 	return present, nil
 }
 
+// copyFileIfExists copies the regular file src to the new file dst, and
+// does nothing when src doesn't exist. Anything other than a regular file
+// at src is refused, so that a FIFO can't block the copy.
 func copyFileIfExists(src, dst string) (err error) {
+	before, err := os.Lstat(src)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("check %s: %w", src, err)
+	case !before.Mode().IsRegular():
+		return errorf(CodeUnsupportedProject, "%s is a %s; sync reads only a regular file there", src, fileKind(before.Mode()))
+	}
 	in, err := os.Open(src)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -712,6 +1081,13 @@ func copyFileIfExists(src, dst string) (err error) {
 			err = errors.Join(err, fmt.Errorf("close %s: %w", src, closeErr))
 		}
 	}()
+	after, err := in.Stat()
+	if err != nil {
+		return fmt.Errorf("check %s: %w", src, err)
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return errorf(CodeUnsupportedProject, "%s changed while sync opened it", src)
+	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
@@ -746,6 +1122,50 @@ func (s *store) commonBases(ctx context.Context, haves []string) ([]string, erro
 		}
 	}
 	return bases, nil
+}
+
+// fetchBases returns the commits a fetch offers the target as pack bases:
+// the snapshot last sent to node and the capture last fetched from it, each
+// only when the store still has every object it reaches beyond head, then
+// head.
+func (s *store) fetchBases(ctx context.Context, node, head string) ([]string, error) {
+	var bases []string
+	for _, ref := range []string{sentRefPrefix + node, fetchedRefPrefix + node} {
+		id, err := resolveCommit(ctx, s.git, ref)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" || id == head || slices.Contains(bases, id) {
+			continue
+		}
+		ok, err := s.hasAllObjects(ctx, id, head)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			bases = append(bases, id)
+		}
+	}
+	return append(bases, head), nil
+}
+
+// hasAllObjects reports whether the store has every object that id reaches
+// and head doesn't. The store borrows the project's loose objects, which
+// the project's garbage collection can remove.
+func (s *store) hasAllObjects(ctx context.Context, id, head string) (bool, error) {
+	out, err := s.git.run(ctx, "rev-list", "--objects", "--missing=print", id, "--not", head)
+	if exitCode(err) > 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for line := range bytes.SplitSeq(out, []byte{'\n'}) {
+		if bytes.HasPrefix(line, []byte{'?'}) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // limitedReader counts what it reads and fails once more than max bytes
