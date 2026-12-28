@@ -423,6 +423,67 @@ func TestGrantResolvesPaths(t *testing.T) {
 		calls[len(calls)-1])
 }
 
+func TestGrantRefusedWhileProjectInUse(t *testing.T) {
+	h := newHarness(t)
+	project, lib := newOriginRepo(t), newOriginRepo(t)
+	projectTarget, libTarget := newTarget(t), newTarget(t)
+	h.mustPush(Root{Dir: project, Target: projectTarget}, Root{Dir: lib, Target: libTarget})
+	calls := len(h.grantCalls())
+	h.setInUse(errors.New("instance 7f3a is running in this directory"))
+
+	resps, err := serveRaw(t, h.server, request{Op: opGrant, Dir: projectTarget})
+
+	e := requireCode(t, err, CodeInUse)
+	assert.Equal(t, "instance 7f3a is running in this directory", e.Message)
+	require.Len(t, resps, 1)
+	require.NotNil(t, resps[0].Error)
+	assert.Equal(t, CodeInUse, resps[0].Error.Code)
+	assert.Contains(t, resps[0].Error.Message, "instance 7f3a is running")
+	assert.Len(t, h.grantCalls(), calls)
+}
+
+func TestGrantAsksInUseAboutProjectWhileLocked(t *testing.T) {
+	h := newHarness(t)
+	project, lib := newOriginRepo(t), newOriginRepo(t)
+	projectTarget, libTarget := newTarget(t), newTarget(t)
+	h.mustPush(Root{Dir: project, Target: projectTarget}, Root{Dir: lib, Target: libTarget})
+	link := filepath.Join(t.TempDir(), "project")
+	require.NoError(t, os.Symlink(projectTarget, link))
+	var (
+		asked    []string
+		holdErrs []error
+	)
+	// serveRaw runs Serve on the test goroutine, so InUse needs no locking.
+	h.server.InUse = func(ctx context.Context, dir string) error {
+		asked = append(asked, dir)
+		for _, held := range []string{dir, realTarget(t, libTarget)} {
+			holdCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			release, err := HoldMirrors(holdCtx, h.server.StateDir, held)
+			cancel()
+			if err == nil {
+				err = errors.Join(fmt.Errorf("%s wasn't locked", held), release())
+			}
+			holdErrs = append(holdErrs, err)
+		}
+		return nil
+	}
+
+	resps, err := serveRaw(t, h.server, request{Op: opGrant, Dir: link, Roots: []string{libTarget}})
+
+	require.NoError(t, err)
+	require.Len(t, resps, 1)
+	assert.Nil(t, resps[0].Error)
+	assert.Equal(t, []string{realTarget(t, projectTarget)}, asked)
+	require.Len(t, holdErrs, 2)
+	for _, holdErr := range holdErrs {
+		assert.ErrorIs(t, holdErr, context.DeadlineExceeded)
+	}
+	calls := h.grantCalls()
+	require.NotEmpty(t, calls)
+	assert.Equal(t, grantCall{project: realTarget(t, projectTarget), roots: []string{realTarget(t, libTarget)}},
+		calls[len(calls)-1])
+}
+
 func TestMirrorIgnoresPlantedConfig(t *testing.T) {
 	h := newHarness(t)
 	src := newOriginRepo(t)

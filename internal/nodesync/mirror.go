@@ -42,7 +42,9 @@ type Server struct {
 	// created with mode 0700.
 	StateDir string
 	// InUse returns an error naming what on this machine is using dir.
-	// It is required.
+	// Server asks it while holding dir's lock: a push about its target, and
+	// a grant about its project, so a project's grants never change while
+	// an instance runs in it. It is required.
 	InUse func(ctx context.Context, dir string) error
 	// Grant records that programs confined to project may read roots.
 	// It is required.
@@ -513,6 +515,9 @@ func (s *Server) captureNewest(ctx context.Context, m *mirror) (captureResult, [
 	return chosen, dropped, err
 }
 
+// grant records the extra roots of a project. It refuses while the project
+// is in use: an instance running there mounted the roots its grants listed
+// when it started, and InUse learns which roots are in use from the grants.
 func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
 	project, err := resolveTargetDir(req.Dir)
 	if err != nil {
@@ -539,6 +544,9 @@ func (s *Server) grant(ctx context.Context, p *peer, req request) (err error) {
 		if _, err := s.openMirror(dir); err != nil {
 			return err
 		}
+	}
+	if err := s.InUse(ctx, project); err != nil {
+		return &Error{Code: CodeInUse, Message: err.Error()}
 	}
 	if err := s.Grant(ctx, project, roots); err != nil {
 		return errorf(CodeFailed, "grant %s access to its extra roots: %v", project, err)
