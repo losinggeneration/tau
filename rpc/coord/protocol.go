@@ -4,11 +4,13 @@ package coord
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -39,6 +41,9 @@ const (
 	TypeSyncProject      = "sync_project"
 	TypeSessionDirectory = "session_directory"
 	TypeLocateSession    = "locate_session"
+	// TypeListSessions lists the sessions saved for a project. Only a
+	// response to it carries Sessions.
+	TypeListSessions     = "list_sessions"
 	TypeWatchInstances   = "watch_instances"
 	TypeUnwatchInstances = "unwatch_instances"
 	TypeInstanceUpdate   = "instance_update"
@@ -95,6 +100,11 @@ const OperationInstanceReplacement = "instance_replacement"
 // OperationInstanceRename opts clients into instance names.
 const OperationInstanceRename = "instance_rename"
 
+// OperationInstanceNodes opts clients into instances on other nodes. A
+// coordinator advertises it, and every operation added after it, only to
+// clients whose hello carries it.
+const OperationInstanceNodes = "instance_nodes"
+
 // MaxInstanceNameBytes bounds a user-assigned instance name.
 const MaxInstanceNameBytes = 128
 
@@ -105,8 +115,11 @@ const MaxInstancePromptBytes = 256
 const (
 	RoleClient = "client"
 	RoleWorker = "worker"
-	// RolePeer is another node's coordinator. It may only list nodes, and
-	// sees only this node; every other request is refused as unauthorized.
+	// RolePeer is another node's coordinator. It sees only this node and
+	// its own instances. It may list nodes, run commands, list, watch,
+	// attach to, command and stop instances that run in the sandbox, and
+	// list and resume saved sessions; anything else is refused as
+	// unauthorized.
 	RolePeer = "peer"
 )
 
@@ -144,6 +157,8 @@ const (
 	LinkConnected    = "connected"
 	LinkDisconnected = "disconnected"
 	LinkExited       = "exited"
+	// LinkUnreachable marks a remote instance whose node can't be reached.
+	LinkUnreachable = "unreachable"
 )
 
 // Error codes.
@@ -161,9 +176,12 @@ const (
 	CodeOutcomeUnknown     = "outcome_unknown"
 	CodeResyncRequired     = "resync_required"
 	CodeWorkerLinkLost     = "worker_link_lost"
-	CodeConflict           = "conflict"
-	CodeBusy               = "busy"
-	CodeSyncFailed         = "sync_failed"
+	// CodeNodeLinkLost ends a subscription to a remote instance when its
+	// node's link drops.
+	CodeNodeLinkLost = "node_link_lost"
+	CodeConflict     = "conflict"
+	CodeBusy         = "busy"
+	CodeSyncFailed   = "sync_failed"
 	// CodeClockSkew definitely refuses a launch request ID whose timestamp is
 	// outside the receipt window although it was never recorded. Nothing was
 	// started; a new ID from a corrected clock may be used.
@@ -206,9 +224,17 @@ const (
 )
 
 const (
+	// MaxOperations bounds the operations a hello or welcome may carry.
+	MaxOperations = 64
+	// MaxListedInstances bounds the instances one frame may carry.
+	MaxListedInstances = 256
+	// MaxListedSessions bounds the saved sessions one frame may carry.
+	MaxListedSessions = 256
+)
+
+const (
 	maxIDBytes         = 256
 	maxTextBytes       = 4096
-	maxInstances       = maxWorkers
 	maxNodes           = maxPeers + 1
 	maxNodeDetailBytes = 256
 	maxSyncRoots       = 16
@@ -298,7 +324,9 @@ type Frame struct {
 	CoordinatorTimeUnixMS int64 `json:"coordinator_time_unix_ms,omitempty"`
 	// Name labels the worker launched by start_instance.
 	Name string `json:"name,omitempty"`
-	// Node is a configured node's name on a sync_project request.
+	// Node is the configured node a sync_project, run_command,
+	// list_sessions or start_instance request is for. Empty means this
+	// coordinator's own machine.
 	Node   string `json:"node,omitempty"`
 	Action string `json:"action,omitempty"`
 	// Capture names the captured snapshot a sync_project fetch asks for.
@@ -313,6 +341,81 @@ type Frame struct {
 	Outcome *CommandOutcome `json:"outcome,omitempty"`
 	// Acked counts command_update frames handled, on a command_ack frame.
 	Acked int `json:"acked,omitempty"`
+	// Sessions is the answer to list_sessions.
+	Sessions []SessionSummary `json:"sessions,omitempty"`
+}
+
+// SessionSummary describes one saved session.
+type SessionSummary struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	CWD  string `json:"cwd,omitempty"`
+	// Created, LastModified and PinnedAt are timestamps as the session
+	// store writes them.
+	Created      string        `json:"created,omitempty"`
+	LastModified string        `json:"last_modified,omitempty"`
+	Model        string        `json:"model,omitempty"`
+	Status       string        `json:"status,omitempty"`
+	MessageCount int           `json:"message_count,omitempty"`
+	FirstPrompt  string        `json:"first_prompt,omitempty"`
+	Pinned       bool          `json:"pinned,omitempty"`
+	PinnedAt     string        `json:"pinned_at,omitempty"`
+	Tokens       SessionTokens `json:"tokens,omitzero"`
+	ParentID     string        `json:"parent_id,omitempty"`
+}
+
+// SessionTokens counts the tokens a saved session used.
+type SessionTokens struct {
+	Input       int `json:"input,omitempty"`
+	Output      int `json:"output,omitempty"`
+	CachedInput int `json:"cached_input,omitempty"`
+}
+
+func (s *SessionSummary) validate() error {
+	if s.MessageCount < 0 || s.Tokens.Input < 0 || s.Tokens.Output < 0 || s.Tokens.CachedInput < 0 {
+		return fmt.Errorf("%w: negative session count", ErrInvalidFrame)
+	}
+	for _, v := range s.idFields() {
+		if len(*v) > maxIDBytes {
+			return fmt.Errorf("%w: session field exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+		}
+	}
+	if len(s.Name) > MaxInstancePromptBytes || len(s.FirstPrompt) > MaxInstancePromptBytes {
+		return fmt.Errorf("%w: session name or prompt exceeds %d bytes", ErrInvalidFrame, MaxInstancePromptBytes)
+	}
+	if len(s.CWD) > maxTextBytes {
+		return fmt.Errorf("%w: session cwd exceeds %d bytes", ErrInvalidFrame, maxTextBytes)
+	}
+	return nil
+}
+
+func (s *SessionSummary) idFields() []*string {
+	return []*string{&s.ID, &s.Model, &s.Status, &s.ParentID, &s.Created, &s.LastModified, &s.PinnedAt}
+}
+
+// BoundSessions returns the MaxListedSessions most recently modified of
+// sessions, newest first, with every field clipped to what a frame accepts.
+// It doesn't modify sessions.
+func BoundSessions(sessions []SessionSummary) []SessionSummary {
+	out := slices.Clone(sessions)
+	slices.SortStableFunc(out, func(a, b SessionSummary) int { return cmp.Compare(b.LastModified, a.LastModified) })
+	if len(out) > MaxListedSessions {
+		out = out[:MaxListedSessions]
+	}
+	for i := range out {
+		s := &out[i]
+		for _, v := range s.idFields() {
+			*v = clipText(*v, maxIDBytes)
+		}
+		s.Name = clipText(s.Name, MaxInstancePromptBytes)
+		s.FirstPrompt = clipText(s.FirstPrompt, MaxInstancePromptBytes)
+		s.CWD = clipText(s.CWD, maxTextBytes)
+		s.MessageCount = max(s.MessageCount, 0)
+		s.Tokens.Input = max(s.Tokens.Input, 0)
+		s.Tokens.Output = max(s.Tokens.Output, 0)
+		s.Tokens.CachedInput = max(s.Tokens.CachedInput, 0)
+	}
+	return out
 }
 
 // CommandRun describes the command a run_command request starts.
@@ -564,6 +667,9 @@ type Instance struct {
 	// Unsafe marks an instance started outside the sandbox. The coordinator
 	// sets it from the launch; a worker can't claim it.
 	Unsafe bool `json:"unsafe,omitempty"`
+	// Node is the configured name of the node the instance runs on. Empty
+	// means this coordinator's own machine.
+	Node string `json:"node,omitempty"`
 }
 
 // Node link states.
@@ -691,7 +797,7 @@ func decodeFrame(line []byte) (Frame, error) {
 
 func isFrameType(t string) bool {
 	switch t {
-	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
+	case TypeHello, TypeWelcome, TypeListInstances, TypeListNodes, TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeListSessions, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach,
 		TypeDetach, TypeCommand, TypeStopInstance, TypeResponse, TypeEvent, TypeRegister,
 		TypeWatchInstances, TypeUnwatchInstances, TypeInstanceUpdate, TypeInstanceReplacement, TypePing, TypePong,
 		TypeRunCommand, TypeCancelCommand, TypeCommandUpdate, TypeCommandAck:
@@ -727,7 +833,7 @@ func (f *Frame) validate() error {
 	if f.Error != nil && (len(f.Error.Code) > maxIDBytes || len(f.Error.Message) > maxTextBytes) {
 		return fmt.Errorf("%w: error exceeds limits", ErrInvalidFrame)
 	}
-	if len(f.Operations) > 16 {
+	if len(f.Operations) > MaxOperations {
 		return fmt.Errorf("%w: too many operations", ErrInvalidFrame)
 	}
 	for _, op := range f.Operations {
@@ -740,8 +846,8 @@ func (f *Frame) validate() error {
 			return err
 		}
 	}
-	if len(f.Instances) > maxInstances {
-		return fmt.Errorf("%w: more than %d instances", ErrInvalidFrame, maxInstances)
+	if len(f.Instances) > MaxListedInstances {
+		return fmt.Errorf("%w: more than %d instances", ErrInvalidFrame, MaxListedInstances)
 	}
 	for i := range f.Instances {
 		if err := f.Instances[i].validate(); err != nil {
@@ -753,6 +859,14 @@ func (f *Frame) validate() error {
 	}
 	for i := range f.Nodes {
 		if err := f.Nodes[i].validate(); err != nil {
+			return err
+		}
+	}
+	if len(f.Sessions) > MaxListedSessions {
+		return fmt.Errorf("%w: more than %d sessions", ErrInvalidFrame, MaxListedSessions)
+	}
+	for i := range f.Sessions {
+		if err := f.Sessions[i].validate(); err != nil {
 			return err
 		}
 	}
@@ -784,7 +898,7 @@ func (i *Instance) validate() error {
 	if i.PendingInputs < 0 {
 		return fmt.Errorf("%w: negative pending input count", ErrInvalidFrame)
 	}
-	for _, s := range []string{i.ID, i.NodeID, i.SessionID, i.State, i.LaunchRequestID, i.LinkState, i.BuildID, i.StateDetail.Provider, i.StateDetail.Target} {
+	for _, s := range []string{i.ID, i.NodeID, i.Node, i.SessionID, i.State, i.LaunchRequestID, i.LinkState, i.BuildID, i.StateDetail.Provider, i.StateDetail.Target} {
 		if len(s) > maxIDBytes {
 			return fmt.Errorf("%w: instance identifier exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
 		}

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,11 @@ const (
 	heartbeatInterval = 2 * time.Second
 	heartbeatTimeout  = 8 * time.Second
 )
+
+// maxPeerClients bounds the other nodes' coordinators connected at once,
+// apart from maxClients so they can't take local clients' slots. Tests
+// shrink it.
+var maxPeerClients = 32
 
 var shutdownCommand = json.RawMessage(`{"type":"shutdown"}`)
 
@@ -106,6 +112,7 @@ type coordinator struct {
 	resolveDir     func(string) (string, error)
 	sessionDir     SessionDirectoryFunc
 	locateSession  SessionLocatorFunc
+	sessionList    SessionListFunc
 	workerBuild    func() string
 	directoryReads chan struct{}
 	wg             sync.WaitGroup
@@ -127,10 +134,12 @@ type coordinator struct {
 	nodeCommand NodeCommandFunc
 	nodeDir     func(Peer, string) string
 
-	buildMu          sync.Mutex
-	mu               sync.Mutex
-	launchBuild      string
-	clients          map[string]*client
+	buildMu     sync.Mutex
+	mu          sync.Mutex
+	launchBuild string
+	clients     map[string]*client
+	// peerClients counts the clients in clients that are peers.
+	peerClients      int
 	workers          map[string]*worker
 	launches         map[string]*pendingLaunch
 	startingIDs      map[string]struct{}
@@ -164,12 +173,14 @@ type client struct {
 	instanceRename  bool
 	instanceBuild   bool
 	replacements    bool
+	// instanceNodes marks a local client that asked to see instances on
+	// other nodes.
+	instanceNodes bool
 	// commands holds the commands a peer runs here, by request ID.
 	commands map[string]*peerCommand
-	// lastPong is when a peer running commands last answered a ping.
-	lastPong time.Time
-	// heartbeat marks a running heartbeat for a peer's commands.
-	heartbeat bool
+	// lastHeard is when a frame from a peer was last read, in Unix
+	// nanoseconds.
+	lastHeard atomic.Int64
 	// remoteCommands holds the commands relayed to nodes for this client, by
 	// request ID.
 	remoteCommands map[string]*remoteCommand
@@ -463,10 +474,11 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 	if identity == "" {
 		identity = uuid.NewString()
 	}
+	peer := hello.Role == RolePeer
 	co.mu.Lock()
-	if len(co.clients) >= maxClients {
+	if rejection := co.admitClient(hello.Role); rejection != nil {
 		co.mu.Unlock()
-		reject(link, &Error{Code: CodeLimitExceeded, Message: "too many clients"})
+		reject(link, rejection)
 		return
 	}
 	ctx, cancel := context.WithCancel(co.ctx)
@@ -476,39 +488,23 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		link:            link,
 		ctx:             ctx,
 		cancel:          cancel,
-		peer:            hello.Role == RolePeer,
+		peer:            peer,
 		pending:         make(map[string]pendingRef),
 		subs:            make(map[string]struct{}),
 		instancePrompts: slices.Contains(hello.Operations, OperationInstancePrompts),
 		instanceNames:   slices.Contains(hello.Operations, OperationInstanceNames),
 		instanceRename:  slices.Contains(hello.Operations, OperationInstanceRename),
 		instanceBuild:   slices.Contains(hello.Operations, OperationInstanceBuild),
-		replacements:    slices.Contains(hello.Operations, OperationInstanceReplacement),
+		replacements:    !peer && slices.Contains(hello.Operations, OperationInstanceReplacement),
+		instanceNodes:   !peer && slices.Contains(hello.Operations, OperationInstanceNodes),
 	}
 	co.clients[c.id] = c
-	var ops []string
-	if !c.peer {
-		ops = []string{
-			TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance,
-			TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch,
-		}
-		if co.sessionDir != nil {
-			ops = append(ops, TypeSessionDirectory)
-		}
-		if co.locateSession != nil {
-			ops = append(ops, TypeLocateSession)
-		}
+	if peer {
+		co.peerClients++
+		c.lastHeard.Store(time.Now().UnixNano())
+		co.wg.Go(func() { co.heartbeat(c) })
 	}
-	if co.localNode != nil {
-		ops = append(ops, TypeListNodes)
-	}
-	if !c.peer && co.projectSync != nil && co.peers != nil {
-		ops = append(ops, TypeSyncProject)
-	}
-	if (c.peer && co.runsNodeCommands()) || (!c.peer && co.peers != nil) {
-		ops = append(ops, TypeRunCommand)
-	}
-	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: ops, Limits: protocolLimits()})
+	send(link, Frame{Type: TypeWelcome, Version: Version, Role: hello.Role, CoordinatorTimeUnixMS: time.Now().UnixMilli(), Generation: co.generation, PID: os.Getpid(), ClientID: c.identity, Operations: co.welcomeOperations(c), Limits: protocolLimits()})
 	co.mu.Unlock()
 	defer co.dropClient(c)
 
@@ -517,9 +513,12 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		if err != nil {
 			return
 		}
-		if c.peer && f.Type != TypeListNodes {
-			co.handlePeer(c, f)
-			continue
+		if c.peer {
+			c.lastHeard.Store(time.Now().UnixNano())
+			if f.Type != TypeListNodes {
+				co.handlePeer(c, f)
+				continue
+			}
 		}
 		if f.Type == TypeSessionDirectory {
 			co.lookupSessionDirectory(c, f)
@@ -527,6 +526,10 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		}
 		if f.Type == TypeLocateSession {
 			co.lookupSession(c, f)
+			continue
+		}
+		if f.Type == TypeListSessions {
+			co.listSessions(c, f)
 			continue
 		}
 		if f.Type == TypeListNodes {
@@ -545,11 +548,81 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 			co.controlRemote(c, f)
 			continue
 		}
-		if c.instanceBuild && (f.Type == TypeListInstances || f.Type == TypeWatchInstances) {
-			co.refreshLaunchBuild()
-		}
-		co.handleClient(c, f)
+		co.serveInstances(c, f)
 	}
+}
+
+// admitClient requires co.mu. Peers and local clients have separate budgets.
+func (co *coordinator) admitClient(role string) *Error {
+	if role == RolePeer {
+		if co.peerClients >= maxPeerClients {
+			return &Error{Code: CodeLimitExceeded, Message: "too many node links"}
+		}
+		return nil
+	}
+	if len(co.clients)-co.peerClients >= maxClients {
+		return &Error{Code: CodeLimitExceeded, Message: "too many clients"}
+	}
+	return nil
+}
+
+// welcomeOperations requires co.mu. Binaries built before instance_nodes
+// reject a welcome with more than 16 operations, so a local client sees the
+// operations added since only when its hello opted in.
+func (co *coordinator) welcomeOperations(c *client) []string {
+	if c.peer {
+		var ops []string
+		if co.localNode != nil {
+			ops = append(ops, TypeListNodes)
+		}
+		if co.runsNodeCommands() {
+			ops = append(ops, TypeRunCommand)
+		}
+		ops = append(ops,
+			TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeAttach, TypeDetach, TypeCommand,
+			TypeStopInstance, OperationSavedSessionLaunch,
+		)
+		if co.sessionList != nil {
+			ops = append(ops, TypeListSessions)
+		}
+		return ops
+	}
+	ops := []string{
+		TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeStartInstance, TypeStartUnsafeInstance,
+		TypeAttach, TypeDetach, TypeCommand, TypeStopInstance, OperationSavedSessionLaunch,
+	}
+	if co.sessionDir != nil {
+		ops = append(ops, TypeSessionDirectory)
+	}
+	if co.locateSession != nil {
+		ops = append(ops, TypeLocateSession)
+	}
+	if co.localNode != nil {
+		ops = append(ops, TypeListNodes)
+	}
+	if co.projectSync != nil && co.peers != nil {
+		ops = append(ops, TypeSyncProject)
+	}
+	if co.peers != nil {
+		ops = append(ops, TypeRunCommand)
+	}
+	if c.instanceNodes {
+		if co.peers != nil {
+			ops = append(ops, OperationInstanceNodes)
+		}
+		if co.sessionList != nil {
+			ops = append(ops, TypeListSessions)
+		}
+	}
+	return ops
+}
+
+// serveInstances serves an instance request from a local client or a peer.
+func (co *coordinator) serveInstances(c *client, f Frame) {
+	if c.instanceBuild && (f.Type == TypeListInstances || f.Type == TypeWatchInstances) {
+		co.refreshLaunchBuild()
+	}
+	co.handleClient(c, f)
 }
 
 func (co *coordinator) serveWorker(link *Link, hello Frame) {
@@ -694,6 +767,9 @@ func (co *coordinator) dropClient(c *client) {
 	defer co.mu.Unlock()
 	c.cancel()
 	delete(co.clients, c.id)
+	if c.peer {
+		co.peerClients--
+	}
 	for _, ref := range c.pending {
 		if w := co.workers[ref.instanceID]; w != nil && ref.routeID != "" {
 			delete(w.routes, ref.routeID)
@@ -1118,6 +1194,12 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 		replyError(c, f, CodeDuplicateID, "request id already in flight")
 		return
 	}
+	if c.peer {
+		if e := co.authorizePeer(f); e != nil {
+			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: e})
+			return
+		}
+	}
 	switch f.Type {
 	case TypeListInstances:
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Generation: co.generation, Instances: co.instances(c)})
@@ -1195,9 +1277,55 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 	}
 }
 
+// authorizePeer decides what a peer's request may do here. It requires
+// co.mu, held until the request is served, so the worker it checks is the
+// one the request acts on. A type it doesn't name is refused.
+func (co *coordinator) authorizePeer(f Frame) *Error {
+	switch f.Type {
+	case TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeDetach:
+		return nil
+	case TypeAttach, TypeCommand, TypeStopInstance:
+		if w := co.workers[f.InstanceID]; w != nil && w.instance.Unsafe {
+			return unsafeInstanceRefusal()
+		}
+		return nil
+	case TypeStartUnsafeInstance:
+		return &Error{Code: CodeUnauthorized, Message: "a node link can't start an instance outside the sandbox"}
+	case TypeStartInstance:
+		switch {
+		case f.Node != "":
+			return &Error{Code: CodeInvalidFrame, Message: "a node resumes saved sessions only for itself"}
+		case co.unsandboxed:
+			return &Error{Code: CodeUnauthorized, Message: "this node runs its instances outside the sandbox"}
+		case f.SessionID == "":
+			return &Error{Code: CodeUnauthorized, Message: "a node link can only resume a saved session"}
+		}
+		// startInstance answers with a live worker for the session or the
+		// launch request ID instead of launching.
+		for _, w := range co.workers {
+			if !w.instance.Unsafe || w.instance.LinkState == LinkExited {
+				continue
+			}
+			if w.instance.SessionID == f.SessionID || (f.RequestID != "" && w.instance.LaunchRequestID == f.RequestID) {
+				return unsafeInstanceRefusal()
+			}
+		}
+		return nil
+	}
+	return &Error{Code: CodeUnauthorized, Message: "not available to peers"}
+}
+
+func unsafeInstanceRefusal() *Error {
+	return &Error{Code: CodeUnauthorized, Message: "instance runs outside the sandbox; control it from its own machine"}
+}
+
 func (co *coordinator) startInstance(c *client, f Frame) {
 	if f.RequestID == "" {
 		replyError(c, f, CodeInvalidFrame, "start_instance requires a UUIDv7 request_id")
+		return
+	}
+	if f.Node != "" {
+		replyError(c, f, CodeUnavailable, "saved sessions on other nodes can't be resumed yet")
 		return
 	}
 	if name, err := NormalizeInstanceName(f.Name); err != nil || name != f.Name {
@@ -1219,15 +1347,17 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e})
 		return
 	}
-	if _, ok := co.startingIDs[f.RequestID]; ok {
-		replyError(c, f, CodeOutcomeUnknown, "launch intent already in progress; check the registry")
-		return
-	}
+	// A registered worker answers a retry even while its launch is still
+	// winding down.
 	for _, w := range co.workers {
 		if w.instance.LaunchRequestID == f.RequestID {
 			co.reconcileLaunch(c, f, w)
 			return
 		}
+	}
+	if _, ok := co.startingIDs[f.RequestID]; ok {
+		replyError(c, f, CodeOutcomeUnknown, "launch intent already in progress; check the registry")
+		return
 	}
 	if f.SessionID != "" {
 		for _, w := range co.workers {

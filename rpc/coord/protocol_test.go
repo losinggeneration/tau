@@ -3,7 +3,9 @@ package coord
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -328,6 +330,167 @@ func TestBoundNodeFitsValidation(t *testing.T) {
 	}
 	if n.Instances != 0 || n.Host == "" {
 		t.Fatalf("bounded node = %+v", n)
+	}
+}
+
+func TestFrameListLimits(t *testing.T) {
+	ops := func(n int) Frame {
+		f := Frame{Type: TypeWelcome}
+		for i := range n {
+			f.Operations = append(f.Operations, fmt.Sprintf("op%d", i))
+		}
+		return f
+	}
+	instances := func(n int) Frame {
+		f := Frame{Type: TypeResponse, ID: "1"}
+		for i := range n {
+			f.Instances = append(f.Instances, Instance{ID: fmt.Sprint(i)})
+		}
+		return f
+	}
+	sessions := func(n int) Frame {
+		f := Frame{Type: TypeResponse, ID: "1"}
+		for i := range n {
+			f.Sessions = append(f.Sessions, SessionSummary{ID: fmt.Sprint(i)})
+		}
+		return f
+	}
+	for _, tc := range []struct {
+		name  string
+		frame func(int) Frame
+		limit int
+	}{
+		{"operations", ops, MaxOperations},
+		{"instances", instances, MaxListedInstances},
+		{"sessions", sessions, MaxListedSessions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.frame(tc.limit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeFrame(data); err != nil {
+				t.Fatalf("decode %d %s: %v", tc.limit, tc.name, err)
+			}
+			if data, err = json.Marshal(tc.frame(tc.limit + 1)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeFrame(data); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decode %d %s error = %v, want ErrInvalidFrame", tc.limit+1, tc.name, err)
+			}
+		})
+	}
+}
+
+func TestInstanceNodeRoundTrip(t *testing.T) {
+	f := Frame{Type: TypeInstanceUpdate, InstanceID: "i", Instance: &Instance{ID: "i", Node: "n64", LinkState: LinkUnreachable}}
+	data, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"node":"n64"`) {
+		t.Fatalf("encoded frame %s lacks the node", data)
+	}
+	got, err := decodeFrame(data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, f) {
+		t.Fatalf("round trip = %+v, want %+v", got.Instance, f.Instance)
+	}
+	f.Instance.Node = strings.Repeat("n", maxIDBytes+1)
+	if data, err = json.Marshal(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeFrame(data); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("decode long node error = %v, want ErrInvalidFrame", err)
+	}
+}
+
+func TestSessionSummaryValidation(t *testing.T) {
+	id := strings.Repeat("i", maxIDBytes+1)
+	prompt := strings.Repeat("p", MaxInstancePromptBytes+1)
+	for name, s := range map[string]SessionSummary{
+		"long id":            {ID: id},
+		"long model":         {ID: "s", Model: id},
+		"long status":        {ID: "s", Status: id},
+		"long parent":        {ID: "s", ParentID: id},
+		"long created":       {ID: "s", Created: id},
+		"long last modified": {ID: "s", LastModified: id},
+		"long pinned at":     {ID: "s", PinnedAt: id},
+		"long name":          {ID: "s", Name: prompt},
+		"long first prompt":  {ID: "s", FirstPrompt: prompt},
+		"long cwd":           {ID: "s", CWD: "/" + strings.Repeat("d", maxTextBytes)},
+		"negative messages":  {ID: "s", MessageCount: -1},
+		"negative input":     {ID: "s", Tokens: SessionTokens{Input: -1}},
+		"negative output":    {ID: "s", Tokens: SessionTokens{Output: -1}},
+		"negative cached":    {ID: "s", Tokens: SessionTokens{CachedInput: -1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := json.Marshal(Frame{Type: TypeResponse, ID: "1", Sessions: []SessionSummary{s}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeFrame(data); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decode error = %v, want ErrInvalidFrame", err)
+			}
+		})
+	}
+	if _, err := decodeFrame([]byte(`{"type":"response","id":"1","sessions":[{"id":"s","filename":"/x"}]}`)); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("decode unknown session key error = %v, want ErrInvalidFrame", err)
+	}
+
+	full := SessionSummary{
+		ID: "s", Name: "n", CWD: "/w", Created: "2026-12-01T00:00:00Z", LastModified: "2026-12-02T00:00:00Z", Model: "m",
+		Status: "active", MessageCount: 3, FirstPrompt: "p", Pinned: true, PinnedAt: "2026-12-03T00:00:00Z",
+		Tokens: SessionTokens{Input: 1, Output: 2, CachedInput: 3}, ParentID: "parent",
+	}
+	data, err := json.Marshal(Frame{Type: TypeListSessions, ID: "1", CWD: "/w", Node: "n64", Sessions: []SessionSummary{full}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeFrame(data)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.Sessions) != 1 || got.Sessions[0] != full || got.Node != "n64" {
+		t.Fatalf("round trip = %+v", got)
+	}
+}
+
+func TestBoundSessions(t *testing.T) {
+	long := strings.Repeat("é", maxTextBytes)
+	in := make([]SessionSummary, MaxListedSessions+10)
+	for i := range in {
+		// Out of order, so the result has to be sorted.
+		j := (i * 11) % len(in)
+		in[i] = SessionSummary{
+			ID: fmt.Sprintf("s%03d-", j) + long, LastModified: fmt.Sprintf("2026-12-01T%02d:%02d:00Z", j/60, j%60),
+			Name: long, FirstPrompt: long, CWD: "/" + long, Model: long, Status: long, ParentID: long, Created: long, PinnedAt: long,
+			MessageCount: -1, Tokens: SessionTokens{Input: -1, Output: -2, CachedInput: -3},
+		}
+	}
+	before := slices.Clone(in)
+	out := BoundSessions(in)
+	if !reflect.DeepEqual(in, before) {
+		t.Fatal("BoundSessions modified its argument")
+	}
+	if len(out) != MaxListedSessions {
+		t.Fatalf("kept %d sessions, want %d", len(out), MaxListedSessions)
+	}
+	if err := (&Frame{Type: TypeResponse, ID: "1", Sessions: out}).validate(); err != nil {
+		t.Fatalf("bounded sessions fail validation: %v", err)
+	}
+	for i := range out {
+		if want := fmt.Sprintf("s%03d-", len(in)-1-i); !strings.HasPrefix(out[i].ID, want) {
+			t.Fatalf("session %d = %.8s, want %s: newest first", i, out[i].ID, want)
+		}
+		if out[i].MessageCount != 0 || out[i].Tokens != (SessionTokens{}) {
+			t.Fatalf("session %d counts = %d %+v, want zero", i, out[i].MessageCount, out[i].Tokens)
+		}
+	}
+	if got := BoundSessions(nil); len(got) != 0 {
+		t.Fatalf("BoundSessions(nil) = %+v", got)
 	}
 }
 

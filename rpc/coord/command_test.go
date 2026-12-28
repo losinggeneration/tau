@@ -340,9 +340,9 @@ func writeTree(t *testing.T, dir string, files map[string][]byte) {
 
 func shortenHeartbeat(t *testing.T) {
 	t.Helper()
-	interval, timeout := commandPingInterval, commandPongTimeout
-	commandPingInterval, commandPongTimeout = 20*time.Millisecond, 60*time.Millisecond
-	t.Cleanup(func() { commandPingInterval, commandPongTimeout = interval, timeout })
+	interval, timeout := peerPingInterval, peerSilenceTimeout
+	peerPingInterval, peerSilenceTimeout = 20*time.Millisecond, 60*time.Millisecond
+	t.Cleanup(func() { peerPingInterval, peerSilenceTimeout = interval, timeout })
 }
 
 // fileUpdates groups result file data by path, in the order paths first
@@ -370,12 +370,12 @@ func fileUpdates(t *testing.T, updates []CommandUpdate) (order []string, data ma
 func TestNodeCommandsWelcome(t *testing.T) {
 	plain := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}))
 	_, plainClient := plain.client()
-	if _, welcome := plain.dial(RolePeer); !slices.Equal(welcome.Operations, []string{TypeListNodes}) {
+	if _, welcome := plain.dial(RolePeer); !slices.Equal(welcome.Operations, peerOperations(TypeListNodes)) {
 		t.Fatalf("peer welcome without node commands = %q", welcome.Operations)
 	}
 
 	h, _ := startNode(t)
-	if _, welcome := h.dial(RolePeer); !slices.Equal(welcome.Operations, []string{TypeListNodes, TypeRunCommand}) {
+	if _, welcome := h.dial(RolePeer); !slices.Equal(welcome.Operations, peerOperations(TypeListNodes, TypeRunCommand)) {
 		t.Fatalf("peer welcome with node commands = %q", welcome.Operations)
 	}
 	if _, welcome := h.client(); !slices.Equal(welcome.Operations, plainClient.Operations) {
@@ -384,7 +384,7 @@ func TestNodeCommandsWelcome(t *testing.T) {
 
 	calls := make(chan *fakeCall, 1)
 	unleased := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(nil, fakeCommands(calls)))
-	if _, welcome := unleased.dial(RolePeer); !slices.Equal(welcome.Operations, []string{TypeListNodes}) {
+	if _, welcome := unleased.dial(RolePeer); !slices.Equal(welcome.Operations, peerOperations(TypeListNodes)) {
 		t.Fatalf("peer welcome without a lease = %q", welcome.Operations)
 	}
 	wantMessage(t, dialPeer(t, unleased).request(commandFrame("r", unleased.cwd, "make")), "r", CodeUnavailable, "this node doesn't run remote commands")
@@ -395,8 +395,7 @@ func TestNodeCommandsLeavePeersLimited(t *testing.T) {
 	h, calls := startNode(t)
 	p := dialPeer(t, h)
 	for _, typ := range []string{
-		TypeListInstances, TypeWatchInstances, TypeStartInstance, TypeStartUnsafeInstance, TypeAttach, TypeCommand,
-		TypeStopInstance, TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeCommandUpdate, TypeResponse, TypePing,
+		TypeSyncProject, TypeSessionDirectory, TypeLocateSession, TypeCommandUpdate, TypeResponse, TypePing, TypeRegister,
 	} {
 		id := "peer-" + typ
 		wantError(t, p.request(Frame{Type: typ, ID: id}), id, CodeUnauthorized)
@@ -692,12 +691,11 @@ func TestNodeCommandEndsWithPeerConnection(t *testing.T) {
 func TestNodeCommandHeartbeatKeepsAnsweringPeer(t *testing.T) {
 	shortenHeartbeat(t)
 	h, calls := startNode(t)
-	idle := dialPeer(t, h)
 	p := dialPeer(t, h)
 	p.pong.Store(true)
 	call := p.start(calls, commandFrame("hb", h.cwd, "sleep"))
 
-	time.Sleep(4 * commandPongTimeout)
+	time.Sleep(4 * peerSilenceTimeout)
 	if err := call.ctx.Err(); err != nil {
 		t.Fatalf("command ended although its peer answered pings: %v", err)
 	}
@@ -707,8 +705,67 @@ func TestNodeCommandHeartbeatKeepsAnsweringPeer(t *testing.T) {
 	call.finish(0, nil)
 	_, reply := p.collect("hb")
 	wantOutcome(t, reply, "hb")
-	if n := idle.pings.Load(); n != 0 {
-		t.Fatalf("%d pings on a connection without commands", n)
+}
+
+func TestPeerHeartbeatKeepsIdlePeerThatAnswers(t *testing.T) {
+	shortenHeartbeat(t)
+	h, _ := startNode(t)
+	p := dialPeer(t, h)
+	p.pong.Store(true)
+	time.Sleep(4 * peerSilenceTimeout)
+	if p.pings.Load() == 0 {
+		t.Fatal("no ping on an idle peer connection")
+	}
+	if got := p.request(Frame{Type: TypeListNodes, ID: "nodes"}); got.ID != "nodes" || got.Error != nil {
+		t.Fatalf("peer got %+v (error %v), want the list_nodes reply", got, got.Error)
+	}
+}
+
+func TestPeerHeartbeatDropsSilentIdlePeer(t *testing.T) {
+	shortenHeartbeat(t)
+	limit := maxPeerClients
+	maxPeerClients = 1
+	t.Cleanup(func() { maxPeerClients = limit })
+	h, _ := startNode(t)
+	p := dialPeer(t, h)
+	select {
+	case <-p.link.Done():
+	case <-time.After(testTimeout):
+		t.Fatal("a peer that sent nothing stayed connected")
+	}
+	if p.pings.Load() == 0 {
+		t.Fatal("the silent peer was never pinged")
+	}
+	// The only peer slot is free again once the node drops the connection.
+	deadline := time.Now().Add(testTimeout)
+	for {
+		link, _, err := Dial(t.Context(), h.path, Frame{Role: RolePeer})
+		if err == nil {
+			if err := link.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("peer slot stayed taken: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPeerHeartbeatCountsAnyFrame(t *testing.T) {
+	shortenHeartbeat(t)
+	h, _ := startNode(t)
+	p := dialPeer(t, h)
+	for i := range 4 * int(peerSilenceTimeout/peerPingInterval) {
+		id := fmt.Sprintf("nodes-%d", i)
+		if got := p.request(Frame{Type: TypeListNodes, ID: id}); got.ID != id || got.Error != nil {
+			t.Fatalf("peer got %+v (error %v), want the list_nodes reply", got, got.Error)
+		}
+		time.Sleep(peerPingInterval)
+	}
+	if p.pings.Load() == 0 {
+		t.Fatal("no ping on a peer connection")
 	}
 }
 

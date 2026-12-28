@@ -21,10 +21,11 @@ import (
 const MaxNodeCommands = 4
 
 var (
-	// commandPingInterval and commandPongTimeout pace the heartbeat on a
-	// peer connection that runs commands. Tests shorten them.
-	commandPingInterval = 15 * time.Second
-	commandPongTimeout  = 45 * time.Second
+	// peerPingInterval paces the pings on every peer connection, and
+	// peerSilenceTimeout drops a peer that sent no frame for that long.
+	// Tests shorten them.
+	peerPingInterval   = 15 * time.Second
+	peerSilenceTimeout = 45 * time.Second
 	// resultFileLimit and resultTotalLimit bound result files. Tests shrink
 	// them.
 	resultFileLimit  int64 = MaxResultFileBytes
@@ -39,7 +40,7 @@ var (
 var (
 	errCommandTimeout   = errors.New("command timed out")
 	errCommandCancelled = errors.New("command cancelled")
-	errPeerSilent       = errors.New("peer stopped answering pings")
+	errPeerSilent       = errors.New("peer stopped sending frames")
 	errStreamClosed     = errors.New("command output is closed")
 )
 
@@ -105,6 +106,11 @@ type nodeResult struct {
 // handlePeer serves what a peer may send besides list_nodes.
 func (co *coordinator) handlePeer(c *client, f Frame) {
 	switch f.Type {
+	case TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeAttach, TypeDetach, TypeCommand,
+		TypeStopInstance, TypeStartInstance, TypeStartUnsafeInstance:
+		co.serveInstances(c, f)
+	case TypeListSessions:
+		co.listSessions(c, f)
 	case TypeRunCommand:
 		co.runPeerCommand(c, f)
 	case TypeCancelCommand:
@@ -121,9 +127,7 @@ func (co *coordinator) handlePeer(c *client, f Frame) {
 			cmd.stream.ack(f.Acked)
 		}
 	case TypePong:
-		co.mu.Lock()
-		c.lastPong = time.Now()
-		co.mu.Unlock()
+		// The read loop already recorded that the peer is alive.
 	default:
 		replyError(c, f, CodeUnauthorized, "not available to peers")
 	}
@@ -177,17 +181,9 @@ func (co *coordinator) reserveCommand(c *client, id string, cmd *peerCommand) *E
 	if c.commands == nil {
 		c.commands = make(map[string]*peerCommand)
 	}
-	if len(c.commands) == 0 {
-		// A peer that never answers gets the full timeout from now.
-		c.lastPong = time.Now()
-	}
 	c.commands[id] = cmd
 	c.pending[id] = pendingRef{}
 	co.runningCommands++
-	if !c.heartbeat {
-		c.heartbeat = true
-		co.wg.Go(func() { co.heartbeat(c) })
-	}
 	return nil
 }
 
@@ -336,17 +332,15 @@ func commandError(err error) *Error {
 	return &Error{Code: CodeCommandFailed, Message: boundedText(err.Error())}
 }
 
-// heartbeat pings c while it runs commands, and drops it when it stops
-// answering.
+// heartbeat pings peer c until its connection ends, and drops it once it
+// has sent nothing for peerSilenceTimeout. Any frame counts, so an origin
+// that doesn't answer pings but probes with list_nodes stays connected.
 func (co *coordinator) heartbeat(c *client) {
-	ticker := time.NewTicker(commandPingInterval)
+	ticker := time.NewTicker(peerPingInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
-			co.mu.Lock()
-			c.heartbeat = false
-			co.mu.Unlock()
 			return
 		case now := <-ticker.C:
 			if !co.beat(c, now) {
@@ -356,16 +350,9 @@ func (co *coordinator) heartbeat(c *client) {
 	}
 }
 
-// beat pings c once, or reports that its heartbeat is over.
+// beat pings c once, or drops it and reports that it went silent.
 func (co *coordinator) beat(c *client, now time.Time) bool {
-	co.mu.Lock()
-	defer co.mu.Unlock()
-	switch {
-	case len(c.commands) == 0:
-		c.heartbeat = false
-		return false
-	case now.Sub(c.lastPong) >= commandPongTimeout:
-		c.heartbeat = false
+	if now.Sub(time.Unix(0, c.lastHeard.Load())) >= peerSilenceTimeout {
 		c.link.fail(errPeerSilent)
 		c.cancel()
 		return false

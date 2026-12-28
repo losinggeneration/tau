@@ -1911,13 +1911,24 @@ func TestClientWelcomeOperations(t *testing.T) {
 	}
 }
 
-func TestPeerWelcomeOffersOnlyListNodes(t *testing.T) {
+// peerOperations is a peer's welcome: head, then the instance operations.
+func peerOperations(head ...string) []string {
+	return append(head, TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeAttach, TypeDetach, TypeCommand,
+		TypeStopInstance, OperationSavedSessionLaunch)
+}
+
+func noSessions(context.Context, string) ([]SessionSummary, error) {
+	return nil, nil
+}
+
+func TestPeerWelcomeOperations(t *testing.T) {
 	for name, tc := range map[string]struct {
 		opts []RecoverableOption
 		want []string
 	}{
-		"with a local node":    {append(sessionOptions(), withNode(Node{NodeID: "node"})), []string{TypeListNodes}},
-		"without a local node": {sessionOptions(), nil},
+		"with a local node":    {append(sessionOptions(), withNode(Node{NodeID: "node"})), peerOperations(TypeListNodes)},
+		"without a local node": {sessionOptions(), peerOperations()},
+		"with saved sessions":  {append(sessionOptions(), WithSessionList(noSessions)), append(peerOperations(), TypeListSessions)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
@@ -1928,7 +1939,7 @@ func TestPeerWelcomeOffersOnlyListNodes(t *testing.T) {
 	}
 }
 
-func TestPeerRequestsAreUnauthorized(t *testing.T) {
+func TestPeerLookupsAndSyncAreUnauthorized(t *testing.T) {
 	var launches, lookups atomic.Int32
 	h := startCoordinator(t, func(h *harness) LaunchFunc {
 		spawn := h.spawnWorker()
@@ -1950,17 +1961,9 @@ func TestPeerRequestsAreUnauthorized(t *testing.T) {
 	p, _ := h.dial(RolePeer)
 
 	for name, f := range map[string]Frame{
-		TypeListInstances:       {Type: TypeListInstances},
-		TypeWatchInstances:      {Type: TypeWatchInstances},
-		TypeUnwatchInstances:    {Type: TypeUnwatchInstances},
-		TypeStartInstance:       {Type: TypeStartInstance, RequestID: newLaunchID(), CWD: h.cwd},
-		TypeStartUnsafeInstance: {Type: TypeStartUnsafeInstance, RequestID: newLaunchID(), CWD: h.cwd},
-		TypeAttach:              {Type: TypeAttach, InstanceID: inst.ID},
-		TypeDetach:              {Type: TypeDetach, InstanceID: inst.ID},
-		TypeCommand:             {Type: TypeCommand, InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
-		TypeStopInstance:        {Type: TypeStopInstance, InstanceID: inst.ID},
-		TypeSessionDirectory:    {Type: TypeSessionDirectory, CWD: h.cwd},
-		TypeLocateSession:       {Type: TypeLocateSession, SessionID: inst.SessionID},
+		TypeSessionDirectory: {Type: TypeSessionDirectory, CWD: h.cwd},
+		TypeLocateSession:    {Type: TypeLocateSession, SessionID: inst.SessionID},
+		TypeSyncProject:      {Type: TypeSyncProject, Node: "n64", Action: SyncPush, CWD: h.cwd},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.ID = "peer-" + name
@@ -2002,6 +2005,255 @@ func TestPeerListNodesReportsOnlyItself(t *testing.T) {
 	got := request(t, p, Frame{Type: TypeListNodes, ID: "nodes"})
 	if got.Error != nil || len(got.Nodes) != 1 || got.Nodes[0].NodeID != "target" || !got.Nodes[0].Local {
 		t.Fatalf("peer list_nodes = %+v (error %v), want only the target", got.Nodes, got.Error)
+	}
+}
+
+func TestClientWelcomeWithoutOptInKeepsOldOperations(t *testing.T) {
+	syncs := make(chan *syncCall, 1)
+	commands := make(chan *fakeCall, 1)
+	opts := append(sessionOptions(), syncOptions(syncs)...)
+	opts = append(opts, WithNodeCommands(grantLease, fakeCommands(commands)), WithSessionList(noSessions))
+	h := startCoordinator(t, nil, launchTimeout, opts...)
+
+	_, plain := h.client()
+	// Binaries built before instance_nodes reject more than 16.
+	if len(plain.Operations) > 16 {
+		t.Fatalf("welcome without the opt-in has %d operations: %q", len(plain.Operations), plain.Operations)
+	}
+	for _, op := range []string{OperationInstanceNodes, TypeListSessions} {
+		if slices.Contains(plain.Operations, op) {
+			t.Fatalf("welcome without the opt-in offers %s: %q", op, plain.Operations)
+		}
+	}
+
+	link, optedIn, err := Dial(t.Context(), h.path, Frame{Role: RoleClient, Operations: []string{OperationInstanceNodes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, TypeListSessions)
+	if !slices.Equal(optedIn.Operations, want) {
+		t.Fatalf("welcome with the opt-in = %q, want %q", optedIn.Operations, want)
+	}
+}
+
+func TestInstanceNodesNeedsLinkedNodes(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout, WithSessionList(noSessions))
+	// The first client waits for the socket to exist.
+	h.client()
+	link, welcome, err := Dial(t.Context(), h.path, Frame{Role: RoleClient, Operations: []string{OperationInstanceNodes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+	if slices.Contains(welcome.Operations, OperationInstanceNodes) || !slices.Contains(welcome.Operations, TypeListSessions) {
+		t.Fatalf("welcome without nodes = %q, want %s and not %s", welcome.Operations, TypeListSessions, OperationInstanceNodes)
+	}
+}
+
+func wantDialRefused(t *testing.T, h *harness, role, msg string) {
+	t.Helper()
+	_, _, err := Dial(t.Context(), h.path, Frame{Role: role})
+	var protoErr *Error
+	if !errors.As(err, &protoErr) || protoErr.Code != CodeLimitExceeded || protoErr.Message != msg {
+		t.Fatalf("%s dial error = %v, want %s %q", role, err, CodeLimitExceeded, msg)
+	}
+}
+
+func TestPeersDoNotTakeClientSlots(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	for range maxPeerClients {
+		h.dial(RolePeer)
+	}
+	wantDialRefused(t, h, RolePeer, "too many node links")
+	h.client()
+}
+
+func TestClientsDoNotTakePeerSlots(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	for range maxClients {
+		h.client()
+	}
+	wantDialRefused(t, h, RoleClient, "too many clients")
+	h.dial(RolePeer)
+}
+
+func TestPeerWatchesInstances(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	first, _ := h.start(c, "first")
+	p := dialPeer(t, h)
+	if list := p.request(Frame{Type: TypeListInstances, ID: "list"}); list.Error != nil || len(list.Instances) != 1 || list.Instances[0].ID != first.ID {
+		t.Fatalf("peer list = %+v (error %v)", list.Instances, list.Error)
+	}
+	if watch := p.request(Frame{Type: TypeWatchInstances, ID: "watch"}); watch.Error != nil || len(watch.Instances) != 1 {
+		t.Fatalf("peer watch = %+v (error %v)", watch.Instances, watch.Error)
+	}
+	second, w := h.start(c, "second")
+	if f := p.next(); f.Type != TypeInstanceUpdate || f.InstanceID != second.ID || f.Instance == nil {
+		t.Fatalf("peer got %+v, want the new instance", f)
+	}
+	working := second
+	working.State = StateWorking
+	mustSend(t, w.link, Frame{Type: TypeRegister, Instance: &working})
+	if f := p.next(); f.Type != TypeInstanceUpdate || f.Instance == nil || f.Instance.State != StateWorking {
+		t.Fatalf("peer got %+v, want the state change", f)
+	}
+	if f := p.request(Frame{Type: TypeUnwatchInstances, ID: "unwatch"}); f.ID != "unwatch" || f.Error != nil {
+		t.Fatalf("peer unwatch = %+v (error %v)", f, f.Error)
+	}
+}
+
+func TestPeerAttachesCommandsAndStops(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+
+	if f := p.request(Frame{Type: TypeAttach, ID: "attach", InstanceID: inst.ID}); f.Error != nil || f.Instance == nil || f.Instance.ID != inst.ID {
+		t.Fatalf("peer attach = %+v (error %v)", f, f.Error)
+	}
+	position := Position{InstanceID: inst.ID, Epoch: "epoch", Offset: 7}
+	mustSend(t, w.link, Frame{Type: TypeEvent, Position: &position, Event: json.RawMessage(`{"type":"message"}`)})
+	if ev := p.next(); ev.Type != TypeEvent || ev.InstanceID != inst.ID || ev.Position == nil || *ev.Position != position || string(ev.Event) != `{"type":"message"}` {
+		t.Fatalf("peer event = %+v", ev)
+	}
+
+	requestID := uuid.NewString()
+	p.send(Frame{Type: TypeCommand, ID: "cmd", RequestID: requestID, InstanceID: inst.ID, Command: json.RawMessage(`{"type":"get_state"}`)})
+	routed := nextCommand(t, w)
+	if routed.Type != TypeCommand || routed.RequestID != requestID || string(routed.Command) != `{"type":"get_state"}` {
+		t.Fatalf("routed command = %+v", routed)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: routed.ID, Result: json.RawMessage(`{"state":"idle"}`)})
+	if f := p.next(); f.ID != "cmd" || f.RequestID != requestID || f.Error != nil || string(f.Result) != `{"state":"idle"}` {
+		t.Fatalf("peer command reply = %+v (error %v)", f, f.Error)
+	}
+
+	if f := p.request(Frame{Type: TypeDetach, ID: "detach", InstanceID: inst.ID}); f.Error != nil {
+		t.Fatalf("peer detach = %+v", f.Error)
+	}
+	mustSend(t, w.link, Frame{Type: TypeEvent, Event: json.RawMessage(`{"type":"after-detach"}`)})
+	if f := p.request(Frame{Type: TypeListInstances, ID: "list"}); f.ID != "list" {
+		t.Fatalf("detached peer got %+v", f)
+	}
+
+	p.send(Frame{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID})
+	if stop := nextCommand(t, w); stop.Type != TypeCommand || string(stop.Command) != `{"type":"shutdown"}` {
+		t.Fatalf("stop routed as %+v", stop)
+	} else {
+		mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	}
+	if f := p.next(); f.ID != "stop" || f.Error != nil {
+		t.Fatalf("peer stop reply = %+v (error %v)", f, f.Error)
+	}
+}
+
+func TestPeerCannotControlUnsafeInstance(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	session := uuid.NewString()
+	mustSend(t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	w := h.nextWorker()
+	started := readFrame(t, c)
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe {
+		t.Fatalf("unsafe start = %+v (error %v)", started, started.Error)
+	}
+	inst := *started.Instance
+
+	p := dialPeer(t, h)
+	if list := p.request(Frame{Type: TypeListInstances, ID: "list"}); len(list.Instances) != 1 || !list.Instances[0].Unsafe {
+		t.Fatalf("peer list = %+v, want the instance marked unsafe", list.Instances)
+	}
+	const refusal = "instance runs outside the sandbox; control it from its own machine"
+	for _, f := range []Frame{
+		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
+		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
+		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
+		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session},
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session},
+	} {
+		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, refusal)
+	}
+
+	// The worker's next frame is the probe's reply, so nothing reached it
+	// first. Its broadcast goes to subscribers before list_instances can
+	// answer, so the peer's next frame shows it isn't attached.
+	working := inst
+	working.State = StateWorking
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &working})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want only the probe reply", f)
+	}
+	if f := p.request(Frame{Type: TypeListInstances, ID: "after"}); f.ID != "after" {
+		t.Fatalf("peer got %+v, want the list reply", f)
+	}
+}
+
+func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	record := func(h *harness) LaunchFunc {
+		spawn := h.spawnWorker()
+		return func(ctx context.Context, req LaunchRequest) error {
+			launches <- req
+			return spawn(ctx, req)
+		}
+	}
+	h := startCoordinator(t, record, launchTimeout)
+	p := dialPeer(t, h)
+	session := uuid.NewString()
+	for _, tc := range []struct {
+		f    Frame
+		code string
+		msg  string
+	}{
+		{Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}, CodeUnauthorized, "a node link can only resume a saved session"},
+		{Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}, CodeUnauthorized, "a node link can't start an instance outside the sandbox"},
+		{Frame{Type: TypeStartInstance, ID: "elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node resumes saved sessions only for itself"},
+	} {
+		wantMessage(t, p.request(tc.f), tc.f.ID, tc.code, tc.msg)
+	}
+	noneWithin(t, launches, "launch")
+
+	requestID := newLaunchID()
+	resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: requestID, CWD: h.cwd, SessionID: session}
+	got := p.request(resume)
+	if got.Error != nil || got.Instance == nil || got.Instance.SessionID != session || got.Instance.Unsafe || got.RequestID != requestID {
+		t.Fatalf("peer resume = %+v (error %v)", got, got.Error)
+	}
+	if req := <-launches; req.Unsafe || req.SessionID != session {
+		t.Fatalf("launch = %+v, want the session in the sandbox", req)
+	}
+	resume.ID = "retry"
+	if again := p.request(resume); again.Error != nil || again.Instance == nil || again.Instance.ID != got.Instance.ID {
+		t.Fatalf("peer retry = %+v (error %v), want instance %s", again, again.Error, got.Instance.ID)
+	}
+	noneWithin(t, launches, "second launch")
+
+	unsandboxed := startCoordinator(t, record, launchTimeout, WithoutSandbox())
+	up := dialPeer(t, unsandboxed)
+	f := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: unsandboxed.cwd, SessionID: uuid.NewString()}
+	wantMessage(t, up.request(f), f.ID, CodeUnauthorized, "this node runs its instances outside the sandbox")
+	noneWithin(t, launches, "unsandboxed launch")
+}
+
+func TestPeerCommandOutcomeUnknownAfterWorkerLinkLoss(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	requestID := uuid.NewString()
+	p.send(Frame{Type: TypeCommand, ID: "prompt", RequestID: requestID, InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)})
+	if routed := nextCommand(t, w); routed.Type != TypeCommand || routed.RequestID != requestID {
+		t.Fatalf("routed command = %+v", routed)
+	}
+	if err := w.link.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp := p.next()
+	wantError(t, resp, "prompt", CodeOutcomeUnknown)
+	if resp.RequestID != requestID || resp.InstanceID != inst.ID {
+		t.Fatalf("outcome unknown reply = %+v", resp)
 	}
 }
 
