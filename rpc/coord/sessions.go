@@ -17,8 +17,10 @@ func WithSessionList(fn SessionListFunc) RecoverableOption {
 }
 
 // listSessions answers list_sessions from this machine's disk, or relays it
-// to the node it names. Like a directory lookup, the read is serialized on
-// c's link, bounded, and off the registry lock.
+// to the node it names. Like a directory lookup, the read is bounded and off
+// the registry lock. A local client's read is serialized on its link; a
+// peer's runs beside its link, which carries every request from the peer's
+// clients.
 func (co *coordinator) listSessions(c *client, f Frame) {
 	if f.ID == "" || f.RequestID != "" || !filepath.IsAbs(f.CWD) {
 		replyError(c, f, CodeInvalidFrame, "request id and absolute project directory required")
@@ -36,6 +38,10 @@ func (co *coordinator) listSessions(c *client, f Frame) {
 		replyError(c, f, CodeUnavailable, "saved session listing is unavailable")
 		return
 	}
+	if c.peer {
+		co.listSessionsForPeer(c, f)
+		return
+	}
 	co.mu.Lock()
 	_, duplicate := c.pending[f.ID]
 	co.mu.Unlock()
@@ -49,6 +55,45 @@ func (co *coordinator) listSessions(c *client, f Frame) {
 		replyError(c, f, CodeLimitExceeded, "too many saved session lookups")
 		return
 	}
+	send(c.link, co.readSessions(f))
+}
+
+// listSessionsForPeer records the peer's list_sessions as pending, so its
+// ID and the peer's pending budget stay taken, and answers it once the read
+// ends.
+func (co *coordinator) listSessionsForPeer(c *client, f Frame) {
+	co.mu.Lock()
+	if e := admit(c, f.ID); e != nil {
+		co.mu.Unlock()
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e})
+		return
+	}
+	select {
+	case co.directoryReads <- struct{}{}:
+	default:
+		co.mu.Unlock()
+		replyError(c, f, CodeLimitExceeded, "too many saved session lookups")
+		return
+	}
+	c.pending[f.ID] = pendingRef{}
+	co.mu.Unlock()
+	co.wg.Go(func() {
+		reply := co.readSessions(f)
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		// dropClient clears pending, so a peer that left gets no reply.
+		if _, waiting := c.pending[f.ID]; !waiting {
+			return
+		}
+		delete(c.pending, f.ID)
+		send(c.link, reply)
+	})
+}
+
+// readSessions lists the sessions saved for f's project within the time
+// limit and returns the reply to f. The caller took a directoryReads slot,
+// which is released when the read ends.
+func (co *coordinator) readSessions(f Frame) Frame {
 	ctx, cancel := context.WithTimeout(co.ctx, 5*time.Second)
 	defer cancel()
 	type result struct {
@@ -68,13 +113,17 @@ func (co *coordinator) listSessions(c *client, f Frame) {
 	select {
 	case r := <-done:
 		if r.err != nil {
-			replyError(c, f, CodeUnavailable, boundedText(r.err.Error()))
-			return
+			return errorReply(f, CodeUnavailable, boundedText(r.err.Error()))
 		}
-		send(c.link, sessionsReply(f.ID, BoundSessions(r.sessions)))
+		return sessionsReply(f.ID, BoundSessions(r.sessions))
 	case <-ctx.Done():
-		replyError(c, f, CodeUnavailable, "saved session listing timed out")
+		return errorReply(f, CodeUnavailable, "saved session listing timed out")
 	}
+}
+
+// errorReply is the refusal replyError sends for f.
+func errorReply(f Frame, code, msg string) Frame {
+	return Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}}
 }
 
 // sessionsReply answers request id with as many of sessions, newest first,

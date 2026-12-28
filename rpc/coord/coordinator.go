@@ -109,6 +109,7 @@ type coordinator struct {
 	running        *runningSet
 	noRestore      bool
 	unsandboxed    bool
+	isolated       bool
 	resolveDir     func(string) (string, error)
 	sessionDir     SessionDirectoryFunc
 	locateSession  SessionLocatorFunc
@@ -297,6 +298,14 @@ func WithoutInstanceRestore() RecoverableOption {
 // workers outside the sandbox.
 func WithoutSandbox() RecoverableOption {
 	return func(co *coordinator) { co.unsandboxed = true }
+}
+
+// WithIsolatedInstances says the launcher isolates every instance it
+// doesn't start as unsafe. Without it a peer may list and watch this
+// machine's instances and saved sessions, but not attach to, command, stop
+// or resume them.
+func WithIsolatedInstances() RecoverableOption {
+	return func(co *coordinator) { co.isolated = true }
 }
 
 // WithLocalNode enables list_nodes. node supplies this machine's identity:
@@ -1304,6 +1313,10 @@ func commandRefusal(cmd json.RawMessage) string {
 // co.mu, held until the request is served, so the worker it checks is the
 // one the request acts on. A type it doesn't name is refused.
 func (co *coordinator) authorizePeer(f Frame) *Error {
+	controls := f.Type == TypeAttach || f.Type == TypeCommand || f.Type == TypeStopInstance || f.Type == TypeStartInstance
+	if controls && !co.isolated {
+		return &Error{Code: CodeUnauthorized, Message: "this node can't isolate its instances; control them on that machine"}
+	}
 	switch f.Type {
 	case TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeDetach:
 		return nil

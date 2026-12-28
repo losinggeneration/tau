@@ -782,6 +782,73 @@ func TestBlockedPeerDoesNotDelayCoordinator(t *testing.T) {
 	}
 }
 
+// stuckCloseConn blocks in Close until release is closed, as an ssh
+// transport does while its child exits. Each Close is reported on closes.
+type stuckCloseConn struct {
+	net.Conn
+	closes  chan<- struct{}
+	release <-chan struct{}
+}
+
+func (c *stuckCloseConn) Close() error {
+	select {
+	case c.closes <- struct{}{}:
+	default:
+	}
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestFailingNodeLinkDoesNotWaitForItsTransport(t *testing.T) {
+	closes := make(chan struct{}, 8)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	serve := pipeDialer(n.serve)
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		conn, err := serve(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		return &stuckCloseConn{Conn: conn, closes: closes, release: release}, nil
+	}
+	m, _ := startPeers(t, testPeerTiming(), dial, Peer{Name: "n64", Destination: "n64.local"})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	s := n.next(t)
+	s.expect(t, TypeWatchInstances)
+
+	co := m.co
+	failed := make(chan struct{})
+	go func() {
+		defer close(failed)
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		co.nodeRoutes["n64"].link.fail(errNodeUnanswered)
+	}()
+	select {
+	case <-failed:
+	case <-time.After(testTimeout):
+		t.Fatal("failing the link under the coordinator's lock waited for its transport to close")
+	}
+	select {
+	case <-closes:
+	case <-time.After(testTimeout):
+		t.Fatal("the link never closed its transport")
+	}
+
+	// With the node's end closed too, only the transport's close holds the
+	// session.
+	if err := s.link.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+	time.Sleep(quietPeriod)
+	if nodes := m.snapshot(); len(nodes) != 1 || nodes[0].State != NodeConnected {
+		t.Fatalf("session ended while its transport was still closing: %+v", nodes)
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitPeer(t, m, func(n Node) bool { return n.State != NodeConnected })
+}
+
 func TestPeerListChanges(t *testing.T) {
 	var (
 		mu    sync.Mutex

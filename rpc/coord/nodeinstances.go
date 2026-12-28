@@ -17,6 +17,13 @@ const (
 	maxRemoteInstances = 192
 )
 
+// maxRouteRequests bounds the requests routed to one node and not yet
+// answered. A node past it answers probes but not requests, so its link is
+// failed and relinked. Tests lower it.
+var maxRouteRequests = 1024
+
+var errNodeUnanswered = errors.New("node stopped answering requests")
+
 // remoteRegisterGrace is how long an instance missing from a restarted
 // node's first listing is kept, so that its worker can register with the
 // node again. Tests shorten it.
@@ -148,12 +155,30 @@ func (co *coordinator) openNodeRoute(r *instanceRoute) {
 	send(r.link, Frame{Type: TypeWatchInstances, ID: r.watchID})
 }
 
-// loseNodeRoute closes r after its link ended. The node's instances become
-// unreachable, though they may still be running.
-func (co *coordinator) loseNodeRoute(r *instanceRoute) {
+// closeNodeRoute closes r after its link ended. When the node is no longer
+// configured its instances are forgotten. Otherwise, including a relink
+// with new settings, they become unreachable, though they may still be
+// running, until the next link lists them.
+func (co *coordinator) closeNodeRoute(r *instanceRoute) {
 	co.mu.Lock()
 	defer co.mu.Unlock()
+	if co.ctx.Err() == nil && !co.nodeConfigured(r.name) {
+		if co.closeRouteLocked(r) {
+			co.forgetNodeLocked(r.name)
+		}
+		return
+	}
 	co.loseNodeRouteLocked(r)
+}
+
+// nodeConfigured reports whether the node named name is configured. It
+// takes the peer manager's lock, which nests inside co.mu.
+func (co *coordinator) nodeConfigured(name string) bool {
+	if co.peers == nil {
+		return false
+	}
+	_, _, ok := co.peers.lookup(name)
+	return ok
 }
 
 func (co *coordinator) loseNodeRouteLocked(r *instanceRoute) {
@@ -173,22 +198,12 @@ func (co *coordinator) loseNodeRouteLocked(r *instanceRoute) {
 	}
 }
 
-// removeNodeRoute closes r after its node was removed from the
-// configuration or relinked with new settings. Its instances are forgotten.
-func (co *coordinator) removeNodeRoute(r *instanceRoute) {
-	co.mu.Lock()
-	defer co.mu.Unlock()
-	if co.closeRouteLocked(r) {
-		co.forgetNodeLocked(r.name)
-	}
-}
-
-// forgetNode forgets the instances of a node that is no longer linked,
+// forgetNode forgets the instances of a node that is no longer configured,
 // unless the coordinator is stopping or a new link already took over.
 func (co *coordinator) forgetNode(name string) {
 	co.mu.Lock()
 	defer co.mu.Unlock()
-	if co.ctx.Err() != nil || co.nodeRoutes[name] != nil {
+	if co.ctx.Err() != nil || co.nodeRoutes[name] != nil || co.nodeConfigured(name) {
 		return
 	}
 	co.forgetNodeLocked(name)
@@ -310,10 +325,12 @@ func (co *coordinator) nodeFrame(r *instanceRoute, f Frame) {
 // applyListing reconciles the node's instances with the answer to the
 // route's watch_instances. An instance missing from it is gone, unless the
 // node's coordinator restarted since the last listing and its worker may not
-// have registered again yet.
+// have registered again yet. A refusal fails the link, which is relinked
+// after the usual backoff.
 func (co *coordinator) applyListing(r *instanceRoute, f Frame) {
 	if f.Error != nil {
 		logf("node %.64q refused to list its instances: %v", r.name, f.Error)
+		r.link.fail(fmt.Errorf("node refused to list its instances: %w", f.Error))
 		return
 	}
 	r.listed = true
@@ -427,13 +444,15 @@ func (co *coordinator) ignoreRemote(r *instanceRoute, id, owner string) {
 }
 
 // evictRemote drops the node instance whose ID a local worker just
-// registered under. The local registration announces the instance.
+// registered under, ending its subscriptions. The local registration
+// announces the instance.
 func (co *coordinator) evictRemote(id string) {
 	ri := co.remotes[id]
 	if ri == nil {
 		return
 	}
 	logf("node %.64q: dropping instance %.64q, which a local worker registered", ri.node, id)
+	co.endSubscriptions(id, ri, missingFrom(ri.node))
 	co.dropRemote(id, ri)
 }
 
@@ -491,14 +510,12 @@ func (co *coordinator) relayNodeEvent(r *instanceRoute, f Frame) {
 	if ri == nil || ri.node != r.name {
 		return
 	}
+	ri.instance.LastActivity = time.Now().UTC()
 	out := Frame{Type: TypeEvent, InstanceID: id, SessionID: f.SessionID, Position: f.Position, Event: f.Event, Error: f.Error}
 	if f.Instance != nil {
 		inst := *f.Instance
 		inst.Node = r.name
 		out.Instance = &inst
-		if inst.LastActivity.After(ri.instance.LastActivity) {
-			ri.instance.LastActivity = inst.LastActivity
-		}
 	}
 	lost := f.Error != nil && f.Error.Code == CodeWorkerLinkLost
 	data, err := encodeOrLimit(out)
@@ -536,6 +553,7 @@ func (co *coordinator) routeToNode(c *client, f Frame, ri *remoteInstance) {
 	id := f.InstanceID
 	if f.Type == TypeDetach {
 		delete(c.subs, id)
+		co.abandonAttach(c, ri)
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, InstanceID: id})
 		co.releaseRemote(id, ri)
 		return
@@ -588,6 +606,30 @@ func (co *coordinator) attachRemote(c *client, f Frame, ri *remoteInstance, r *i
 	if routeID := co.relayToNode(c, f, r, Frame{Type: TypeAttach, InstanceID: id}, "attach not delivered"); routeID != "" {
 		ri.attachRoute = routeID
 	}
+}
+
+// abandonAttach answers c's requests waiting on the attach in flight for
+// ri, so that the node's reply can't subscribe c after it detached.
+func (co *coordinator) abandonAttach(c *client, ri *remoteInstance) {
+	r := co.nodeRoutes[ri.node]
+	if r == nil {
+		return
+	}
+	routeID := ri.attachRoute
+	rq := r.requests[routeID]
+	if rq == nil {
+		return
+	}
+	e := &Error{Code: CodeUnavailable, Message: "detached before the attach completed"}
+	rq.waiters = slices.DeleteFunc(rq.waiters, func(w nodeWaiter) bool {
+		if w.client != c {
+			return false
+		}
+		if takeWaiter(routeID, w) {
+			send(c.link, Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: rq.instanceID, Error: e})
+		}
+		return true
+	})
 }
 
 // attached answers the clients waiting on the attach that routeID sent.
@@ -649,6 +691,10 @@ func (co *coordinator) releaseRemote(id string, ri *remoteInstance) {
 // detachOnNode ends the subscription to instance id on r's node. Its reply
 // is dropped.
 func (co *coordinator) detachOnNode(r *instanceRoute, id string) {
+	if len(r.requests) >= maxRouteRequests {
+		r.link.fail(errNodeUnanswered)
+		return
+	}
 	routeID := uuid.NewString()
 	r.requests[routeID] = &nodeRequest{kind: TypeDetach, instanceID: id}
 	send(r.link, Frame{Type: TypeDetach, ID: routeID, InstanceID: id})
@@ -660,6 +706,11 @@ func (co *coordinator) detachOnNode(r *instanceRoute, id string) {
 func (co *coordinator) relayToNode(c *client, f Frame, r *instanceRoute, out Frame, failure string) string {
 	if e := admit(c, f.ID); e != nil {
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: e})
+		return ""
+	}
+	if len(r.requests) >= maxRouteRequests {
+		r.link.fail(errNodeUnanswered)
+		replyError(c, f, CodeUnavailable, fmt.Sprintf("node %s isn't answering requests", r.name))
 		return ""
 	}
 	out.ID = uuid.NewString()
@@ -714,35 +765,32 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 }
 
 // started answers the start_instance that routeID sent, adding the
-// instance unless the node's update already did.
+// instance unless the node's update already did. An instance this
+// coordinator can't track is refused: a client attaching by its ID could
+// reach a different worker.
 func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest, f Frame) {
-	var (
-		ri       *remoteInstance
-		reported *Instance
-	)
+	var ri *remoteInstance
+	reply := Frame{InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error}
 	if f.Error == nil && f.Instance != nil {
-		inst := *f.Instance
-		inst.Node = r.name
-		reported = &inst
-		ri = co.remotes[inst.ID]
+		ri = co.remotes[f.Instance.ID]
 		switch {
 		case ri == nil:
 			ri = co.learnRemote(r, *f.Instance, nil)
 		case ri.node != r.name:
 			ri = nil
 		}
+		if ri == nil {
+			reply = Frame{Error: &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s started the instance, but this coordinator can't track it", r.name)}}
+		}
 	}
 	for _, w := range rq.waiters {
 		if !takeWaiter(routeID, w) {
 			continue
 		}
-		out := Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error}
-		switch {
-		case ri != nil:
+		out := reply
+		out.Type, out.ID, out.RequestID = TypeResponse, w.id, w.requestID
+		if ri != nil {
 			inst := remoteSummary(w.client, ri)
-			out.Instance = &inst
-		case reported != nil:
-			inst := *reported
 			out.Instance = &inst
 		}
 		send(w.client.link, out)

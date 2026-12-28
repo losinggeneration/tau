@@ -2105,7 +2105,7 @@ func TestPeerWatchesInstances(t *testing.T) {
 }
 
 func TestPeerAttachesCommandsAndStops(t *testing.T) {
-	h := startCoordinator(t, nil, launchTimeout)
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
@@ -2150,10 +2150,11 @@ func TestPeerAttachesCommandsAndStops(t *testing.T) {
 }
 
 func TestPeerCannotControlUnsafeInstance(t *testing.T) {
-	h := startCoordinator(t, nil, launchTimeout)
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
 	c, _ := h.client()
 	session := uuid.NewString()
-	mustSend(t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	launchID := newLaunchID()
+	mustSend(t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: launchID, CWD: h.cwd, SessionID: session})
 	w := h.nextWorker()
 	started := readFrame(t, c)
 	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe {
@@ -2172,6 +2173,8 @@ func TestPeerCannotControlUnsafeInstance(t *testing.T) {
 		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
 		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session},
 		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session},
+		// A retry of the unsafe launch would be answered with its worker.
+		{Type: TypeStartInstance, ID: "retry", RequestID: launchID, CWD: h.cwd, SessionID: uuid.NewString()},
 	} {
 		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, refusal)
 	}
@@ -2190,6 +2193,53 @@ func TestPeerCannotControlUnsafeInstance(t *testing.T) {
 	}
 }
 
+func TestPeerOnlyWatchesWithoutIsolation(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+
+	if list := p.request(Frame{Type: TypeListInstances, ID: "list"}); list.Error != nil || len(list.Instances) != 1 || list.Instances[0].ID != inst.ID {
+		t.Fatalf("peer list = %+v (error %v)", list.Instances, list.Error)
+	}
+	if watch := p.request(Frame{Type: TypeWatchInstances, ID: "watch"}); watch.Error != nil || len(watch.Instances) != 1 {
+		t.Fatalf("peer watch = %+v (error %v)", watch.Instances, watch.Error)
+	}
+	if f := p.request(Frame{Type: TypeUnwatchInstances, ID: "unwatch"}); f.ID != "unwatch" || f.Error != nil {
+		t.Fatalf("peer unwatch = %+v (error %v)", f, f.Error)
+	}
+	if f := p.request(Frame{Type: TypeDetach, ID: "detach", InstanceID: inst.ID}); f.ID != "detach" || f.Error != nil {
+		t.Fatalf("peer detach = %+v (error %v)", f, f.Error)
+	}
+	const refusal = "this node can't isolate its instances; control them on that machine"
+	for _, f := range []Frame{
+		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
+		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"get_state"}`)},
+		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString()},
+	} {
+		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, refusal)
+	}
+
+	// The worker's next frame is the probe's reply, so nothing reached it
+	// first. Its broadcast goes to subscribers before list_instances can
+	// answer, so the peer's next frame shows it isn't attached.
+	working := inst
+	working.State = StateWorking
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &working})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want only the probe reply", f)
+	}
+	if f := p.request(Frame{Type: TypeListInstances, ID: "after"}); f.ID != "after" {
+		t.Fatalf("peer got %+v, want the list reply", f)
+	}
+	select {
+	case started := <-h.workers:
+		t.Fatalf("peer's resume launched %+v", started.req)
+	default:
+	}
+}
+
 func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 	launches := make(chan LaunchRequest, 4)
 	record := func(h *harness) LaunchFunc {
@@ -2199,7 +2249,7 @@ func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 			return spawn(ctx, req)
 		}
 	}
-	h := startCoordinator(t, record, launchTimeout)
+	h := startCoordinator(t, record, launchTimeout, WithIsolatedInstances())
 	p := dialPeer(t, h)
 	session := uuid.NewString()
 	for _, tc := range []struct {
@@ -2230,7 +2280,7 @@ func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 	}
 	noneWithin(t, launches, "second launch")
 
-	unsandboxed := startCoordinator(t, record, launchTimeout, WithoutSandbox())
+	unsandboxed := startCoordinator(t, record, launchTimeout, WithoutSandbox(), WithIsolatedInstances())
 	up := dialPeer(t, unsandboxed)
 	f := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: unsandboxed.cwd, SessionID: uuid.NewString()}
 	wantMessage(t, up.request(f), f.ID, CodeUnauthorized, "this node runs its instances outside the sandbox")
@@ -2238,7 +2288,7 @@ func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 }
 
 func TestPeerCommandOutcomeUnknownAfterWorkerLinkLoss(t *testing.T) {
-	h := startCoordinator(t, nil, launchTimeout)
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)

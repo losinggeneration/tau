@@ -140,6 +140,42 @@ func TestListSessionsLimitsConcurrentLookups(t *testing.T) {
 	}
 }
 
+func TestPeerSessionListingKeepsItsLinkServed(t *testing.T) {
+	sessions := []SessionSummary{{ID: "b", Name: "Fix the picker", LastModified: "2026-12-02T00:00:00Z", MessageCount: 4}}
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithSessionList(func(ctx context.Context, _ string) ([]SessionSummary, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return sessions, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}))
+	p := dialPeer(t, h)
+	list := Frame{Type: TypeListSessions, ID: "list", CWD: h.cwd}
+	p.send(list)
+	select {
+	case <-entered:
+	case <-time.After(testTimeout):
+		t.Fatal("listing didn't start")
+	}
+
+	if got := p.request(Frame{Type: TypeListNodes, ID: "nodes"}); got.ID != "nodes" || got.Error != nil || len(got.Nodes) != 1 {
+		t.Fatalf("list_nodes during a listing = %+v (error %v)", got, got.Error)
+	}
+	wantMessage(t, p.request(list), "list", CodeDuplicateID, "request id already in flight")
+
+	close(release)
+	if got := p.next(); got.ID != "list" || got.Error != nil || !reflect.DeepEqual(got.Sessions, sessions) {
+		t.Fatalf("list = %+v (error %v), want %+v", got.Sessions, got.Error, sessions)
+	}
+	if got := p.request(list); got.ID != "list" || got.Error != nil || !reflect.DeepEqual(got.Sessions, sessions) {
+		t.Fatalf("list again = %+v (error %v), want %+v", got.Sessions, got.Error, sessions)
+	}
+}
+
 func TestSessionsReplyFitsOneFrame(t *testing.T) {
 	sessions := make([]SessionSummary, MaxListedSessions)
 	for i := range sessions {

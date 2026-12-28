@@ -263,11 +263,13 @@ func (m *peerManager) reconcile(ctx context.Context) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// A node leaves links before its session's context ends, so the session
+	// sees whether it is still configured.
 	for name, l := range m.links {
 		p, ok := want[name]
 		if !ok || !p.sameLink(l.peer) {
-			l.cancel()
 			delete(m.links, name)
+			l.cancel()
 			continue
 		}
 		l.config = p
@@ -313,7 +315,8 @@ func (m *peerManager) lookup(name string) (Peer, Node, bool) {
 // differently.
 func (m *peerManager) runPeer(ctx context.Context, l *peerLink) {
 	// runPeer ends only with ctx: the node was removed or relinked with new
-	// settings, or the coordinator is stopping.
+	// settings, or the coordinator is stopping. Only a removed node's
+	// instances are forgotten.
 	defer m.co.forgetNode(l.peer.Name)
 	backoff := peerBackoff{timing: m.timing}
 	for {
@@ -390,12 +393,18 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	if conn == nil {
 		return connectedAt, errPeerDial
 	}
-	link := NewLink(conn)
+	transport := newBackgroundClose(conn)
+	link := NewLink(transport)
 	stop := context.AfterFunc(ctx, func() { link.fail(ctx.Err()) })
+	// The transport's close may take a while, so the session waits for it
+	// and a redial never overlaps the old one.
 	defer func() {
 		stop()
 		if closeErr := link.Close(); closeErr != nil {
 			m.logf("node %.64q: %v", l.peer.Name, closeErr)
+		}
+		if closeErr := transport.wait(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			m.logf("node %.64q: close link: %v", l.peer.Name, closeErr)
 		}
 	}()
 
@@ -415,7 +424,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	var route *instanceRoute
 	if slices.Contains(welcome.Operations, TypeWatchInstances) {
 		route = newInstanceRoute(l.peer.Name, link, welcome.Generation)
-		defer m.closeRoute(ctx, route)
+		defer m.co.closeNodeRoute(route)
 	}
 
 	// The transport's read error may carry a *PeerDialError, so it joins
@@ -480,6 +489,42 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	}
 }
 
+// backgroundClose is a node's transport whose Close returns at once and
+// finishes in the background. A link fails under co.mu, and closing a
+// transport such as ssh waits for its child to exit.
+type backgroundClose struct {
+	net.Conn
+	once sync.Once
+	done chan struct{}
+	err  error
+}
+
+func newBackgroundClose(conn net.Conn) *backgroundClose {
+	return &backgroundClose{Conn: conn, done: make(chan struct{})}
+}
+
+// Close starts closing the transport and returns nil; wait reports how the
+// close went.
+func (c *backgroundClose) Close() error {
+	c.once.Do(func() {
+		go func() {
+			defer close(c.done)
+			c.err = c.Conn.Close()
+		}()
+	})
+	return nil
+}
+
+// wait closes the transport, if nothing did yet, and returns its close
+// error once the close finished.
+func (c *backgroundClose) wait() error {
+	if err := c.Close(); err != nil {
+		return err
+	}
+	<-c.done
+	return c.err
+}
+
 // dispatch hands one frame from the node to whoever waits for it, without
 // blocking: the coordinator only queues frames under co.mu.
 func (m *peerManager) dispatch(link *Link, route *instanceRoute, replies chan Frame, f Frame) {
@@ -507,17 +552,6 @@ func (m *peerManager) dispatch(link *Link, route *instanceRoute, replies chan Fr
 			m.co.nodeFrame(route, f)
 		}
 	}
-}
-
-// closeRoute tells the coordinator that route's session ended. A session
-// whose context ended while the coordinator runs was ended by reconcile: its
-// node was removed or relinked with new settings, so its instances go too.
-func (m *peerManager) closeRoute(ctx context.Context, route *instanceRoute) {
-	if ctx.Err() != nil && m.co.ctx.Err() == nil {
-		m.co.removeNodeRoute(route)
-		return
-	}
-	m.co.loseNodeRoute(route)
 }
 
 // await returns the reply to request id. Replies to anything else are ignored.
