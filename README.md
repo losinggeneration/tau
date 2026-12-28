@@ -134,17 +134,42 @@ The local daemon runs the sync over the same SSH setup as the node link, so
 `tau daemon` has to be running on both machines. The node refuses a sync
 while one of its instances works in that directory, and refuses a target
 directory that exists, isn't empty, and wasn't created by a sync. Changes
-made on the node since the last sync are saved before they're replaced, and
-the sync tells you so.
+made on the node since the last sync are saved as a named snapshot before
+they're replaced, and the sync prints the command that gets them:
 
-`tau node fetch` brings the node's changes back as a ref,
-`refs/tau/<node>/<snapshot>`, and prints the `git diff` that shows them and
-the `git restore` that applies them. It never touches your working tree,
-index, branches, or `HEAD`.
+```
+  build had changes there; saved as 20261228T081500Z-1a2b3c4d
+  Get them with: tau node fetch build --snapshot 20261228T081500Z-1a2b3c4d
+```
 
-Each project has a sync configuration per machine, `sync/<slug>` in
-`~/.config/tau-sandbox/`, named like the project's bind list. It takes two
-directives, one per line:
+`tau node fetch` brings a snapshot of the node's directory back as a ref,
+`refs/tau/<node>/<snapshot>`: the newest, or the one `--snapshot` names.
+It prints how to see and apply what the node changed:
+
+```
+git diff R^ R
+git diff R^ R | git apply --3way
+```
+
+where `R` is the ref. The first shows what changed on the node after the sync
+the snapshot was captured from. The second applies those changes to your
+working tree, and git marks any conflicts with your own edits. Fetch never
+touches your working tree, index, branches, or `HEAD`.
+
+Commits an agent makes on a node stay on the node. A fetch brings back the
+files as they were, not the commits. When a later sync moves the node's
+branch away from such commits, Tau keeps the old tip there as
+`refs/tau/kept/NAME` and says so.
+
+On a node, Tau writes a synced directory's `.git` on each sync so that git
+works there. Changes made directly to it, apart from commits on the current
+branch, don't survive the next sync.
+
+Each project has a sync configuration per machine,
+`sync/<slug>.<hash>` in `~/.config/tau-sandbox/`. The slug is the name of the
+project's bind list, and the hash is the first 8 hex digits of the SHA-256 of
+the project's path, so two paths with the same slug, such as `/a/b-c` and
+`/a-b/c`, get different files. It takes two directives, one per line:
 
 ```
 # Lines starting with # are comments.
@@ -157,7 +182,9 @@ root ~/src/shared-lib
 another checkout the project builds against, given as an absolute path or
 one starting with `~/`. A root brings its own `include` lines but not its
 roots. On the node, agents sandboxed for the project can read its roots and
-nothing else new. `tau node config` shows the file that applies and what it
+nothing else new; the node lists them in `mirrors/<slug>.<hash>` in its
+`~/.config/tau-sandbox/`, and mounts a root only while it is still a
+directory sync manages. `tau node config` shows the file that applies and what it
 says, and `tau node config --edit` opens it. Like the node list, agents in
 the sandbox can't change it, and nothing inside a project can supply or
 override it.

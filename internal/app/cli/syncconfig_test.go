@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -38,15 +39,14 @@ func writeSyncConfig(t *testing.T, policyDir, project, content string) string {
 }
 
 func TestParseSyncConfig(t *testing.T) {
-	data := `# Build inputs git ignores.
-
-include .env
-  include   build/my output  
-root ~/src/lib
-root	/opt/shared tools
-include .env
-root /opt/shared tools
-`
+	data := "# Build inputs git ignores.\n" +
+		"\n" +
+		"include .env\n" +
+		"  include   build/my output  \n" +
+		"root ~/src/lib\n" +
+		"root\t/opt/shared tools\n" +
+		"include .env\n" +
+		"root /opt/shared tools\n"
 	cfg, err := parseSyncConfig([]byte(data), testSyncPath, testSyncProject, testSyncHome)
 	require.NoError(t, err)
 	assert.Equal(t, []string{".env", "build/my output"}, cfg.Include)
@@ -176,7 +176,7 @@ func TestReadSyncConfig(t *testing.T) {
 			require.NoError(t, os.Remove(sync))
 			target := filepath.Join(t.TempDir(), "real")
 			require.NoError(t, os.Mkdir(target, 0o700))
-			require.NoError(t, os.WriteFile(filepath.Join(target, sandbox.ProjectKey(project)), []byte("include .env\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(target, projectFileName(project)), []byte("include .env\n"), 0o600))
 			require.NoError(t, os.Symlink(target, sync))
 		}, want: "symbolic link"},
 		{name: "group-writable policy directory", setup: func(t *testing.T, policy string) {
@@ -198,10 +198,38 @@ func TestSyncConfigPathBesideBindList(t *testing.T) {
 	for _, project := range []string{"/home/u/src/app", "/srv/my project"} {
 		path := syncConfigPath(policy, project)
 		binds := sandbox.BindsFile(policy, project)
-		assert.Equal(t, filepath.Base(binds), filepath.Base(path), "the sync configuration uses another name than the bind list")
+		assert.Regexp(t, "^"+regexp.QuoteMeta(filepath.Base(binds))+`\.[0-9a-f]{8}$`, filepath.Base(path),
+			"the sync configuration isn't named like the bind list plus a hash")
 		assert.Equal(t, filepath.Dir(filepath.Dir(binds)), filepath.Dir(filepath.Dir(path)), "the sync configuration isn't beside the bind list")
-		assert.Equal(t, filepath.Join(policy, "sync", sandbox.ProjectKey(project)), path)
+		assert.Equal(t, filepath.Join(policy, "sync", projectFileName(project)), path)
+		assert.Equal(t, filepath.Join(policy, "mirrors", projectFileName(project)), grantsPath(policy, project))
 	}
+	assert.Equal(t, projectFileName("/home/u/src/app"), projectFileName("/home/u/src/app/"), "an unclean path got another name")
+}
+
+func TestProjectFilesOfPathsWithOneKey(t *testing.T) {
+	policy := syncPolicyDir(t)
+	nested, flat := "/a/b-c", "/a-b/c"
+	require.Equal(t, sandbox.ProjectKey(nested), sandbox.ProjectKey(flat))
+	assert.NotEqual(t, syncConfigPath(policy, nested), syncConfigPath(policy, flat), "the projects share a sync configuration")
+	assert.NotEqual(t, grantsPath(policy, nested), grantsPath(policy, flat), "the projects share a grants file")
+
+	writeSyncConfig(t, policy, nested, "include .env\nroot /srv/lib\n")
+	cfg, err := readSyncConfig(policy, flat, testSyncHome)
+	require.NoError(t, err)
+	assert.Equal(t, syncConfig{}, cfg, "a project got the configuration of another with the same key")
+	cfg, err = readSyncConfig(policy, nested, testSyncHome)
+	require.NoError(t, err)
+	assert.Equal(t, syncConfig{Include: []string{".env"}, Roots: []string{"/srv/lib"}}, cfg)
+
+	require.NoError(t, writeGrants(policy, nested, []string{"/srv/lib"}))
+	roots, err := readGrants(policy, flat)
+	require.NoError(t, err)
+	assert.Empty(t, roots, "a project got the roots granted to another with the same key")
+	require.NoError(t, writeGrants(policy, flat, nil))
+	roots, err = readGrants(policy, nested)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/srv/lib"}, roots, "removing one project's grants removed another's")
 }
 
 func TestCreateSyncConfig(t *testing.T) {
@@ -292,7 +320,7 @@ func TestGrants(t *testing.T) {
 	policy := nodePolicyDir(t)
 	project := "/work/app"
 	path := grantsPath(policy, project)
-	assert.Equal(t, filepath.Join(policy, grantsDirName, sandbox.ProjectKey(project)), path)
+	assert.Equal(t, filepath.Join(policy, grantsDirName, projectFileName(project)), path)
 
 	roots, err := readGrants(policy, project)
 	require.NoError(t, err)
@@ -340,45 +368,38 @@ func TestGrants(t *testing.T) {
 
 func TestGrantsNameTheirProject(t *testing.T) {
 	policy := nodePolicyDir(t)
-	nested, flat := "/a/b", "/a-b"
-	require.Equal(t, grantsPath(policy, nested), grantsPath(policy, flat), "the projects must share a grants file")
+	project := "/a/b"
 	limit := make([]string, maxSyncExtraRoots)
 	for i := range limit {
 		limit[i] = fmt.Sprintf("/lib/%d", i)
 	}
-	require.NoError(t, writeGrants(policy, nested, limit))
-	roots, err := readGrants(policy, nested)
+	require.NoError(t, writeGrants(policy, project, limit))
+	roots, err := readGrants(policy, project)
 	require.NoError(t, err)
 	assert.Equal(t, limit, roots, "the project line counted as a root")
 
-	require.NoError(t, writeGrants(policy, nested, []string{"/lib/one", "/lib/two"}))
-	roots, err = readGrants(policy, flat)
+	// A list at the project's path that names another project.
+	path := grantsPath(policy, project)
+	require.NoError(t, os.WriteFile(path, []byte("project /a-b\n/lib/other\n"), 0o600))
+	roots, err = readGrants(policy, project)
 	require.NoError(t, err)
-	assert.Empty(t, roots, "a project got the roots of another with the same key")
+	assert.Empty(t, roots, "a project got the roots of the project the list names")
+	require.NoError(t, writeGrants(policy, project, nil))
+	assert.FileExists(t, path, "removing one project's list removed another's")
 
-	require.NoError(t, writeGrants(policy, flat, nil))
-	assert.FileExists(t, grantsPath(policy, nested), "removing one project's list removed another's")
-	roots, err = readGrants(policy, nested)
+	require.NoError(t, writeGrants(policy, project, []string{"/lib/one"}))
+	roots, err = readGrants(policy, project)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"/lib/one", "/lib/two"}, roots)
+	assert.Equal(t, []string{"/lib/one"}, roots)
 
-	require.NoError(t, writeGrants(policy, flat, []string{"/lib/flat"}))
-	roots, err = readGrants(policy, flat)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"/lib/flat"}, roots)
-	roots, err = readGrants(policy, nested)
-	require.NoError(t, err)
-	assert.Empty(t, roots, "a replaced list still granted its old project")
+	require.NoError(t, writeGrants(policy, project, nil))
+	assert.NoFileExists(t, path)
 
-	require.NoError(t, writeGrants(policy, flat, nil))
-	assert.NoFileExists(t, grantsPath(policy, flat))
-
-	path := grantsPath(policy, nested)
 	require.NoError(t, os.WriteFile(path, []byte("/lib/one\n"), 0o600))
-	_, err = readGrants(policy, nested)
+	_, err = readGrants(policy, project)
 	require.ErrorContains(t, err, path)
 	require.ErrorContains(t, err, "project PATH")
-	require.NoError(t, writeGrants(policy, nested, nil))
+	require.NoError(t, writeGrants(policy, project, nil))
 	assert.NoFileExists(t, path, "a list without a project line was kept")
 }
 

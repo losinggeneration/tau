@@ -16,6 +16,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/nodesync"
 	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/paths"
 	"github.com/losinggeneration/tau/rpc/coord"
@@ -55,7 +56,11 @@ type sandboxTarget struct {
 	clientSocket, workerSocket string
 	// policyDir is the sandbox policy directory, which must never be
 	// writable inside the sandbox. It must exist; empty skips the check.
-	policyDir   string
+	policyDir string
+	// stateDir holds the state of the mirrors sync made on this machine.
+	// A granted root is mounted only while it is one of them; empty mounts
+	// no granted roots.
+	stateDir    string
 	executables []string
 }
 
@@ -127,11 +132,13 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 		}
 	}
 	if target.policyDir != "" {
-		granted, err := grantedRoots(target.policyDir, project)
-		if err != nil {
-			return mounts, tree, err
+		if target.stateDir != "" {
+			granted, err := grantedRoots(target.policyDir, target.stateDir, project)
+			if err != nil {
+				return mounts, tree, err
+			}
+			mounts.ReadOnly = append(mounts.ReadOnly, granted...)
 		}
-		mounts.ReadOnly = append(mounts.ReadOnly, granted...)
 		protected, err := policyMounts(target.policyDir, mounts.ReadWrite)
 		if err != nil {
 			return mounts, tree, err
@@ -150,20 +157,23 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 	return mounts, tree, nil
 }
 
-// grantedRoots returns the extra roots a sync granted project that exist as
-// directories on this machine.
-func grantedRoots(policyDir, project string) ([]string, error) {
+// grantedRoots returns the extra roots a sync granted project that are still
+// mirrors under stateDir, reached without a symlink. A grant outlives its
+// mirror, so whatever is at the path now is skipped unless sync still
+// manages it, and a path that has become a symlink is skipped so that the
+// mount can't follow it elsewhere.
+func grantedRoots(policyDir, stateDir, project string) ([]string, error) {
 	roots, err := readGrants(policyDir, project)
 	if err != nil {
 		return nil, fmt.Errorf("read the extra roots synced with %s: %w", project, err)
 	}
-	var existing []string
+	var mirrors []string
 	for _, root := range roots {
-		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			existing = append(existing, root)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved == root && nodesync.IsMirror(stateDir, root) {
+			mirrors = append(mirrors, root)
 		}
 	}
-	return existing, nil
+	return mirrors, nil
 }
 
 // policyMounts returns the read-only binds that keep policyDir unwritable
@@ -325,6 +335,10 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve home directory: %w", err)
 	}
+	stateDir, err := mirrorStateDir()
+	if err != nil {
+		return nil, nil, err
+	}
 	var workerSocket string
 	if daemonSocket != "" {
 		workerSocket = coord.WorkerSocketPath(daemonSocket)
@@ -337,6 +351,7 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 		clientSocket: cmp.Or(daemonSocket, server.SocketPath()),
 		workerSocket: workerSocket,
 		policyDir:    policyDir,
+		stateDir:     stateDir,
 		executables:  target[:1],
 	})
 	if err != nil {

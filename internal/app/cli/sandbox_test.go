@@ -297,6 +297,7 @@ func TestSandboxMountsPolicyDir(t *testing.T) {
 }
 
 func TestSandboxMountsGrantedRoots(t *testing.T) {
+	requireGit(t)
 	t.Setenv("TAU_PACKAGE_DIR", "")
 	t.Setenv("TAU_SKILLS_DIR", "")
 	t.Setenv("TAU_PROMPTS_DIR", "")
@@ -306,45 +307,58 @@ func TestSandboxMountsGrantedRoots(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
 	cfg := filepath.Join(base, "cfg")
 	policy := filepath.Join(base, "policy")
+	state := filepath.Join(base, "state")
 	project := filepath.Join(base, "app")
 	other := filepath.Join(base, "other")
 	lib := filepath.Join(base, "lib")
+	plain := filepath.Join(base, "plain")
+	link := filepath.Join(base, "link")
 	missing := filepath.Join(base, "missing")
 	nested := filepath.Join(base, "my", "app")
 	flat := filepath.Join(base, "my-app")
-	for _, dir := range []string{cfg, policy, filepath.Join(project, ".git"), filepath.Join(other, ".git"), filepath.Join(flat, ".git"), lib} {
+	for _, dir := range []string{cfg, policy, filepath.Join(project, ".git"), filepath.Join(other, ".git"), filepath.Join(flat, ".git"), plain} {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
-	require.NoError(t, writeGrants(policy, project, []string{lib, missing}))
+	syncMirror(t, state, lib)
+	// A grant names a path; what is there may have changed since.
+	require.NoError(t, os.Symlink(lib, link))
+	require.NoError(t, writeGrants(policy, project, []string{lib, plain, link, missing}))
 	require.NoError(t, writeGrants(policy, nested, []string{lib}))
-	mounts := func(t *testing.T, cwd, policyDir string) (sandbox.Mounts, error) {
+	mounts := func(t *testing.T, cwd, policyDir, stateDir string) (sandbox.Mounts, error) {
 		t.Helper()
 		m, _, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
-			cfgDir: cfg, sessionDir: filepath.Join(base, "sessions"), cwd: cwd, home: filepath.Join(base, "home"), policyDir: policyDir,
+			cfgDir: cfg, sessionDir: filepath.Join(base, "sessions"), cwd: cwd, home: filepath.Join(base, "home"),
+			policyDir: policyDir, stateDir: stateDir,
 		})
 		return m, err
 	}
 
-	got, err := mounts(t, project, policy)
+	got, err := mounts(t, project, policy, state)
 	require.NoError(t, err)
-	assert.Contains(t, got.ReadOnly, lib, "a granted root isn't readable")
+	assert.Contains(t, got.ReadOnly, lib, "a granted mirror isn't readable")
 	assert.NotContains(t, got.ReadWrite, lib, "a granted root is writable")
+	assert.NotContains(t, got.ReadOnly, plain, "a granted directory that sync doesn't manage was mounted")
+	assert.NotContains(t, got.ReadOnly, link, "a granted root that is a symlink was mounted")
 	assert.NotContains(t, got.ReadOnly, missing, "a granted root that doesn't exist was mounted")
 
-	got, err = mounts(t, other, policy)
+	got, err = mounts(t, other, policy, state)
 	require.NoError(t, err)
 	assert.NotContains(t, got.ReadOnly, lib, "another project got the granted root")
 
-	got, err = mounts(t, flat, policy)
+	got, err = mounts(t, flat, policy, state)
 	require.NoError(t, err)
 	assert.NotContains(t, got.ReadOnly, lib, "a project got the roots granted to another with the same key")
 
-	got, err = mounts(t, project, "")
+	got, err = mounts(t, project, "", state)
 	require.NoError(t, err)
 	assert.NotContains(t, got.ReadOnly, lib, "grants were read without a policy directory")
 
+	got, err = mounts(t, project, policy, "")
+	require.NoError(t, err)
+	assert.NotContains(t, got.ReadOnly, lib, "grants were mounted without a mirror state directory")
+
 	require.NoError(t, os.Chmod(grantsPath(policy, project), 0o620))
-	_, err = mounts(t, project, policy)
+	_, err = mounts(t, project, policy, state)
 	require.ErrorContains(t, err, "must not be able to write", "an unsafe grants file was skipped instead of refused")
 }
 
@@ -452,7 +466,9 @@ func TestEnterSandboxStaysPut(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(sandbox.Env, tc.env)
 			var ran bool
-			cmd := &cli.Command{Name: "tau", Flags: RootFlags, Action: func(_ context.Context, cmd *cli.Command) error {
+			// Parsing sets the flags it is given, so the shared RootFlags would
+			// leave --sandboxed set for later tests.
+			cmd := &cli.Command{Name: "tau", Flags: cloneFlags(RootFlags), Action: func(_ context.Context, cmd *cli.Command) error {
 				ran = true
 				return enterSandbox(cmd)
 			}}

@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +57,17 @@ func (e *syncConfigError) Unwrap() error { return e.err }
 // policy directory, which nothing in a sandbox can write, so neither an agent
 // nor the project itself can supply it.
 func syncConfigPath(policyDir, project string) string {
-	return filepath.Join(policyDir, syncConfigDirName, sandbox.ProjectKey(project))
+	return filepath.Join(policyDir, syncConfigDirName, projectFileName(project))
+}
+
+// projectFileName names project's sync configuration and grants: its
+// sandbox.ProjectKey, which two paths can share (/a/b-c and /a-b/c), then
+// the first 8 hex digits of the SHA-256 of the cleaned path, which tell them
+// apart.
+func projectFileName(project string) string {
+	project = filepath.Clean(project)
+	sum := sha256.Sum256([]byte(project))
+	return sandbox.ProjectKey(project) + "." + hex.EncodeToString(sum[:4])
 }
 
 // readSyncConfig returns project's sync configuration. A missing file or
@@ -261,10 +273,10 @@ func describeSyncConfig(w io.Writer, policyDir, project, home string) error {
 }
 
 // grantsPath lists the extra roots that programs sandboxed for project may
-// read. Different projects can share a path, so the file's first line names
-// the project it belongs to.
+// read. The file's first line names the project it belongs to, in case a
+// short hash ever lets two projects share a path.
 func grantsPath(policyDir, project string) string {
-	return filepath.Join(policyDir, grantsDirName, sandbox.ProjectKey(project))
+	return filepath.Join(policyDir, grantsDirName, projectFileName(project))
 }
 
 // writeGrants records that programs sandboxed for project may read roots,

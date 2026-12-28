@@ -474,11 +474,15 @@ var nodeCmd = &cli.Command{
 			Name:      "fetch",
 			Usage:     "Bring a node's changes to the project back as a git ref",
 			ArgsUsage: "<node>",
-			Description: `Fetch what changed in the project's directory on the node since the
-				last sync into this repository as refs/tau/<node>/<snapshot>, and print
-				the git commands that show and apply it. It never changes the working
-				tree, the index, branches, or HEAD.`,
+			Description: `Fetch a snapshot of the project's directory on the node into this
+				repository as refs/tau/<node>/<snapshot>, and print the git commands that
+				show and apply what the node changed. The node first saves its directory
+				as a new snapshot when it changed since the last sync. Without --snapshot
+				the newest is fetched. The snapshot holds the node's files, not commits
+				made there. It never changes the working tree, the index, branches, or
+				HEAD.`,
 			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "snapshot", Usage: "Fetch the snapshot `NAME`, as a sync named it (default: the newest)"},
 				&cli.StringFlag{Name: "project", Usage: "Project directory (default: the current directory)"},
 				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
 			},
@@ -488,7 +492,8 @@ var nodeCmd = &cli.Command{
 			Name:  "config",
 			Usage: "Show or edit what tau node sync sends for a project",
 			Description: `Each project has a sync configuration in ~/.config/tau-sandbox/sync,
-				named like its bind list. Each line is one of:
+				named like its bind list plus a short hash of the project's path. Each
+				line is one of:
 
 				  include PATH   also send PATH, which git ignores, relative to the project
 				  root PATH      also sync PATH, another checkout the project builds against

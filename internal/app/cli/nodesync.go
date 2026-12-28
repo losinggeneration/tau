@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/urfave/cli/v3"
@@ -91,23 +92,48 @@ func (s *projectSyncer) syncProject(ctx context.Context, req coord.SyncRequest) 
 	}()
 
 	origin := nodesync.Origin{StoreDir: s.storeDir, Node: req.Peer.Name}
-	var reports []nodesync.RootReport
 	if req.Action == coord.SyncPush {
-		reports, err = nodesync.Push(ctx, conn, origin, roots)
-	} else {
-		var report nodesync.RootReport
-		report, err = nodesync.Fetch(ctx, conn, origin, roots[0], req.Capture)
-		reports = []nodesync.RootReport{report}
+		var reports []nodesync.RootReport
+		if reports, err = nodesync.Push(ctx, conn, origin, roots); err != nil {
+			return coord.SyncReport{}, finishedRootsError(syncError(req.Peer.Name, err), req.Peer.Name, reports)
+		}
+		return syncReport(reports), nil
 	}
-	if err != nil {
+	var report nodesync.RootReport
+	if report, err = nodesync.Fetch(ctx, conn, origin, roots[0], req.Capture); err != nil {
 		return coord.SyncReport{}, syncError(req.Peer.Name, err)
 	}
-	return syncReport(reports), nil
+	return syncReport([]nodesync.RootReport{report}), nil
 }
 
-// roots returns the project, then each of its extra roots, with their
-// included paths. An extra root's own configuration supplies its included
-// paths; its root lines aren't followed.
+// finishedRootsError appends to err, the failure of a push, what the roots
+// it finished before failing saved on the node, since no report will say
+// so. The message stays one line with err's message first, because the
+// coordinator shortens long messages.
+func finishedRootsError(err error, node string, reports []nodesync.RootReport) error {
+	var notes []string
+	for _, r := range reports {
+		if r.Captured != "" {
+			notes = append(notes, fmt.Sprintf("Before that, %s's changes in %s were saved as %s.", node, r.Dir, r.Captured))
+		}
+		if r.Kept != "" {
+			notes = append(notes, fmt.Sprintf("Before that, %s's own commits in %s were kept under refs/tau/kept/%s.", node, r.Dir, r.Kept))
+		}
+	}
+	if len(notes) == 0 {
+		return err
+	}
+	code, message := coord.CodeSyncFailed, err.Error()
+	if e, ok := errors.AsType[*coord.Error](err); ok {
+		code, message = e.Code, cmp.Or(e.Message, e.Code)
+	}
+	return &coord.Error{Code: code, Message: singleLine(message + " " + strings.Join(notes, " "))}
+}
+
+// roots returns the project, then for a push each of its extra roots, with
+// their included paths. An extra root's own configuration supplies its
+// included paths; its root lines aren't followed. A fetch reads only the
+// project's configuration, so a broken one for an extra root can't block it.
 func (s *projectSyncer) roots(req coord.SyncRequest) ([]nodesync.Root, error) {
 	policyDir, err := s.policyDir()
 	if err != nil {
@@ -122,6 +148,9 @@ func (s *projectSyncer) roots(req coord.SyncRequest) ([]nodesync.Root, error) {
 		return nil, &syncConfigError{err: err}
 	}
 	roots := []nodesync.Root{{Dir: req.Directory, Target: s.targetDir(req.Peer, req.Directory), Include: cfg.Include}}
+	if req.Action == coord.SyncFetch {
+		return roots, nil
+	}
 	for _, dir := range cfg.Roots {
 		extra, err := readSyncConfig(policyDir, dir, home)
 		if err != nil {
@@ -166,6 +195,7 @@ func syncReport(reports []nodesync.RootReport) coord.SyncReport {
 			Bytes:     r.Bytes,
 			Unchanged: r.Unchanged,
 			Captured:  r.Captured,
+			Kept:      r.Kept,
 			Dropped:   r.Dropped,
 			Fetched:   r.Fetched,
 		})
@@ -263,7 +293,13 @@ func instanceUsing(instances []coord.Instance, dir, home string) error {
 		if err != nil {
 			return fmt.Errorf("%w: %w", errInstancesUnchecked, err)
 		}
-		if within(tree.root, dir) || within(dir, tree.root) {
+		// dir is a real path, so an instance started through a symlink is
+		// only seen once its project is resolved too.
+		root, err := filepath.EvalSymlinks(tree.root)
+		if err != nil {
+			return fmt.Errorf("%w: resolve the directory of instance %s: %w", errInstancesUnchecked, name, err)
+		}
+		if within(root, dir) || within(dir, root) {
 			return fmt.Errorf("instance %s is running in %s; stop it before syncing", name, tree.root)
 		}
 	}
@@ -282,15 +318,24 @@ func runNodeFetch(ctx context.Context, cmd *cli.Command) error {
 // or to fetch the node's changes, and prints the result.
 func runProjectSync(ctx context.Context, cmd *cli.Command, action string) (err error) {
 	verb := "sync"
+	usage := "usage: tau node sync <node> [--project <dir>] [--socket <path>]"
+	interrupted := "Sync interrupted. The node may hold part of it; run the sync again."
+	var capture string
 	if action == coord.SyncFetch {
 		verb = "fetch"
+		usage = "usage: tau node fetch <node> [--snapshot NAME] [--project <dir>] [--socket <path>]"
+		interrupted = "Fetch interrupted. Run the fetch again."
+		capture = cmd.String("snapshot")
 	}
 	if cmd.Args().Len() != 1 {
-		return cli.Exit(fmt.Sprintf("usage: tau node %s <node> [--project <dir>] [--socket <path>]", verb), ExitUserError)
+		return cli.Exit(usage, ExitUserError)
 	}
 	node := cmd.Args().First()
 	if err := validateNodeName(node); err != nil {
 		return cli.Exit(err.Error(), ExitUserError)
+	}
+	if !coord.ValidCapture(capture) {
+		return cli.Exit(fmt.Sprintf("snapshot name %.80q must be at most 64 letters, digits or hyphens", capture), ExitUserError)
 	}
 	tree, err := sandboxProject(cmd.String("project"))
 	if err != nil {
@@ -306,15 +351,18 @@ func runProjectSync(ctx context.Context, cmd *cli.Command, action string) (err e
 		}
 	}()
 	if !c.CanSyncProjects() {
-		return cli.Exit("The running daemon predates sync. Restart tau daemon to sync projects.", ExitSubsystemError)
+		return cli.Exit("The running daemon doesn't offer sync. Restart tau daemon; if that doesn't help, see its log.", ExitSubsystemError)
 	}
 	var report coord.SyncReport
 	if action == coord.SyncPush {
 		report, err = c.SyncProject(ctx, node, tree.root)
 	} else {
-		report, err = c.FetchProject(ctx, node, tree.root, "")
+		report, err = c.FetchProject(ctx, node, tree.root, capture)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return cli.Exit(interrupted, ExitSIGINT)
+		}
 		if e, ok := errors.AsType[*coord.Error](err); ok {
 			return cli.Exit(terminalSafe(cmp.Or(e.Message, e.Code)), ExitSubsystemError)
 		}
@@ -343,34 +391,48 @@ func writeSyncReport(w io.Writer, node, project string, report coord.SyncReport)
 			writeLine(w, "  %d %s, %s sent (snapshot %s)\n", root.Files, files, formatBytes(root.Bytes), terminalSafe(shortID(root.Snapshot)))
 		}
 		if root.Captured != "" {
-			hint := "tau node fetch " + node
+			// The hint names the snapshot because a later sync can capture
+			// again, and the newest would then be another one.
+			hint := "tau node fetch " + node + " --snapshot " + shellWord(root.Captured)
 			if root.Directory != project {
 				hint += " --project " + shellWord(root.Directory)
 			}
 			writeLine(w, "  %s had changes there; saved as %s\n", node, terminalSafe(root.Captured))
 			writeLine(w, "  Get them with: %s\n", terminalSafe(hint))
 		}
-		for _, name := range root.Dropped {
-			writeLine(w, "  dropped old snapshot %s\n", terminalSafe(name))
+		if root.Kept != "" {
+			writeLine(w, "  %s's own commits are kept there under refs/tau/kept/%s\n", node, terminalSafe(root.Kept))
 		}
+		writeDropped(w, "  dropped old snapshot %s\n", root.Dropped)
 	}
 	writeLine(w, "Synced in %.1f s.\n", float64(report.DurationMS)/1000)
 }
 
-// writeFetchReport prints what a fetch brought back and how to use it.
+// writeFetchReport prints what a fetch brought back and how to use it, then
+// the old snapshots the node dropped.
 func writeFetchReport(w io.Writer, node, project string, report coord.SyncReport) {
-	if len(report.Roots) == 0 || report.Roots[0].Fetched == "" {
-		writeLine(w, "%s has no changes to fetch for %s.\n", node, project)
-		return
+	var root coord.SyncRoot
+	if len(report.Roots) > 0 {
+		root = report.Roots[0]
 	}
-	root := report.Roots[0]
-	ref := terminalSafe(root.Fetched)
-	writeLine(w, "Fetched %s from %s (%s) as\n", terminalSafe(root.Captured), node, formatBytes(root.Bytes))
-	writeLine(w, "  %s\n", ref)
-	writeLine(w, "See what changed on %s since the last sync:\n", node)
-	writeLine(w, "  git diff %s^ %s\n", ref, ref)
-	writeLine(w, "Apply it to this working tree:\n")
-	writeLine(w, "  git restore --source=%s --worktree -- .\n", ref)
+	if root.Fetched == "" {
+		writeLine(w, "%s has no changes to fetch for %s.\n", node, project)
+	} else {
+		ref := terminalSafe(root.Fetched)
+		writeLine(w, "Fetched %s from %s (%s) as\n", terminalSafe(root.Captured), node, formatBytes(root.Bytes))
+		writeLine(w, "  %s\n", ref)
+		writeLine(w, "See what %s changed after the sync it was captured from:\n", node)
+		writeLine(w, "  git diff %s^ %s\n", ref, ref)
+		writeLine(w, "Apply those changes here; git marks conflicts with your own edits:\n")
+		writeLine(w, "  git diff %s^ %s | git apply --3way\n", ref, ref)
+	}
+	writeDropped(w, "Dropped old snapshot %s\n", root.Dropped)
+}
+
+func writeDropped(w io.Writer, format string, names []string) {
+	for _, name := range names {
+		writeLine(w, format, terminalSafe(name))
+	}
 }
 
 func shortID(id string) string {
