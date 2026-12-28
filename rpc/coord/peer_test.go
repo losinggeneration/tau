@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -23,19 +24,118 @@ func staticPeers(peers ...Peer) PeerListFunc {
 	return func() ([]Peer, error) { return peers, nil }
 }
 
-// fastPeers shortens every peer interval so failures surface in milliseconds.
+// testPeerTiming shortens every peer interval so failures surface in
+// milliseconds.
+func testPeerTiming() peerTiming {
+	return peerTiming{
+		dial:           time.Second,
+		handshake:      time.Second,
+		probeInterval:  20 * time.Millisecond,
+		probeTimeout:   250 * time.Millisecond,
+		backoffMin:     100 * time.Millisecond,
+		backoffMax:     200 * time.Millisecond,
+		slowBackoffMin: 100 * time.Millisecond,
+		slowBackoffMax: 200 * time.Millisecond,
+		stable:         time.Second,
+		reconcile:      10 * time.Millisecond,
+	}
+}
+
 func fastPeers() RecoverableOption {
-	return func(co *coordinator) {
-		co.peerTiming = peerTiming{
-			dial:          time.Second,
-			handshake:     time.Second,
-			probeInterval: 20 * time.Millisecond,
-			probeTimeout:  250 * time.Millisecond,
-			backoffMin:    100 * time.Millisecond,
-			backoffMax:    200 * time.Millisecond,
-			reconcile:     10 * time.Millisecond,
+	return func(co *coordinator) { co.peerTiming = testPeerTiming() }
+}
+
+// logRecorder collects a peer manager's log lines.
+type logRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *logRecorder) logf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+}
+
+func (r *logRecorder) all() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.lines)
+}
+
+// waitLog polls r until ok accepts its lines.
+func waitLog(t *testing.T, r *logRecorder, ok func([]string) bool) []string {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		lines := r.all()
+		if ok(lines) {
+			return lines
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log never matched: %q", lines)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// startPeers runs a peer manager without a coordinator server and records
+// its log. The manager stops when the test ends.
+func startPeers(t *testing.T, timing peerTiming, dial PeerDialFunc, peers ...Peer) (*peerManager, *logRecorder) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	co := &coordinator{ctx: ctx, peerList: staticPeers(peers...), peerDial: dial, peerTiming: timing}
+	m := newPeerManager(co)
+	rec := new(logRecorder)
+	m.logf = rec.logf
+	t.Cleanup(func() {
+		cancel()
+		co.wg.Wait()
+	})
+	m.reconcile(ctx)
+	return m, rec
+}
+
+// waitPeer polls m until its only node satisfies ok.
+func waitPeer(t *testing.T, m *peerManager, ok func(Node) bool) Node {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		nodes := m.snapshot()
+		if len(nodes) == 1 && ok(nodes[0]) {
+			return nodes[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node never matched: %+v", nodes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// recordDials sends the time of each dial to at.
+func recordDials(dial PeerDialFunc, at chan<- time.Time) PeerDialFunc {
+	return func(ctx context.Context, p Peer) (net.Conn, error) {
+		select {
+		case at <- time.Now():
+		default:
+		}
+		return dial(ctx, p)
+	}
+}
+
+// collectTimes receives n times from ch.
+func collectTimes(t *testing.T, ch <-chan time.Time, n int) []time.Time {
+	t.Helper()
+	times := make([]time.Time, 0, n)
+	for len(times) < n {
+		select {
+		case at := <-ch:
+			times = append(times, at)
+		case <-time.After(testTimeout):
+			t.Fatalf("got %d of %d events", len(times), n)
 		}
 	}
+	return times
 }
 
 func unixDialer(path string) PeerDialFunc {
@@ -58,15 +158,20 @@ func pipeDialer(serve func(Peer, *Link)) PeerDialFunc {
 	}
 }
 
+// welcomePeer reads a peer's hello and welcomes it with list_nodes.
+func welcomePeer(link *Link) bool {
+	hello, err := link.Read()
+	if err != nil || hello.Role != RolePeer {
+		return false
+	}
+	return link.Send(Frame{Type: TypeWelcome, Version: Version, Role: RolePeer, Operations: []string{TypeListNodes}}) == nil
+}
+
 // nodeTarget plays a coordinator that reports node, ignoring probes while
 // stalled is set. It returns once the origin closes the link.
 func nodeTarget(node Node, stalled *atomic.Bool) func(Peer, *Link) {
 	return func(_ Peer, link *Link) {
-		hello, err := link.Read()
-		if err != nil || hello.Role != RolePeer {
-			return
-		}
-		if err := link.Send(Frame{Type: TypeWelcome, Version: Version, Role: RolePeer, Operations: []string{TypeListNodes}}); err != nil {
+		if !welcomePeer(link) {
 			return
 		}
 		for {
@@ -78,6 +183,64 @@ func nodeTarget(node Node, stalled *atomic.Bool) func(Peer, *Link) {
 				continue
 			}
 			if err := link.Send(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{node}}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// flakyTarget plays a coordinator that, on its nth link, answers probes
+// until hold(n) has passed since its first answer and then drops the link at
+// the next probe, sending the drop time to dropped.
+func flakyTarget(hold func(n int) time.Duration, dropped chan<- time.Time) func(Peer, *Link) {
+	var links atomic.Int32
+	return func(_ Peer, link *Link) {
+		n := int(links.Add(1))
+		if !welcomePeer(link) {
+			return
+		}
+		var first time.Time
+		for {
+			f, err := link.Read()
+			if err != nil {
+				return
+			}
+			if f.Type != TypeListNodes {
+				continue
+			}
+			if !first.IsZero() && time.Since(first) >= hold(n) {
+				select {
+				case dropped <- time.Now():
+				default:
+				}
+				return
+			}
+			if first.IsZero() {
+				first = time.Now()
+			}
+			if err := link.Send(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{{NodeID: "target", Local: true}}}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// refusingTarget plays a coordinator that welcomes a peer and answers its
+// list_nodes request with code.
+func refusingTarget(code string) func(Peer, *Link) {
+	return func(_ Peer, link *Link) {
+		if !welcomePeer(link) {
+			return
+		}
+		for {
+			f, err := link.Read()
+			if err != nil {
+				return
+			}
+			if f.Type != TypeListNodes {
+				continue
+			}
+			if err := link.Send(Frame{Type: TypeResponse, ID: f.ID, Error: &Error{Code: code, Message: "remote-only message"}}); err != nil {
 				return
 			}
 		}
@@ -236,7 +399,7 @@ func TestPeerDialErrorSetsState(t *testing.T) {
 		detail string
 	}{
 		"auth failed": {
-			&PeerDialError{State: NodeAuthFailed, Err: errors.New("permission denied\n\t(publickey)")},
+			&PeerDialError{State: NodeAuthFailed, Err: errors.New("permission denied\n\t(publickey)"), Diagnostic: "ssh: n64.example: raw output"},
 			NodeAuthFailed, "permission denied (publickey)",
 		},
 		"coordinator unavailable": {&PeerDialError{State: NodeCoordinatorUnavailable}, NodeCoordinatorUnavailable, "coordinator is not running"},
@@ -267,6 +430,7 @@ func TestRetryingPeerKeepsFailureState(t *testing.T) {
 	defer cancel()
 	co := &coordinator{ctx: ctx, peerList: staticPeers(Peer{Name: "remote"}), peerTiming: peerTiming{
 		dial: time.Second, backoffMin: time.Millisecond, backoffMax: 2 * time.Millisecond,
+		slowBackoffMin: time.Millisecond, slowBackoffMax: 2 * time.Millisecond,
 	}}
 	var (
 		m     *peerManager
@@ -335,6 +499,10 @@ func TestPeerIncompatibleTargets(t *testing.T) {
 		"rejects the peer role": {pipeDialer(rejectingTarget(CodeInvalidRole)), "node does not accept links from other nodes"},
 		"rejects the version":   {pipeDialer(rejectingTarget(CodeUnsupportedVersion)), "node runs an incompatible protocol version"},
 		"lacks list_nodes":      {unixDialer(withoutNodes.path), errPeerNoNodes.Error()},
+		"refuses list_nodes":    {pipeDialer(refusingTarget(CodeUnauthorized)), "node refused the status request: unauthorized"},
+		"list_nodes unavailable": {
+			pipeDialer(refusingTarget(CodeUnavailable)), "node refused the status request: unavailable",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := startOrigin(t, staticPeers(Peer{Name: "remote"}), tc.dial)
@@ -483,5 +651,207 @@ func TestPeerListErrorKeepsCurrentSet(t *testing.T) {
 	nodes := waitNodes(t, c, func([]Node) bool { return calls.Load() >= failed+2 })
 	if len(nodes) != 2 || nodes[1].Name != "a" {
 		t.Fatalf("nodes after a list error = %+v, want the current set", nodes)
+	}
+}
+
+func TestPeerHandshakeUsesPeerLimit(t *testing.T) {
+	general := handshakeTimeout
+	handshakeTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = general })
+
+	const delay = 100 * time.Millisecond
+	serve := nodeTarget(Node{NodeID: "target", Local: true}, new(atomic.Bool))
+	slow := pipeDialer(func(p Peer, link *Link) {
+		time.Sleep(delay)
+		serve(p, link)
+	})
+	for name, tc := range map[string]struct {
+		limit  time.Duration
+		state  string
+		detail string
+	}{
+		"within the peer limit": {time.Second, NodeConnected, ""},
+		"beyond the peer limit": {delay / 4, NodeUnreachable, errPeerHandshake.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			timing := testPeerTiming()
+			timing.handshake = tc.limit
+			m, _ := startPeers(t, timing, slow, Peer{Name: "remote"})
+			if n := waitPeer(t, m, inState(tc.state)); n.Detail != tc.detail {
+				t.Fatalf("detail = %q, want %q", n.Detail, tc.detail)
+			}
+		})
+	}
+}
+
+func TestPeerBackoff(t *testing.T) {
+	b := peerBackoff{timing: peerTiming{
+		backoffMin: time.Second, backoffMax: 4 * time.Second,
+		slowBackoffMin: 30 * time.Second, slowBackoffMax: 2 * time.Minute,
+		stable: 30 * time.Second,
+	}}
+	const (
+		brief  = time.Second
+		stable = 30 * time.Second
+	)
+	for i, step := range []struct {
+		state     string
+		connected time.Duration
+		want      time.Duration
+	}{
+		{NodeUnreachable, 0, time.Second},
+		{NodeUnreachable, brief, 2 * time.Second},
+		{NodeUnreachable, brief, 4 * time.Second},
+		{NodeCoordinatorUnavailable, 0, 4 * time.Second},
+		{NodeUnreachable, stable, time.Second},
+		{NodeAuthFailed, 0, 30 * time.Second},
+		{NodeAuthFailed, 0, time.Minute},
+		{NodeIncompatible, brief, 2 * time.Minute},
+		{NodeIncompatible, 0, 2 * time.Minute},
+		{NodeUnreachable, 0, 4 * time.Second},
+		{NodeAuthFailed, stable, 30 * time.Second},
+	} {
+		if got := b.next(step.state, step.connected); got != step.want {
+			t.Fatalf("step %d: next(%s, %v) = %v, want %v", i, step.state, step.connected, got, step.want)
+		}
+	}
+}
+
+func TestPersistentFailuresRetrySlowly(t *testing.T) {
+	for _, state := range []string{NodeAuthFailed, NodeIncompatible} {
+		t.Run(state, func(t *testing.T) {
+			timing := testPeerTiming()
+			timing.backoffMin, timing.backoffMax = time.Millisecond, time.Millisecond
+			timing.slowBackoffMin, timing.slowBackoffMax = 60*time.Millisecond, 60*time.Millisecond
+			dials := make(chan time.Time, 16)
+			fail := func(context.Context, Peer) (net.Conn, error) {
+				return nil, &PeerDialError{State: state, Err: errors.New("refused")}
+			}
+			startPeers(t, timing, recordDials(fail, dials), Peer{Name: "remote"})
+			times := collectTimes(t, dials, 3)
+			for i := 1; i < len(times); i++ {
+				if gap, want := times[i].Sub(times[i-1]), timing.slowBackoffMin/2; gap < want {
+					t.Fatalf("dial %d came %v after the previous one, want at least %v", i+1, gap, want)
+				}
+			}
+		})
+	}
+}
+
+func TestShortSessionsKeepGrowingBackoff(t *testing.T) {
+	timing := testPeerTiming()
+	timing.probeInterval = 2 * time.Millisecond
+	timing.backoffMin, timing.backoffMax = 10*time.Millisecond, time.Second
+	timing.stable = time.Second
+	dials := make(chan time.Time, 16)
+	dropped := make(chan time.Time, 16)
+	target := flakyTarget(func(int) time.Duration { return 0 }, dropped)
+	_, rec := startPeers(t, timing, recordDials(pipeDialer(target), dials), Peer{Name: "remote"})
+
+	dialed := collectTimes(t, dials, 5)
+	drops := collectTimes(t, dropped, 4)
+	// The fourth short session leaves a delay of 8×backoffMin, and the
+	// jittered wait is at least half of the delay.
+	if wait, want := dialed[4].Sub(drops[3]), 4*timing.backoffMin; wait < want {
+		t.Fatalf("redialed %v after the fourth short session, want at least %v", wait, want)
+	}
+	var connected int
+	for _, line := range rec.all() {
+		if line == `node "remote" connected` {
+			connected++
+		}
+	}
+	if connected < 4 {
+		t.Fatalf("logged %d connections, want every short session to connect: %q", connected, rec.all())
+	}
+}
+
+func TestStableSessionResetsBackoff(t *testing.T) {
+	const short = 4
+	timing := testPeerTiming()
+	timing.probeInterval = 2 * time.Millisecond
+	timing.backoffMin, timing.backoffMax = 10*time.Millisecond, time.Second
+	timing.stable = 50 * time.Millisecond
+	hold := func(n int) time.Duration {
+		if n == short+1 {
+			return 80 * time.Millisecond
+		}
+		return 0
+	}
+	dials := make(chan time.Time, 16)
+	dropped := make(chan time.Time, 16)
+	startPeers(t, timing, recordDials(pipeDialer(flakyTarget(hold, dropped)), dials), Peer{Name: "remote"})
+
+	dialed := collectTimes(t, dials, short+2)
+	drops := collectTimes(t, dropped, short+1)
+	if wait, want := dialed[short].Sub(drops[short-1]), 4*timing.backoffMin; wait < want {
+		t.Fatalf("redialed %v after the short sessions, want at least %v", wait, want)
+	}
+	// Without the reset the delay would be 16×backoffMin, so the wait would
+	// be at least 8×backoffMin.
+	if wait, limit := dialed[short+1].Sub(drops[short]), 6*timing.backoffMin; wait >= limit {
+		t.Fatalf("redialed %v after a stable session, want under %v", wait, limit)
+	}
+}
+
+func TestPeerLogsRepeatedFailureOnce(t *testing.T) {
+	timing := testPeerTiming()
+	timing.slowBackoffMin, timing.slowBackoffMax = time.Millisecond, time.Millisecond
+	dials := make(chan time.Time, 16)
+	fail := func(context.Context, Peer) (net.Conn, error) {
+		return nil, &PeerDialError{
+			State:      NodeAuthFailed,
+			Err:        errors.New("permission denied"),
+			Diagnostic: "ssh: n64.example:\n\tPermission denied (publickey)",
+		}
+	}
+	m, rec := startPeers(t, timing, recordDials(fail, dials), Peer{Name: "remote"})
+	collectTimes(t, dials, 5)
+
+	want := []string{`node "remote" auth_failed: permission denied (ssh: n64.example: Permission denied (publickey))`}
+	if got := rec.all(); !slices.Equal(got, want) {
+		t.Fatalf("log = %q, want %q", got, want)
+	}
+	if n := m.snapshot()[0]; n.Detail != "permission denied" {
+		t.Fatalf("detail = %q, want only the client-safe message", n.Detail)
+	}
+}
+
+func TestPeerLogsStallAndRecovery(t *testing.T) {
+	var stalled atomic.Bool
+	timing := testPeerTiming()
+	timing.probeInterval = 5 * time.Millisecond
+	timing.probeTimeout = 50 * time.Millisecond
+	timing.backoffMin, timing.backoffMax = 10*time.Millisecond, 20*time.Millisecond
+	dial := pipeDialer(nodeTarget(Node{NodeID: "target", Local: true}, &stalled))
+	_, rec := startPeers(t, timing, dial, Peer{Name: "remote"})
+
+	logged := func(n int) func([]string) bool {
+		return func(lines []string) bool { return len(lines) >= n }
+	}
+	waitLog(t, rec, logged(1))
+	stalled.Store(true)
+	waitLog(t, rec, logged(2))
+	stalled.Store(false)
+	got := waitLog(t, rec, logged(3))
+
+	connected := `node "remote" connected`
+	want := []string{connected, `node "remote" unreachable: node stopped responding`, connected}
+	if !slices.Equal(got, want) {
+		t.Fatalf("log = %q, want %q", got, want)
+	}
+}
+
+func TestPeerDiagnosticIsOneBoundedLine(t *testing.T) {
+	err := fmt.Errorf("dial: %w", &PeerDialError{
+		State:      NodeUnreachable,
+		Diagnostic: "ssh: connect\r\n\thost n64\n" + strings.Repeat("é", maxPeerDiagnosticBytes),
+	})
+	got := peerDiagnostic(err)
+	if strings.ContainsAny(got, "\r\n\t") || len(got) > maxPeerDiagnosticBytes || !utf8.ValidString(got) || !strings.HasPrefix(got, "ssh: connect host n64 é") {
+		t.Fatalf("diagnostic = %q (%d bytes), want one valid line within %d bytes", got, len(got), maxPeerDiagnosticBytes)
+	}
+	if got := peerDiagnostic(errors.New("plain")); got != "" {
+		t.Fatalf("diagnostic of a plain error = %q, want none", got)
 	}
 }

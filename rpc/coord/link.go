@@ -15,11 +15,14 @@ import (
 )
 
 const (
-	maxQueuedFrames  = 64
-	maxQueuedBytes   = 4 << 20
-	writeTimeout     = 5 * time.Second
-	handshakeTimeout = 10 * time.Second
+	maxQueuedFrames = 64
+	maxQueuedBytes  = 4 << 20
+	writeTimeout    = 5 * time.Second
 )
+
+// handshakeTimeout bounds the hello/welcome exchange for local clients and
+// the coordinator's side of every handshake. Tests shorten it.
+var handshakeTimeout = 10 * time.Second
 
 // ErrSlowConsumer reports a peer that stopped draining its outbound queue.
 var ErrSlowConsumer = errors.New("slow consumer: outbound queue full")
@@ -85,7 +88,7 @@ func Dial(ctx context.Context, path string, hello Frame) (*Link, Frame, error) {
 		return nil, Frame{}, fmt.Errorf("dial coordinator: %w", err)
 	}
 	link := NewLink(conn)
-	welcome, err := link.handshake(ctx, hello)
+	welcome, err := link.handshake(ctx, hello, handshakeTimeout)
 	if err != nil {
 		if closeErr := link.Close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
@@ -95,12 +98,14 @@ func Dial(ctx context.Context, path string, hello Frame) (*Link, Frame, error) {
 	return link, welcome, nil
 }
 
-func (l *Link) handshake(ctx context.Context, hello Frame) (Frame, error) {
+// handshake sends hello and waits for the welcome for at most limit, or
+// until ctx's deadline when that comes first.
+func (l *Link) handshake(ctx context.Context, hello Frame, limit time.Duration) (Frame, error) {
 	hello.Type = TypeHello
 	if hello.Version == 0 {
 		hello.Version = Version
 	}
-	deadline := time.Now().Add(handshakeTimeout)
+	deadline := time.Now().Add(limit)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}

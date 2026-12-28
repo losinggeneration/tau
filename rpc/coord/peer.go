@@ -21,14 +21,26 @@ const maxPeers = 16
 
 const (
 	peerDialTimeout = 15 * time.Second
-	// Link.handshake caps every handshake at handshakeTimeout.
-	peerHandshakeTimeout  = handshakeTimeout
-	peerProbeInterval     = 15 * time.Second
-	peerProbeTimeout      = 10 * time.Second
-	peerBackoffMin        = time.Second
-	peerBackoffMax        = time.Minute
+	// peerHandshakeTimeout covers whatever the dial function leaves to the
+	// link. An ssh dialer returns once ssh starts, so this budget includes
+	// connecting, authenticating, the remote shell, and Tau's startup.
+	peerHandshakeTimeout = 30 * time.Second
+	peerProbeInterval    = 15 * time.Second
+	peerProbeTimeout     = 10 * time.Second
+	peerBackoffMin       = time.Second
+	peerBackoffMax       = time.Minute
+	// Authentication failures and incompatible nodes need someone to act,
+	// and each attempt may count against the target's failed-login limits.
+	peerSlowBackoffMin = 30 * time.Second
+	peerSlowBackoffMax = 5 * time.Minute
+	// peerStableSession is how long a session must stay connected before
+	// the next failure redials at the minimum backoff again.
+	peerStableSession     = 30 * time.Second
 	peerReconcileInterval = 2 * time.Second
 )
+
+// maxPeerDiagnosticBytes bounds a dialer's diagnostic in the log.
+const maxPeerDiagnosticBytes = 512
 
 // Peer is one configured node. Destination and Command are opaque to the
 // coordinator; it hands them to the dial function and redials when either
@@ -52,10 +64,13 @@ type PeerDialFunc func(ctx context.Context, peer Peer) (net.Conn, error)
 // such as NodeAuthFailed or NodeCoordinatorUnavailable; any other value is
 // reported as NodeUnreachable. Err's message becomes the node's detail and
 // is shown to every client as written, so the dialer must keep hosts,
-// commands, and secrets out of it.
+// commands, and secrets out of it. Diagnostic is only written to the
+// coordinator's log, flattened to one line and clipped, and never reaches a
+// client; it may hold host names and raw transport output.
 type PeerDialError struct {
-	State string
-	Err   error
+	State      string
+	Err        error
+	Diagnostic string
 }
 
 // Error implements error.
@@ -80,25 +95,54 @@ func WithPeers(list PeerListFunc, dial PeerDialFunc) RecoverableOption {
 }
 
 type peerTiming struct {
-	dial          time.Duration
-	handshake     time.Duration
-	probeInterval time.Duration
-	probeTimeout  time.Duration
-	backoffMin    time.Duration
-	backoffMax    time.Duration
-	reconcile     time.Duration
+	dial           time.Duration
+	handshake      time.Duration
+	probeInterval  time.Duration
+	probeTimeout   time.Duration
+	backoffMin     time.Duration
+	backoffMax     time.Duration
+	slowBackoffMin time.Duration
+	slowBackoffMax time.Duration
+	stable         time.Duration
+	reconcile      time.Duration
 }
 
 func defaultPeerTiming() peerTiming {
 	return peerTiming{
-		dial:          peerDialTimeout,
-		handshake:     peerHandshakeTimeout,
-		probeInterval: peerProbeInterval,
-		probeTimeout:  peerProbeTimeout,
-		backoffMin:    peerBackoffMin,
-		backoffMax:    peerBackoffMax,
-		reconcile:     peerReconcileInterval,
+		dial:           peerDialTimeout,
+		handshake:      peerHandshakeTimeout,
+		probeInterval:  peerProbeInterval,
+		probeTimeout:   peerProbeTimeout,
+		backoffMin:     peerBackoffMin,
+		backoffMax:     peerBackoffMax,
+		slowBackoffMin: peerSlowBackoffMin,
+		slowBackoffMax: peerSlowBackoffMax,
+		stable:         peerStableSession,
+		reconcile:      peerReconcileInterval,
 	}
+}
+
+// peerBackoff spaces one node's redials. Failures that need someone to act
+// use the slow schedule; any other failure uses the fast one.
+type peerBackoff struct {
+	timing peerTiming
+	delay  time.Duration
+}
+
+// next returns the delay before redialing after a session that ended in
+// state, having stayed connected for connected. Only a session that stayed
+// up for the stable period returns the delay to its minimum.
+func (b *peerBackoff) next(state string, connected time.Duration) time.Duration {
+	lo, hi := b.timing.backoffMin, b.timing.backoffMax
+	if state == NodeAuthFailed || state == NodeIncompatible {
+		lo, hi = b.timing.slowBackoffMin, b.timing.slowBackoffMax
+	}
+	if b.delay == 0 || connected >= b.timing.stable {
+		b.delay = lo
+	} else {
+		b.delay = min(max(2*b.delay, lo), hi)
+	}
+	return b.delay
 }
 
 // The messages of these errors are shown to clients as node details.
@@ -109,6 +153,7 @@ var (
 	errPeerStalled   = errors.New("node stopped responding")
 	errPeerSelf      = errors.New("node is this machine")
 	errPeerNoNodes   = errors.New("node does not report its status")
+	errPeerRefused   = errors.New("node refused the status request")
 )
 
 var peerStates = []string{NodeUnreachable, NodeAuthFailed, NodeIncompatible, NodeCoordinatorUnavailable}
@@ -120,6 +165,7 @@ type peerManager struct {
 	list   PeerListFunc
 	dial   PeerDialFunc
 	timing peerTiming
+	logf   func(format string, args ...any)
 
 	// applied and listErr are owned by run.
 	applied []Peer
@@ -131,13 +177,21 @@ type peerManager struct {
 }
 
 type peerLink struct {
-	peer   Peer
-	cancel context.CancelFunc
-	node   Node // guarded by peerManager.mu
+	peer     Peer
+	cancel   context.CancelFunc
+	node     Node        // guarded by peerManager.mu
+	reported peerOutcome // owned by runPeer
+}
+
+// peerOutcome is what the log last said about a node.
+type peerOutcome struct {
+	state      string
+	detail     string
+	diagnostic string
 }
 
 func newPeerManager(co *coordinator) *peerManager {
-	return &peerManager{co: co, list: co.peerList, dial: co.peerDial, timing: co.peerTiming, links: make(map[string]*peerLink)}
+	return &peerManager{co: co, list: co.peerList, dial: co.peerDial, timing: co.peerTiming, logf: logf, links: make(map[string]*peerLink)}
 }
 
 // run reconciles the configured nodes until the coordinator stops. Each
@@ -161,7 +215,7 @@ func (m *peerManager) reconcile(ctx context.Context) {
 	if err != nil {
 		if msg := err.Error(); msg != m.listErr {
 			m.listErr = msg
-			logf("list nodes: %v", err)
+			m.logf("list nodes: %v", err)
 		}
 		return
 	}
@@ -176,11 +230,11 @@ func (m *peerManager) reconcile(ctx context.Context) {
 		_, duplicate := want[p.Name]
 		switch {
 		case p.Name == "" || len(p.Name) > maxIDBytes || !utf8.ValidString(p.Name):
-			logf("ignoring node with invalid name %.64q", p.Name)
+			m.logf("ignoring node with invalid name %.64q", p.Name)
 		case duplicate:
-			logf("ignoring duplicate node %.64q", p.Name)
+			m.logf("ignoring duplicate node %.64q", p.Name)
 		case len(order) == maxPeers:
-			logf("ignoring node %.64q: at most %d nodes are supported", p.Name, maxPeers)
+			m.logf("ignoring node %.64q: at most %d nodes are supported", p.Name, maxPeers)
 		default:
 			want[p.Name] = p
 			order = append(order, p.Name)
@@ -224,19 +278,21 @@ func (m *peerManager) snapshot() []Node {
 // redialing, keeps its last failure until a session connects or fails
 // differently.
 func (m *peerManager) runPeer(ctx context.Context, l *peerLink) {
-	backoff := m.timing.backoffMin
+	backoff := peerBackoff{timing: m.timing}
 	for {
-		connected, err := m.session(ctx, l)
+		connectedAt, err := m.session(ctx, l)
 		if ctx.Err() != nil {
 			return
 		}
 		state, detail := classifyPeerError(err)
 		m.setState(l, state, detail)
-		if connected {
-			backoff = m.timing.backoffMin
+		m.report(l, peerOutcome{state: state, detail: detail, diagnostic: peerDiagnostic(err)})
+		var connected time.Duration
+		if !connectedAt.IsZero() {
+			connected = time.Since(connectedAt)
 		}
-		wait := backoff/2 + rand.N(backoff/2+1)
-		backoff = min(2*backoff, m.timing.backoffMax)
+		delay := backoff.next(state, connected)
+		wait := delay/2 + rand.N(delay/2+1)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -259,13 +315,32 @@ func (m *peerManager) record(l *peerLink, remote Node) {
 	remote.State, remote.Detail = NodeConnected, ""
 	remote.LastContact = time.Now().UTC()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	l.node = remote
+	m.mu.Unlock()
+	m.report(l, peerOutcome{state: NodeConnected})
+}
+
+// report logs o once when it differs from what was last logged for l. It
+// must be called from l's runPeer goroutine and without m.mu held.
+func (m *peerManager) report(l *peerLink, o peerOutcome) {
+	if o == l.reported {
+		return
+	}
+	l.reported = o
+	msg := o.state
+	if o.detail != "" {
+		msg += ": " + o.detail
+	}
+	if o.diagnostic != "" {
+		msg += " (" + o.diagnostic + ")"
+	}
+	m.logf("node %.64q %s", l.peer.Name, msg)
 }
 
 // session dials l's node, handshakes, and probes it until the link fails or
-// ctx ends. connected reports whether the node answered at least once.
-func (m *peerManager) session(ctx context.Context, l *peerLink) (connected bool, err error) {
+// ctx ends. connectedAt is when the node first answered, or zero if it never
+// did.
+func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt time.Time, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, m.timing.dial)
 	conn, err := m.dial(dialCtx, l.peer)
 	cancel()
@@ -273,28 +348,28 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connected bool,
 		if conn != nil {
 			err = errors.Join(err, conn.Close())
 		}
-		return false, fmt.Errorf("%w: %w", errPeerDial, err)
+		return connectedAt, fmt.Errorf("%w: %w", errPeerDial, err)
 	}
 	if conn == nil {
-		return false, errPeerDial
+		return connectedAt, errPeerDial
 	}
 	link := NewLink(conn)
 	stop := context.AfterFunc(ctx, func() { link.fail(ctx.Err()) })
 	defer func() {
 		stop()
 		if closeErr := link.Close(); closeErr != nil {
-			logf("node %.64q: %v", l.peer.Name, closeErr)
+			m.logf("node %.64q: %v", l.peer.Name, closeErr)
 		}
 	}()
 
 	handshakeCtx, cancel := context.WithTimeout(ctx, m.timing.handshake)
-	welcome, err := link.handshake(handshakeCtx, Frame{Role: RolePeer})
+	welcome, err := link.handshake(handshakeCtx, Frame{Role: RolePeer}, m.timing.handshake)
 	cancel()
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", errPeerHandshake, err)
+		return connectedAt, fmt.Errorf("%w: %w", errPeerHandshake, err)
 	}
 	if !slices.Contains(welcome.Operations, TypeListNodes) {
-		return false, errPeerNoNodes
+		return connectedAt, errPeerNoNodes
 	}
 
 	// The transport's read error may carry a *PeerDialError, so it joins
@@ -330,29 +405,31 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connected bool,
 	for {
 		id := uuid.NewString()
 		if err = link.Send(Frame{Type: TypeListNodes, ID: id}); err != nil {
-			return connected, fmt.Errorf("%w: %w", errPeerLost, err)
+			return connectedAt, fmt.Errorf("%w: %w", errPeerLost, err)
 		}
 		var (
 			reply  Frame
 			remote Node
 		)
 		if reply, err = m.await(ctx, id, replies, readDone); err != nil {
-			return connected, err
+			return connectedAt, err
 		}
 		if remote, err = localEntry(reply, self); err != nil {
-			return connected, err
+			return connectedAt, err
 		}
-		connected = true
+		if connectedAt.IsZero() {
+			connectedAt = time.Now()
+		}
 		m.record(l, remote)
 		timer := time.NewTimer(m.timing.probeInterval)
 		select {
 		case <-timer.C:
 		case <-readDone:
 			timer.Stop()
-			return connected, errPeerLost
+			return connectedAt, errPeerLost
 		case <-ctx.Done():
 			timer.Stop()
-			return connected, ctx.Err()
+			return connectedAt, ctx.Err()
 		}
 	}
 }
@@ -380,7 +457,7 @@ func (m *peerManager) await(ctx context.Context, id string, replies <-chan Frame
 // localEntry picks the answering node out of a list_nodes reply.
 func localEntry(reply Frame, self string) (Node, error) {
 	if reply.Error != nil {
-		return Node{}, fmt.Errorf("%w: %w", errPeerLost, reply.Error)
+		return Node{}, fmt.Errorf("%w: %w", errPeerRefused, reply.Error)
 	}
 	i := slices.IndexFunc(reply.Nodes, func(n Node) bool { return n.Local })
 	if i < 0 {
@@ -409,6 +486,8 @@ func classifyPeerError(err error) (state, detail string) {
 	}
 	protoErr, _ := errors.AsType[*Error](err)
 	switch {
+	case protoErr != nil && errors.Is(err, errPeerRefused):
+		return NodeIncompatible, peerDetail(errPeerRefused.Error() + ": " + clipText(cmp.Or(protoErr.Code, "no code"), 64))
 	case protoErr != nil && protoErr.Code == CodeUnsupportedVersion:
 		return NodeIncompatible, "node runs an incompatible protocol version"
 	case protoErr != nil && protoErr.Code == CodeInvalidRole:
@@ -442,5 +521,18 @@ func defaultPeerDetail(state string) string {
 
 // peerDetail flattens msg to one line within the detail limit.
 func peerDetail(msg string) string {
-	return clipText(strings.Join(strings.Fields(msg), " "), maxNodeDetailBytes)
+	return flatten(msg, maxNodeDetailBytes)
+}
+
+// peerDiagnostic returns the dialer's log-only text from err, flattened to
+// one line and clipped.
+func peerDiagnostic(err error) string {
+	if e, ok := errors.AsType[*PeerDialError](err); ok {
+		return flatten(e.Diagnostic, maxPeerDiagnosticBytes)
+	}
+	return ""
+}
+
+func flatten(msg string, limit int) string {
+	return clipText(strings.Join(strings.Fields(msg), " "), limit)
 }
