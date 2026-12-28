@@ -815,6 +815,86 @@ func TestLaunchHoldReleasesAfterFailedLaunch(t *testing.T) {
 	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the failed launch kept the mirror")
 }
 
+// requireRefusal requires err to be the CodeUnauthorized refusal msg.
+func requireRefusal(t *testing.T, err error, msg string) {
+	t.Helper()
+	var refusal *coord.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, coord.CodeUnauthorized, refusal.Code)
+	require.Equal(t, msg, refusal.Message)
+}
+
+func TestLaunchHoldChecksPeerStarts(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain, missing := filepath.Join(mirror, "sub"), filepath.Join(base, "plain"), filepath.Join(base, "missing")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	intoMirror, outOfMirror := filepath.Join(base, "into-mirror"), filepath.Join(mirror, "out")
+	require.NoError(t, os.Symlink(sub, intoMirror))
+	require.NoError(t, os.Symlink(plain, outOfMirror))
+	session := uuid.NewString()
+	newStart := func(dir string) string {
+		return dir + " isn't in a directory Tau synced to this node; a node starts new instances for another machine only in one, so sync the project first"
+	}
+	trust := func(dir string) string {
+		return dir + " isn't in a directory Tau synced to this node, so trust for it has to be decided on this machine"
+	}
+
+	for name, tc := range map[string]struct {
+		start coord.PeerStart
+		want  string
+	}{
+		"new in the mirror":                     {start: coord.PeerStart{Directory: mirror}},
+		"new and trusted in the mirror project": {start: coord.PeerStart{Directory: sub, Trust: coord.TrustYes}},
+		"new in a plain directory":              {start: coord.PeerStart{Directory: plain}, want: newStart(plain)},
+		"new and untrusted in a plain directory": {
+			start: coord.PeerStart{Directory: plain, Trust: coord.TrustNo}, want: newStart(plain),
+		},
+		"resumed in a plain directory":           {start: coord.PeerStart{Directory: plain, SessionID: session}},
+		"resumed untrusted in a plain directory": {start: coord.PeerStart{Directory: plain, SessionID: session, Trust: coord.TrustNo}},
+		"resumed trusted in a plain directory": {
+			start: coord.PeerStart{Directory: plain, SessionID: session, Trust: coord.TrustYes}, want: trust(plain),
+		},
+		"resumed trusted in the mirror":           {start: coord.PeerStart{Directory: mirror, SessionID: session, Trust: coord.TrustYes}},
+		"new in a missing directory":              {start: coord.PeerStart{Directory: missing}},
+		"new through a symlink into the mirror":   {start: coord.PeerStart{Directory: intoMirror}},
+		"new through a symlink out of the mirror": {start: coord.PeerStart{Directory: outOfMirror}, want: newStart(outOfMirror)},
+		"trusted through a symlink out of the mirror": {
+			start: coord.PeerStart{Directory: outOfMirror, SessionID: session, Trust: coord.TrustYes}, want: trust(outOfMirror),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := h.checkPeerStart(t.Context(), tc.start)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			requireRefusal(t, err, tc.want)
+		})
+	}
+}
+
+func TestLaunchHoldWithoutMirrorsRefusesPeerStarts(t *testing.T) {
+	var none *launchHold
+	base := t.TempDir()
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	session := uuid.NewString()
+	const refusal = "this node can't tell which directories Tau synced to it, so it doesn't start new instances or save trust for another machine"
+
+	for _, dir := range []string{plain, filepath.Join(base, "missing")} {
+		for _, start := range []coord.PeerStart{
+			{Directory: dir},
+			{Directory: dir, Trust: coord.TrustNo},
+			{Directory: dir, Trust: coord.TrustYes},
+			{Directory: dir, SessionID: session, Trust: coord.TrustYes},
+		} {
+			requireRefusal(t, none.checkPeerStart(t.Context(), start), refusal)
+		}
+		require.NoError(t, none.checkPeerStart(t.Context(), coord.PeerStart{Directory: dir, SessionID: session}), "a resume that saves no trust was refused")
+	}
+}
+
 func TestDaemonContextEndsOnSIGTERM(t *testing.T) {
 	ctx, stop := daemonContext(t.Context())
 	t.Cleanup(stop)

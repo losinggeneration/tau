@@ -109,6 +109,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: sandboxUsable}.node),
 		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
 		coord.WithProjectTrust(daemonProjectTrust(cfgDir)),
+		coord.WithPeerStarts(launchHold.checkPeerStart),
 	}
 	// A daemon inside a sandbox can't run ssh for the sync or reach the
 	// projects' other checkouts, so it doesn't offer sync.
@@ -217,19 +218,15 @@ func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 	if h == nil {
 		return nothing, nil
 	}
-	tree, err := projectRoot(cwd, h.home)
-	if err != nil {
-		return nil, fmt.Errorf("find the project of %s: %w", cwd, err)
-	}
-	dir, err := filepath.EvalSymlinks(tree.root)
+	dir, mirror, err := h.project(cwd)
 	if errors.Is(err, os.ErrNotExist) {
 		// The launch reports the missing directory itself.
 		return nothing, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("resolve the project directory %s: %w", tree.root, err)
+		return nil, err
 	}
-	if !nodesync.IsMirror(h.stateDir, dir) {
+	if !mirror {
 		return nothing, nil
 	}
 	release, err := holdMirror(ctx, h.mirrorHold, dir)
@@ -244,6 +241,64 @@ func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 			slog.Warn("launch: release the synced directories", "directory", dir, "error", err)
 		}
 	}, nil
+}
+
+// project returns the real path of the project dir belongs to, and whether
+// it is a mirror. dir is resolved before its project is looked for, so a
+// symlink in a mirror that leads elsewhere doesn't count as the mirror. The
+// error for a dir that doesn't exist wraps os.ErrNotExist.
+func (h *launchHold) project(dir string) (root string, mirror bool, err error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	home, err := resolvePath(h.home)
+	if err != nil {
+		return "", false, err
+	}
+	tree, err := projectRoot(resolved, home)
+	if err != nil {
+		return "", false, fmt.Errorf("find the project of %s: %w", dir, err)
+	}
+	root, err = filepath.EvalSymlinks(tree.root)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve the project directory %s: %w", tree.root, err)
+	}
+	return root, nodesync.IsMirror(h.stateDir, root), nil
+}
+
+// checkPeerStart satisfies the check of coord.WithPeerStarts. Another
+// machine starts new instances, and saves project trust, only in mirrors; a
+// saved session exists only where someone on this machine already ran Tau,
+// so resuming one elsewhere is allowed. A nil hold can't tell where the
+// mirrors are, so it refuses new starts and trust everywhere.
+func (h *launchHold) checkPeerStart(ctx context.Context, start coord.PeerStart) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	newStart := start.SessionID == ""
+	if !newStart && start.Trust != coord.TrustYes {
+		return nil
+	}
+	if h == nil {
+		return &coord.Error{Code: coord.CodeUnauthorized, Message: "this node can't tell which directories Tau synced to it, so it doesn't start new instances or save trust for another machine"}
+	}
+	dir := start.Directory
+	_, mirror, err := h.project(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		// The launch reports the missing directory itself.
+		return nil
+	}
+	switch {
+	case err != nil:
+		return err
+	case mirror:
+		return nil
+	case newStart:
+		return &coord.Error{Code: coord.CodeUnauthorized, Message: dir + " isn't in a directory Tau synced to this node; a node starts new instances for another machine only in one, so sync the project first"}
+	default:
+		return &coord.Error{Code: coord.CodeUnauthorized, Message: dir + " isn't in a directory Tau synced to this node, so trust for it has to be decided on this machine"}
+	}
 }
 
 // launch runs start while it holds the project of cwd, and releases the

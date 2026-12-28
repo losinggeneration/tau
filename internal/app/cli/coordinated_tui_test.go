@@ -459,6 +459,13 @@ func TestPrintRemoteSessionHint(t *testing.T) {
 	out.Reset()
 	require.NoError(t, printRemoteSessionHint(&out, "n64", "", "/srv/app"))
 	require.Empty(t, out.String())
+
+	out.Reset()
+	require.NoError(t, printRemoteSessionHint(&out, "n64", "s-1\x1b]52;c;AAAA\x07\nmore", ""))
+	require.Equal(t, "\nSession s-1?]52;c;AAAA??more is saved on n64. Open it again from the instance picker (F8).\n", out.String())
+	require.NotContains(t, out.String(), "\x1b")
+	require.NotContains(t, out.String(), "\x07")
+	require.Equal(t, 2, strings.Count(out.String(), "\n"), "the session ID broke the hint's line")
 }
 
 func TestPlaceStart(t *testing.T) {

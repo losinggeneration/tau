@@ -577,7 +577,7 @@ func printRemoteSessionHint(w io.Writer, node, sessionID, dir string) error {
 	if sessionID == "" {
 		return nil
 	}
-	hint := fmt.Sprintf("\nSession %s is saved on %s. Open it again from the instance picker (F8).\n", sessionID, node)
+	hint := "\n" + terminalSafe(fmt.Sprintf("Session %s is saved on %s. Open it again from the instance picker (F8).", sessionID, node)) + "\n"
 	if dir != "" {
 		hint += terminalSafe("Bring its file changes here with: tau node fetch "+node+" --project "+shellWord(dir)) + "\n"
 	}

@@ -109,11 +109,18 @@ shells, because the link carries tau's protocol over the same stream.
 On the node, you can limit the origin's key to node links with a forced
 command in `~/.ssh/authorized_keys`, such as
 `command="~/.local/bin/tau daemon link --peer",restrict ssh-ed25519 AAAA...`.
-That key can then only connect as a peer. The origin sees this node's status
-and instances, controls the instances that run in the sandbox, and runs
-commands in the sandbox. It gets no shell and no forwarding. `tau node sync`
-and `tau node fetch` run a different command on the node, so they don't work
-with that key.
+That key can then only open node links, with no forwarding and no login
+shell. Over a link the origin sees this node's status, instances and saved
+sessions. It controls the instances that run in the sandbox, which includes
+sending them messages and shell commands that run inside their sandbox. It
+runs commands in the sandbox in synced directories, resumes saved sessions,
+and starts new instances in synced directories. So the key reaches whatever
+an agent in those sandboxes can reach: the project directories involved, and
+Tau's own configuration and credentials on the node. It is a narrower key,
+not a harmless one. `tau node sync` and `tau node fetch` run a different
+command on the node, so they don't work with that key. Neither does
+`tau --node`, unless the project was synced earlier with a full key and you
+pass `--no-sync`.
 
 ## Syncing projects
 
@@ -291,6 +298,12 @@ the node's directory as it is. Resuming a saved session, with `--resume` or
 sessions saved on the node for this directory. `--continue` reads this
 machine's sessions, so it doesn't combine with `--node`.
 
+A node starts a new instance for another machine only in a directory Tau
+synced to it. `tau --node` syncs first, so it always qualifies. `--no-sync`
+and `/new` typed in a node's instance work only in a directory that was
+synced before. Resuming a saved session works wherever the session was
+saved.
+
 The instance runs with the node's settings, credentials, plugins, sandbox,
 and project trust, not this machine's. A node never starts an instance
 outside its sandbox for another machine, so `--node` refuses `--unsafe`, and
@@ -307,7 +320,10 @@ been told whether to trust it, Tau asks:
   then starts the instance.
 
 A decision the node already has, or its default policy, always wins, and
-you aren't asked.
+you aren't asked. Trust on build and start works only in a synced
+directory. For a session resumed anywhere else, the node refuses it and the
+UI shows the node's message as the start's failure notice, so decide trust
+on the node itself.
 
 File changes made on the node stay there until you fetch them. When you
 leave a node's instance, Tau prints the command, such as
