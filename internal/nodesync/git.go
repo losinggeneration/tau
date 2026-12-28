@@ -305,6 +305,21 @@ func hasCommit(ctx context.Context, g *gitRunner, id string) (bool, error) {
 	return false, err
 }
 
+// hasCommitTree reports whether the repository has the commit id and its
+// tree, which a pack that excludes id as a base needs. A store can keep a
+// commit whose tree lived only in the borrowed project objects and is gone.
+// id must be a valid object ID.
+func hasCommitTree(ctx context.Context, g *gitRunner, id string) (bool, error) {
+	_, err := g.run(ctx, "cat-file", "-e", id+"^{commit}^{tree}")
+	if err == nil {
+		return true, nil
+	}
+	if exitCode(err) > 0 {
+		return false, nil
+	}
+	return false, err
+}
+
 type commitInfo struct {
 	tree    string
 	parents []string

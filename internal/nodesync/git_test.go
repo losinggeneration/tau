@@ -1,6 +1,7 @@
 package nodesync
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -119,6 +120,39 @@ func TestCurrentBranch(t *testing.T) {
 	branch, err = currentBranch(t.Context(), g)
 	require.NoError(t, err)
 	assert.Empty(t, branch)
+}
+
+func TestHasCommitTree(t *testing.T) {
+	requireGit(t)
+	repo := newOriginRepo(t)
+	g := projectGit(repo)
+	head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+	tree := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD^{tree}"))
+
+	ok, err := hasCommitTree(t.Context(), g, head)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	ok, err = hasCommitTree(t.Context(), g, tree)
+	require.NoError(t, err)
+	assert.False(t, ok, "a tree isn't a commit")
+
+	ok, err = hasCommitTree(t.Context(), g, strings.Repeat("1", 40))
+	require.NoError(t, err)
+	assert.False(t, ok, "an ID the repository doesn't have")
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = hasCommitTree(canceled, g, head)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	removeLooseObject(t, repo, tree)
+	ok, err = hasCommit(t.Context(), g, head)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = hasCommitTree(t.Context(), g, head)
+	require.NoError(t, err)
+	assert.False(t, ok, "the commit's tree is gone")
 }
 
 func TestGitErrorHasExitStatusAndBoundedStderr(t *testing.T) {

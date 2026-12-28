@@ -1352,7 +1352,8 @@ func copyFileIfExists(src, dst string) (copied bool, err error) {
 	return true, nil
 }
 
-// commonBases returns the commits in haves that the store also has.
+// commonBases returns the commits in haves that the store has along with
+// their trees.
 func (s *store) commonBases(ctx context.Context, haves []string) ([]string, error) {
 	if len(haves) > maxHaves {
 		return nil, errorf(CodeFailed, "the target listed more than %d base commits", maxHaves)
@@ -1362,7 +1363,7 @@ func (s *store) commonBases(ctx context.Context, haves []string) ([]string, erro
 		if !validObjectID(id) {
 			return nil, errorf(CodeFailed, "the target sent an invalid object ID %q", clipMessage(id))
 		}
-		ok, err := hasCommit(ctx, s.git, id)
+		ok, err := hasCommitTree(ctx, s.git, id)
 		if err != nil {
 			return nil, err
 		}
@@ -1375,8 +1376,8 @@ func (s *store) commonBases(ctx context.Context, haves []string) ([]string, erro
 
 // fetchBases returns the commits a fetch offers the target as pack bases:
 // the snapshot last sent to node and the capture last fetched from it, each
-// only when the store still has every object it reaches beyond head, then
-// head.
+// only when the store still has its tree and every object it reaches beyond
+// head, then head.
 func (s *store) fetchBases(ctx context.Context, node, head string) ([]string, error) {
 	var bases []string
 	for _, ref := range []string{sentRefPrefix + node, fetchedRefPrefix + node} {
@@ -1387,7 +1388,14 @@ func (s *store) fetchBases(ctx context.Context, node, head string) ([]string, er
 		if id == "" || id == head || slices.Contains(bases, id) {
 			continue
 		}
-		ok, err := s.hasAllObjects(ctx, id, head)
+		ok, err := hasCommitTree(ctx, s.git, id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		ok, err = s.hasAllObjects(ctx, id, head)
 		if err != nil {
 			return nil, err
 		}

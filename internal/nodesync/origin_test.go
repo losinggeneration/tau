@@ -411,6 +411,39 @@ func TestPushMovesTargetHeadAfterOriginCommit(t *testing.T) {
 	assert.Empty(t, runGit(t, target, "status", "--porcelain"))
 }
 
+// removeLooseObject deletes the loose object file of id in repo, and fails
+// when git keeps the object some other way.
+func removeLooseObject(t *testing.T, repo, id string) {
+	t.Helper()
+	path := filepath.Join(repo, ".git", "objects", id[:2], id[2:])
+	require.FileExists(t, path, "object %s isn't a loose object", id)
+	require.NoError(t, os.Remove(path))
+}
+
+func TestPushAfterTheBasesTreeIsGone(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	tree := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD^{tree}"))
+
+	// The snapshot of the clean tree shares HEAD's tree, which only the
+	// project holds. Rewriting the commit leaves that tree unreachable, as
+	// a recreated or pruned project would.
+	writeFile(t, src, "README.md", "rewritten\n")
+	runGit(t, src, "commit", "-q", "-a", "--amend", "-m", "rewritten")
+	removeLooseObject(t, src, tree)
+	writeFile(t, src, "src/main.go", "package main // changed\n")
+
+	out := h.push(t.Context(), root)
+
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	assert.Equal(t, treeFiles(t, src), treeFiles(t, target))
+	assert.Equal(t, runGit(t, src, "rev-parse", "HEAD"), runGit(t, target, "rev-parse", "HEAD"))
+}
+
 func objectFiles(t *testing.T, repo string) []string {
 	t.Helper()
 	var files []string
@@ -1041,6 +1074,24 @@ func TestFetchSkipsBaseWithMissingObjects(t *testing.T) {
 
 	require.NoError(t, os.Remove(filepath.Join(src, ".git", "objects", blob[:2], blob[2:])))
 	bases, err = st.fetchBases(t.Context(), "node1", head)
+	require.NoError(t, err)
+	assert.Equal(t, []string{head}, bases)
+}
+
+func TestFetchSkipsBaseWhoseTreeIsGone(t *testing.T) {
+	requireGit(t)
+	src := newOriginRepo(t)
+	tree := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD^{tree}"))
+	st, snap := buildTestSnapshot(t, src)
+	_, err := st.git.run(t.Context(), "update-ref", sentRefPrefix+"node1", snap.id)
+	require.NoError(t, err)
+	writeFile(t, src, "README.md", "changed\n")
+	runGit(t, src, "commit", "-q", "-a", "-m", "second")
+	head := strings.TrimSpace(runGit(t, src, "rev-parse", "HEAD"))
+	removeLooseObject(t, src, tree)
+
+	bases, err := st.fetchBases(t.Context(), "node1", head)
+
 	require.NoError(t, err)
 	assert.Equal(t, []string{head}, bases)
 }
