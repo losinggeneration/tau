@@ -162,39 +162,9 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 			}
 		}
 	})
-	// Suggestions run one at a time beside the command lane. The channel is
-	// unbuffered so a request only gets in while none is running, and any
-	// command that changes the conversation cancels the one in flight.
-	suggestions := make(chan *Command)
-	var (
-		suggestMu     sync.Mutex
-		cancelSuggest context.CancelFunc
-	)
-	stopSuggestion := func() {
-		suggestMu.Lock()
-		if cancelSuggest != nil {
-			cancelSuggest()
-		}
-		suggestMu.Unlock()
-	}
-	admission.Go(func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case cmd := <-suggestions:
-				suggestCtx, stop := context.WithCancel(ctx)
-				suggestMu.Lock()
-				cancelSuggest = stop
-				suggestMu.Unlock()
-				w.dispatch(suggestCtx, cmd)
-				suggestMu.Lock()
-				cancelSuggest = nil
-				suggestMu.Unlock()
-				stop()
-			}
-		}
-	})
+	// Suggestions run one at a time beside the command lane, and any command
+	// that changes the conversation cancels the one in flight.
+	var suggestion suggestionSlot
 	reads.Go(func() {
 		for {
 			select {
@@ -290,7 +260,7 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 			case "send_message", "prompt", "steer", "follow_up", "send_queued_now", "slash_command", "compact",
 				"new_session", "create_session", "resume_session", "fork", "bash", "execute_bash",
 				"interrupt", "abort":
-				stopSuggestion()
+				suggestion.stop()
 			}
 			switch cmd.Type {
 			case "set_instance_name":
@@ -338,13 +308,22 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 			case "ui_response", "get_ui_requests", "abort_bash", "wake_usage_limit":
 				w.dispatch(ctx, &cmd)
 			case "suggest_next_prompt":
-				select {
-				case suggestions <- &cmd:
-				default:
+				suggestCtx, ok := suggestion.admit(ctx)
+				if !ok {
 					if err := s.sendError(cmd.ID, coord.CodeBusy, "a suggestion is already running"); err != nil {
 						return err
 					}
+					continue
 				}
+				// cleanup waits on admission from this goroutine, so this Go
+				// can't race that Wait. A suggestion admitted as the worker
+				// stops is dropped, like queued commands.
+				admission.Go(func() {
+					defer suggestion.done()
+					if ctx.Err() == nil {
+						w.dispatch(suggestCtx, &cmd)
+					}
+				})
 			default:
 				select {
 				case pending <- &cmd:
@@ -355,6 +334,46 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 				}
 			}
 		}
+	}
+}
+
+// suggestionSlot admits one suggestion at a time. Whether one is running is
+// recorded here, not inferred from which goroutine is waiting for work.
+type suggestionSlot struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+// admit takes the slot and returns the suggestion's context, which stop can
+// cancel from this moment on, even before the suggestion starts. It reports
+// false while another suggestion holds the slot.
+func (s *suggestionSlot) admit(ctx context.Context) (context.Context, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		return nil, false
+	}
+	suggestCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	return suggestCtx, true
+}
+
+// stop cancels the admitted suggestion. It keeps the slot until done.
+func (s *suggestionSlot) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+// done releases the slot once the admitted suggestion has finished.
+func (s *suggestionSlot) done() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
 	}
 }
 

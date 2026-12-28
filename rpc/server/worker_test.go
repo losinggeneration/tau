@@ -1604,7 +1604,11 @@ func TestWorkerSendCancelsSuggestion(t *testing.T) {
 	}
 	h := startWorker(t, rt, nil)
 	h.send(t, "suggest", `{"type":"suggest_next_prompt"}`)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first suggestion on a fresh worker never reached the session")
+	}
 	h.send(t, "again", `{"type":"suggest_next_prompt"}`)
 	if r := h.response(t, "again"); r.OK || r.Error == nil || r.Error.Code != coord.CodeBusy {
 		t.Fatalf("second suggestion: %+v", r)
@@ -1612,8 +1616,20 @@ func TestWorkerSendCancelsSuggestion(t *testing.T) {
 	h.send(t, "send", `{"type":"send_message","args":{"text":"go"}}`)
 	// The send can't wait on the suggestion: it answers, and the suggestion
 	// ends cancelled instead of finishing. Either reply can come first.
+	replies := h.responses(t, 2)
+	if r := replies["send"]; !r.OK {
+		t.Fatalf("send: %+v", r)
+	}
+	if r, ok := replies["suggest"]; !ok || r.OK {
+		t.Fatalf("suggestion wasn't cancelled: %+v", replies)
+	}
+}
+
+// responses collects the next n responses by ID, in whatever order they come.
+func (h *workerHarness) responses(t *testing.T, n int) map[string]Response {
+	t.Helper()
 	replies := map[string]Response{}
-	for len(replies) < 2 {
+	for len(replies) < n {
 		f := h.next(t)
 		if f.Type != coord.TypeResponse {
 			continue
@@ -1624,10 +1640,65 @@ func TestWorkerSendCancelsSuggestion(t *testing.T) {
 		}
 		replies[f.ID] = r
 	}
+	return replies
+}
+
+func TestSuggestionSlotAdmitsOneAtATime(t *testing.T) {
+	var slot suggestionSlot
+	slot.stop()
+	first, ok := slot.admit(t.Context())
+	if !ok {
+		t.Fatal("suggestion refused with none running and nothing waiting to receive it")
+	}
+	if _, ok := slot.admit(t.Context()); ok {
+		t.Fatal("second suggestion admitted while one runs")
+	}
+	slot.stop()
+	if first.Err() == nil {
+		t.Fatal("stop didn't cancel a suggestion admitted but not started")
+	}
+	if _, ok := slot.admit(t.Context()); ok {
+		t.Fatal("suggestion admitted while a cancelled one is still finishing")
+	}
+	slot.done()
+	next, ok := slot.admit(t.Context())
+	if !ok {
+		t.Fatal("suggestion refused after the previous one finished")
+	}
+	if next.Err() != nil {
+		t.Fatalf("new suggestion started cancelled: %v", next.Err())
+	}
+	slot.done()
+	if next.Err() == nil {
+		t.Fatal("done left the finished suggestion's context open")
+	}
+}
+
+func TestWorkerSendCancelsAdmittedSuggestion(t *testing.T) {
+	rt := newWorkerRuntime()
+	rt.sess.suggestFn = func(ctx context.Context) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	rt.sess.sendFn = func(context.Context, sdk.Message) (<-chan sdk.Event, error) {
+		events := make(chan sdk.Event)
+		close(events)
+		return events, nil
+	}
+	h := startWorker(t, rt, nil)
+	// The send follows without waiting for the suggestion to start, so it
+	// usually arrives before the suggestion reaches the session.
+	h.send(t, "suggest", `{"type":"suggest_next_prompt"}`)
+	h.send(t, "send", `{"type":"send_message","args":{"text":"go"}}`)
+	replies := h.responses(t, 2)
 	if r := replies["send"]; !r.OK {
 		t.Fatalf("send: %+v", r)
 	}
-	if r, ok := replies["suggest"]; !ok || r.OK {
+	r, ok := replies["suggest"]
+	if !ok || r.OK {
 		t.Fatalf("suggestion wasn't cancelled: %+v", replies)
+	}
+	if r.Error != nil && r.Error.Code == coord.CodeBusy {
+		t.Fatalf("suggestion was refused instead of admitted: %+v", r)
 	}
 }
