@@ -233,37 +233,39 @@ func (d *DefaultBashOps) Run(ctx context.Context, req BashRequest) (BashResult, 
 		}
 	}
 
+	result.Output, result.Truncation, result.FullOutputPath = d.FinishOutput(result.Output)
+
+	return result, terminateErr
+}
+
+// FinishOutput turns a command's raw output into what the model sees:
+// sanitized, cut to the tail within the line and byte limits, with the full
+// text saved to a temporary file when anything was cut.
+func (d *DefaultBashOps) FinishOutput(raw string) (output string, truncation *TruncationResult, fullOutputPath string) {
 	// Sanitize the captured output (strip ANSI, normalize CR, remove lone
 	// surrogates, replace binary garbage) before truncation so the cap is
 	// measured against the cleaned text the model will see.
-	output := SanitizeBashOutput(result.Output)
-	result.Output = output
+	sanitized := SanitizeBashOutput(raw)
 
-	// Apply tail truncation with temp file support
-	truncatedContent, truncation := d.truncateTail(output)
-
-	if truncation != nil {
-		result.Truncation = truncation
-		result.Output = truncatedContent
-
-		// Write full output to temp file if enabled
-		if d.TempFile && truncation.Truncated {
-			if tempPath, err := writeTempFile(output); err == nil {
-				result.FullOutputPath = tempPath
-				// Add full output reference to the truncated content
-				startLine := truncation.TotalLines - truncation.OutputLines + 1
-				endLine := truncation.TotalLines
-				result.Output += fmt.Sprintf(
-					"\n\n[Showing lines %d-%d of %d. Full output: %s]",
-					startLine, endLine, truncation.TotalLines, tempPath,
-				)
-			}
-		}
-	} else {
-		result.Output = truncateOutput(output, d.OutputCap)
+	truncatedContent, truncation := d.truncateTail(sanitized)
+	if truncation == nil {
+		return truncateOutput(sanitized, d.OutputCap), nil, ""
 	}
 
-	return result, terminateErr
+	output = truncatedContent
+	if d.TempFile && truncation.Truncated {
+		if tempPath, err := writeTempFile(sanitized); err == nil {
+			fullOutputPath = tempPath
+			startLine := truncation.TotalLines - truncation.OutputLines + 1
+			endLine := truncation.TotalLines
+			output += fmt.Sprintf(
+				"\n\n[Showing lines %d-%d of %d. Full output: %s]",
+				startLine, endLine, truncation.TotalLines, tempPath,
+			)
+		}
+	}
+
+	return output, truncation, fullOutputPath
 }
 
 // ponytail: holds the full output in memory before tail truncation; spill to

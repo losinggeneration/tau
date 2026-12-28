@@ -516,6 +516,60 @@ func TestDefaultBashOpsRunSanitizesOutput(t *testing.T) {
 	}
 }
 
+func TestFinishOutputLeavesShortOutput(t *testing.T) {
+	output, truncation, path := NewDefaultBashOps().FinishOutput("hello\n\x1b[31mred\x1b[0m\n")
+	if output != "hello\nred\n" || truncation != nil || path != "" {
+		t.Fatalf("output=%q truncation=%+v path=%q", output, truncation, path)
+	}
+}
+
+func TestFinishOutputCutsToLineLimit(t *testing.T) {
+	ops := &DefaultBashOps{MaxLines: 3, MaxBytes: 1000}
+	output, truncation, path := ops.FinishOutput("a\nb\nc\nd\ne")
+	if output != "c\nd\ne" || path != "" {
+		t.Fatalf("output=%q path=%q", output, path)
+	}
+	if truncation == nil || !truncation.Truncated || truncation.TruncatedBy != "lines" ||
+		truncation.TotalLines != 5 || truncation.OutputLines != 3 {
+		t.Fatalf("truncation=%+v", truncation)
+	}
+}
+
+func TestFinishOutputCutsToByteLimit(t *testing.T) {
+	ops := &DefaultBashOps{MaxLines: 100, MaxBytes: 5}
+	output, truncation, path := ops.FinishOutput("aaaa\nbbbb\ncccc")
+	if output != "cccc" || path != "" {
+		t.Fatalf("output=%q path=%q", output, path)
+	}
+	if truncation == nil || truncation.TruncatedBy != "bytes" || truncation.TotalBytes != 14 || truncation.OutputLines != 1 {
+		t.Fatalf("truncation=%+v", truncation)
+	}
+}
+
+func TestFinishOutputSavesFullTextWhenCut(t *testing.T) {
+	ops := &DefaultBashOps{MaxLines: 3, MaxBytes: 1000, TempFile: true}
+	output, truncation, path := ops.FinishOutput("a\nb\n\x1b[1mc\x1b[0m\nd\ne")
+	if path == "" || truncation == nil {
+		t.Fatalf("path=%q truncation=%+v", path, truncation)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	})
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(saved) != "a\nb\nc\nd\ne" {
+		t.Fatalf("saved=%q", saved)
+	}
+	want := "c\nd\ne\n\n[Showing lines 3-5 of 5. Full output: " + path + "]"
+	if output != want {
+		t.Fatalf("output=%q, want %q", output, want)
+	}
+}
+
 func TestTerminateBashProcessEscalatesAndJoins(t *testing.T) {
 	done := make(chan struct{})
 	var signals []syscall.Signal
