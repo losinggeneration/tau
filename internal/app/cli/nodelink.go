@@ -87,7 +87,15 @@ func linkCoordinator(ctx context.Context, path string, in io.Reader, out io.Writ
 		}
 		return fmt.Errorf("connect to the coordinator: %w", err)
 	}
+	// A coordinator that accepts but never reads would block the write past
+	// cancellation, which is only watched once the copies start.
+	if err := conn.SetWriteDeadline(time.Now().Add(linkHelloTimeout)); err != nil {
+		return fmt.Errorf("%w: %w", errLinkEnded, errors.Join(err, conn.Close()))
+	}
 	if _, err := conn.Write(hello); err != nil {
+		return fmt.Errorf("%w: %w", errLinkEnded, errors.Join(err, conn.Close()))
+	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
 		return fmt.Errorf("%w: %w", errLinkEnded, errors.Join(err, conn.Close()))
 	}
 	toSocket := make(chan error, 1)
@@ -205,7 +213,7 @@ const (
 	msgTauMissing        = "Tau isn't installed on the node or isn't on the PATH ssh commands get. Add the node again with --command naming Tau's path."
 	msgCoordinatorDown   = "The node's coordinator isn't running. Start tau daemon on the node."
 	msgCoordinatorSocket = "The node's coordinator socket couldn't be opened."
-	msgIncompatible      = "The node's Tau can't link to this one. Update Tau on the node."
+	msgIncompatible      = "The node's link command failed. If the node's Tau is older than this one, update it. Otherwise see this machine's daemon log."
 )
 
 // sshArgs returns the ssh arguments that run the node's link command. Host

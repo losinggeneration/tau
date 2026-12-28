@@ -405,9 +405,10 @@ var nodeCmd = &cli.Command{
 
 		The node list belongs to your user, not to a configuration directory:
 		it is nodes.json in the sandbox policy directory, usually
-		~/.config/tau-sandbox. Tau never mounts that directory into the
-		sandbox, so agents there can't read or change the list. A running
-		daemon picks up changes within a few seconds.`,
+		~/.config/tau-sandbox. Agents in the sandbox can't change the list:
+		Tau keeps that directory out of the sandbox, and mounts it read-only
+		when your project directory contains it. A running daemon picks up
+		changes within a few seconds.`,
 	Commands: []*cli.Command{
 		{
 			Name:      "add",

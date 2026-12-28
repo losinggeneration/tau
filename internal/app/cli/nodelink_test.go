@@ -253,6 +253,27 @@ func TestLinkCoordinatorBoundsShutdownWhenOutputBlocks(t *testing.T) {
 	assert.Less(t, time.Since(start), 500*time.Millisecond, "the link waited past its bound for a blocked output")
 }
 
+func TestLinkCoordinatorBoundsHelloForward(t *testing.T) {
+	shortenLinkTimeouts(t, 100*time.Millisecond, time.Second)
+	path, accepted := listenCoordinator(t)
+	prefix := `{"type":"hello","version":1,"role":"peer","pad":"`
+	suffix := `"}` + "\n"
+	hello := prefix + strings.Repeat("x", coord.MaxFrameBytes-len(prefix)-len(suffix)-16) + suffix
+	require.LessOrEqual(t, len(hello), coord.MaxFrameBytes)
+	done := make(chan error, 1)
+	go func() { done <- linkCoordinator(t.Context(), path, strings.NewReader(hello), io.Discard) }()
+
+	// The coordinator never reads. If the socket buffers can hold the whole
+	// hello, the write doesn't block and the link ends normally when the
+	// input runs out, so only an error's kind is checked.
+	if err := waitLink(t, done); err != nil {
+		require.ErrorIs(t, err, errLinkEnded)
+	}
+	server, ok := <-accepted
+	require.True(t, ok)
+	require.NoError(t, server.Close())
+}
+
 // blockingWriter blocks every write until release is closed.
 type blockingWriter struct {
 	once    sync.Once

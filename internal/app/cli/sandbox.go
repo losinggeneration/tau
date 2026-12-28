@@ -53,12 +53,17 @@ type sandboxTarget struct {
 	// expose. workerSocket is the socket a daemon worker dials; its
 	// directory is bound read-only so the agent can't replace it.
 	clientSocket, workerSocket string
-	executables                []string
+	// policyDir is the sandbox policy directory, which must never be
+	// writable inside the sandbox. It must exist; empty skips the check.
+	policyDir   string
+	executables []string
 }
 
 // sandboxMounts lists what an agent process needs and returns its project.
 // The paths come only from global settings, the environment and flags, so
-// project settings can't widen the sandbox.
+// project settings can't widen the sandbox. The policy directory is bound
+// read-only when a read-write mount contains it, and a read-write mount at or
+// inside it is refused.
 func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, workTree, error) {
 	var mounts sandbox.Mounts
 	tree, err := projectRoot(target.cwd, target.home)
@@ -121,6 +126,13 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 			break
 		}
 	}
+	if target.policyDir != "" {
+		protected, err := policyMounts(target.policyDir, mounts.ReadWrite)
+		if err != nil {
+			return mounts, tree, err
+		}
+		mounts.ReadOnly = append(mounts.ReadOnly, protected...)
+	}
 	for _, mount := range slices.Concat(mounts.ReadOnly, mounts.ReadWrite) {
 		if within(target.clientSocket, mount) {
 			return mounts, tree, fmt.Errorf("the sandbox would expose the coordinator socket %s through %s", target.clientSocket, mount)
@@ -131,6 +143,54 @@ func sandboxMounts(global *ai.Settings, target sandboxTarget) (sandbox.Mounts, w
 	mounts.ReadOnly = slices.Compact(mounts.ReadOnly)
 	mounts.ReadWrite = slices.Compact(mounts.ReadWrite)
 	return mounts, tree, nil
+}
+
+// policyMounts returns the read-only binds that keep policyDir unwritable
+// under the read-write mounts. Paths are compared as given and with symlinks
+// resolved, so a mount reached through a symlink can't expose the directory.
+// When the resolved forms nest, the directory is bound at its resolved path
+// and under the mount's path as given, since a launcher may bind the mount at
+// either.
+func policyMounts(policyDir string, readWrite []string) ([]string, error) {
+	policyDir = filepath.Clean(policyDir)
+	resolvedPolicy, err := resolvePath(policyDir)
+	if err != nil {
+		return nil, err
+	}
+	var protected []string
+	for _, mount := range readWrite {
+		resolved, err := resolvePath(mount)
+		if err != nil {
+			return nil, err
+		}
+		if within(mount, policyDir) || within(resolved, resolvedPolicy) {
+			return nil, fmt.Errorf("the sandbox would make the policy directory %s writable through %s", policyDir, mount)
+		}
+		if within(policyDir, mount) {
+			protected = append(protected, policyDir)
+		}
+		if within(resolvedPolicy, resolved) {
+			rel, err := filepath.Rel(resolved, resolvedPolicy)
+			if err != nil {
+				return nil, fmt.Errorf("locate the policy directory under %s: %w", mount, err)
+			}
+			protected = append(protected, policyDir, resolvedPolicy, filepath.Join(mount, rel))
+		}
+	}
+	return protected, nil
+}
+
+// resolvePath resolves symlinks in path, or returns it cleaned when it
+// doesn't exist.
+func resolvePath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return filepath.Clean(path), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", path, err)
+	}
+	return resolved, nil
 }
 
 func appendExisting(list []string, path string) []string {
@@ -255,6 +315,7 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 		home:         home,
 		clientSocket: cmp.Or(daemonSocket, server.SocketPath()),
 		workerSocket: workerSocket,
+		policyDir:    policyDir,
 		executables:  target[:1],
 	})
 	if err != nil {
@@ -406,5 +467,6 @@ func editFile(ctx context.Context, path string) error {
 
 // within reports whether path is dir or inside it.
 func within(path, dir string) bool {
-	return path != "" && (path == dir || strings.HasPrefix(path, dir+string(filepath.Separator)))
+	sep := string(filepath.Separator)
+	return path != "" && (path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, sep)+sep))
 }

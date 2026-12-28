@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -194,28 +195,81 @@ func TestNodeStoreConcurrentWriters(t *testing.T) {
 	wg.Wait()
 	nodes, err := first.List()
 	require.NoError(t, err)
-	assert.Len(t, nodes, 2*rounds, "a concurrent add was lost")
+	var want, got []string
+	for i := range rounds {
+		want = append(want, fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i))
+	}
+	for _, n := range nodes {
+		got = append(got, n.Name)
+	}
+	assert.ElementsMatch(t, want, got, "a concurrent add was lost")
 
 	for i := range 24 {
 		keep := fmt.Sprintf("keep%d", i)
 		var wg sync.WaitGroup
 		wg.Go(func() { assert.NoError(t, first.Add(t.Context(), nodeConfig{Name: keep, Destination: "h"})) })
 		wg.Go(func() {
-			_, err := second.Remove(t.Context(), fmt.Sprintf("a%d", i%rounds))
+			found, err := second.Remove(t.Context(), fmt.Sprintf("a%d", i%rounds))
 			assert.NoError(t, err)
+			assert.True(t, found, "a concurrent remove missed a%d", i%rounds)
 		})
 		wg.Wait()
 		nodes, err := second.List()
 		require.NoError(t, err)
 		require.True(t, slices.ContainsFunc(nodes, func(n nodeConfig) bool { return n.Name == keep }), "a concurrent remove lost the add of %s", keep)
-		_, err = first.Remove(t.Context(), keep)
+		found, err := first.Remove(t.Context(), keep)
 		require.NoError(t, err)
+		require.True(t, found)
 		if i%rounds == rounds-1 {
+			remaining, err := first.List()
+			require.NoError(t, err)
+			require.False(t, slices.ContainsFunc(remaining, func(n nodeConfig) bool { return strings.HasPrefix(n.Name, "a") }),
+				"a removed node is still listed: %v", remaining)
 			for j := range rounds {
 				require.NoError(t, first.Add(t.Context(), nodeConfig{Name: fmt.Sprintf("a%d", j), Destination: "h"}))
 			}
 		}
 	}
+}
+
+func TestNodeStoreStopsWaitingForLock(t *testing.T) {
+	holdLock := func(t *testing.T, dir string) {
+		t.Helper()
+		other := flock.New(filepath.Join(dir, "nodes.json.lock"), flock.SetPermissions(0o600))
+		locked, err := other.TryLock()
+		require.NoError(t, err)
+		require.True(t, locked)
+		t.Cleanup(func() { require.NoError(t, other.Close()) })
+	}
+	lockedAdd := func(t *testing.T, dir string) {
+		t.Helper()
+		store := newNodeStore(dir)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		require.ErrorIs(t, store.Add(ctx, nodeConfig{Name: "web", Destination: "web"}), context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), 500*time.Millisecond, "add waited past its deadline")
+
+		cancelled, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		require.ErrorIs(t, store.Add(cancelled, nodeConfig{Name: "web", Destination: "web"}), context.Canceled)
+	}
+
+	fresh := nodePolicyDir(t)
+	holdLock(t, fresh)
+	lockedAdd(t, fresh)
+	_, err := os.Lstat(filepath.Join(fresh, "nodes.json"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "add created the node file without the lock")
+
+	seeded := nodePolicyDir(t)
+	require.NoError(t, newNodeStore(seeded).Add(t.Context(), nodeConfig{Name: "build", Destination: "build"}))
+	before, err := os.ReadFile(filepath.Join(seeded, "nodes.json"))
+	require.NoError(t, err)
+	holdLock(t, seeded)
+	lockedAdd(t, seeded)
+	after, err := os.ReadFile(filepath.Join(seeded, "nodes.json"))
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after), "add changed the node file without the lock")
 }
 
 func TestNodeStoreLargestConfigurationRoundTrips(t *testing.T) {
@@ -404,14 +458,24 @@ func nodeExitCode(t *testing.T, err error) int {
 }
 
 func TestNodeCommands(t *testing.T) {
-	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	cfg := t.TempDir()
+	t.Setenv("TAU_CONFIG_DIR", cfg)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	policy, err := sandbox.Dir()
 	require.NoError(t, err)
+	// A list in the configuration directory is ignored, not migrated.
+	stale := filepath.Join(cfg, "nodes", "nodes.json")
+	staleData := []byte(`{"nodes":[{"name":"stale","destination":"stale"}]}`)
+	require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o700))
+	require.NoError(t, os.WriteFile(stale, staleData, 0o600))
 
 	out, err := runNodeCommand(t, "list")
 	require.NoError(t, err)
 	assert.Contains(t, out, "No nodes.")
+	assert.NotContains(t, out, "stale")
+	peers, err := daemonNodeList(sandbox.Dir)()
+	require.NoError(t, err)
+	assert.Empty(t, peers, "the daemon read the old node list")
 
 	out, err = runNodeCommand(t, "add", "build", "user@build.example.com")
 	require.NoError(t, err)
@@ -431,6 +495,13 @@ func TestNodeCommands(t *testing.T) {
 	nodes, err := newNodeStore(policy).List()
 	require.NoError(t, err)
 	assert.Equal(t, []nodeConfig{{Name: "build", Destination: "user@build.example.com"}, {Name: "web", Destination: "web", Command: "~/.local/bin/tau"}}, nodes)
+	assert.NotContains(t, out, "stale")
+	peers, err = daemonNodeList(sandbox.Dir)()
+	require.NoError(t, err)
+	assert.Equal(t, []coord.Peer{{Name: "build", Destination: "user@build.example.com"}, {Name: "web", Destination: "web", Command: "~/.local/bin/tau"}}, peers)
+	data, err := os.ReadFile(stale)
+	require.NoError(t, err)
+	assert.Equal(t, string(staleData), string(data), "the old node list was changed")
 
 	out, err = runNodeCommand(t, "rm", "build")
 	require.NoError(t, err)

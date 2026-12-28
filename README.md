@@ -85,8 +85,9 @@ within a few seconds.
 
 The node list is per user, shared by every tau configuration directory. It
 lives in `nodes.json` in the sandbox policy directory, `~/.config/tau-sandbox/`.
-tau never mounts that directory into the sandbox, so agents can't read or
-change which machines the daemon connects to.
+Agents in the sandbox can't change which machines the daemon connects to: tau
+keeps that directory out of the sandbox, and mounts it read-only when your
+project directory contains it.
 
 Each node needs tau installed and `tau daemon` running. The link uses your
 own OpenSSH configuration, keys and `known_hosts`. tau stores no credentials

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -149,6 +150,162 @@ func TestSandboxMounts(t *testing.T) {
 	require.ErrorContains(t, err, "expose the coordinator socket", "a client socket inside the project was mounted")
 }
 
+func TestSandboxMountsPolicyDir(t *testing.T) {
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Setenv("TAU_SKILLS_DIR", "")
+	t.Setenv("TAU_PROMPTS_DIR", "")
+	t.Setenv("TAU_THEMES_DIR", "")
+	repo := func(t *testing.T, dir string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git"), 0o700))
+	}
+	worktree := func(t *testing.T, base string) {
+		t.Helper()
+		gitDir := filepath.Join(base, "main", ".git", "worktrees", "wt")
+		require.NoError(t, os.MkdirAll(gitDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o600))
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "wt"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(base, "wt", ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
+	}
+	// Paths in a case are relative to its base directory unless absolute.
+	// With no wantReadOnly, the policy directory must not be mounted.
+	for _, tc := range []struct {
+		name                        string
+		setup                       func(t *testing.T, base string)
+		cwd, cfg, policy            string
+		wantReadOnly, wantReadWrite []string
+		wantErr                     string
+	}{
+		{
+			name:  "project contains the policy directory",
+			setup: func(t *testing.T, base string) { repo(t, filepath.Join(base, "dot")) },
+			cwd:   "dot", policy: filepath.Join("dot", "tau-sandbox"),
+			wantReadOnly: []string{filepath.Join("dot", "tau-sandbox")}, wantReadWrite: []string{"dot"},
+		},
+		{
+			name: "project is the policy directory", setup: func(t *testing.T, base string) { repo(t, filepath.Join(base, "policy")) },
+			cwd: "policy", policy: "policy", wantErr: "policy directory",
+		},
+		{
+			name:  "project inside the policy directory",
+			setup: func(t *testing.T, base string) { repo(t, filepath.Join(base, "policy", "projects", "app")) },
+			cwd:   filepath.Join("policy", "projects", "app"), policy: "policy", wantErr: "policy directory",
+		},
+		{
+			name: "config directory contains the policy directory", setup: func(t *testing.T, base string) { repo(t, filepath.Join(base, "app")) },
+			cwd: "app", cfg: "xdg", policy: filepath.Join("xdg", "tau-sandbox"),
+			wantReadOnly: []string{filepath.Join("xdg", "tau-sandbox")}, wantReadWrite: []string{"xdg", "app"},
+		},
+		{
+			name: "unrelated project", setup: func(t *testing.T, base string) { repo(t, filepath.Join(base, "app")) },
+			cwd: "app", policy: "policy", wantReadWrite: []string{"app"},
+		},
+		{
+			name: "project reached through a symlink",
+			setup: func(t *testing.T, base string) {
+				repo(t, filepath.Join(base, "real"))
+				require.NoError(t, os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")))
+			},
+			cwd: "link", policy: filepath.Join("real", "tau-sandbox"),
+			wantReadOnly:  []string{filepath.Join("real", "tau-sandbox"), filepath.Join("link", "tau-sandbox")},
+			wantReadWrite: []string{"link"},
+		},
+		{
+			name: "policy directory reached through a symlinked parent",
+			setup: func(t *testing.T, base string) {
+				repo(t, filepath.Join(base, "dot"))
+				require.NoError(t, os.MkdirAll(filepath.Join(base, "dot", "config"), 0o700))
+				require.NoError(t, os.Symlink(filepath.Join(base, "dot", "config"), filepath.Join(base, "xdg")))
+			},
+			cwd: "dot", policy: filepath.Join("xdg", "tau-sandbox"),
+			wantReadOnly:  []string{filepath.Join("xdg", "tau-sandbox"), filepath.Join("dot", "config", "tau-sandbox")},
+			wantReadWrite: []string{"dot"},
+		},
+		{
+			name: "worktree's common git directory contains the policy directory", setup: worktree,
+			cwd: "wt", policy: filepath.Join("main", ".git", "tau-sandbox"),
+			wantReadOnly:  []string{filepath.Join("main", ".git", "tau-sandbox")},
+			wantReadWrite: []string{"wt", filepath.Join("main", ".git")},
+		},
+		{
+			name: "worktree's git directory is the policy directory", setup: worktree,
+			cwd: "wt", policy: filepath.Join("main", ".git", "worktrees", "wt"),
+			wantErr: "policy directory",
+		},
+		{
+			name: "project at the filesystem root", cwd: "/", policy: "policy",
+			wantReadOnly: []string{"policy"}, wantReadWrite: []string{"/"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			abs := func(path string) string {
+				if filepath.IsAbs(path) {
+					return path
+				}
+				return filepath.Join(base, path)
+			}
+			t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+			if tc.setup != nil {
+				tc.setup(t, base)
+			}
+			cfg := abs(cmp.Or(tc.cfg, "cfg"))
+			t.Setenv("TAU_CONFIG_DIR", cfg)
+			policy := abs(tc.policy)
+			require.NoError(t, os.MkdirAll(cfg, 0o700))
+			require.NoError(t, os.MkdirAll(abs(tc.cwd), 0o700))
+			require.NoError(t, os.MkdirAll(policy, 0o700))
+
+			mounts, _, err := sandboxMounts(&ai.Settings{}, sandboxTarget{
+				cfgDir: cfg, sessionDir: filepath.Join(base, "sessions"), cwd: abs(tc.cwd), home: filepath.Join(base, "home"),
+				policyDir: policy,
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Contains(t, err.Error(), policy)
+				return
+			}
+			require.NoError(t, err)
+			var wantReadOnly, wantReadWrite []string
+			for _, path := range tc.wantReadOnly {
+				wantReadOnly = append(wantReadOnly, abs(path))
+			}
+			for _, path := range tc.wantReadWrite {
+				wantReadWrite = append(wantReadWrite, abs(path))
+			}
+			assert.Subset(t, mounts.ReadWrite, wantReadWrite)
+			assert.NotContains(t, mounts.ReadWrite, policy, "the policy directory is writable")
+			if len(wantReadOnly) == 0 {
+				assert.NotContains(t, mounts.ReadOnly, policy, "the policy directory was mounted")
+				return
+			}
+			assert.Subset(t, mounts.ReadOnly, wantReadOnly, "the policy directory isn't protected")
+
+			argv := sandbox.Command([]string{"launcher"}, mounts, []string{"tau"})
+			for _, protected := range wantReadOnly {
+				ro := mountIndex(argv, "--ro", protected)
+				require.GreaterOrEqual(t, ro, 0, "%s isn't bound read-only", protected)
+				for _, writable := range mounts.ReadWrite {
+					if within(protected, writable) {
+						assert.Greater(t, ro, mountIndex(argv, "--rw", writable), "%s is bound before its parent %s", protected, writable)
+					}
+				}
+			}
+		})
+	}
+}
+
+// mountIndex returns the index of flag followed by path in argv, or -1.
+func mountIndex(argv []string, flag, path string) int {
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == flag && argv[i+1] == path {
+			return i
+		}
+	}
+	return -1
+}
+
 func TestGlobalSessionDir(t *testing.T) {
 	for _, tc := range []struct {
 		name, env, setting, flag, want string
@@ -197,6 +354,15 @@ func TestSandboxedCommand(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + worktree, sandbox.MainProjectEnv + "=" + cwd}, env,
 		"a worktree's launcher doesn't learn its main project")
+
+	dotfiles := filepath.Join(base, "xdg")
+	require.NoError(t, os.MkdirAll(filepath.Join(dotfiles, ".git"), 0o700))
+	argv, _, err = sandboxedCommand(cfg, "", dotfiles, "", []string{executable, "worker"})
+	require.NoError(t, err)
+	writable := mountIndex(argv, "--rw", dotfiles)
+	require.GreaterOrEqual(t, writable, 0)
+	assert.Greater(t, mountIndex(argv, "--ro", filepath.Join(dotfiles, "tau-sandbox")), writable,
+		"a project containing the policy directory made it writable")
 }
 
 func TestEnterSandboxStaysPut(t *testing.T) {

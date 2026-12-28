@@ -62,7 +62,7 @@ type nodesFile struct {
 }
 
 // nodeStore keeps the configured nodes in nodes.json in the sandbox policy
-// directory, one list per user. Tau never mounts that directory into a
+// directory, one list per user. That directory is never writable inside a
 // sandbox, so only Tau outside the sandbox changes the file, and the daemon
 // rereads it when it changes.
 type nodeStore struct {
@@ -145,12 +145,8 @@ func (s *nodeStore) update(ctx context.Context, change func([]nodeConfig) ([]nod
 		return err
 	}
 	lock := flock.New(filepath.Join(s.dir, nodesFileName+".lock"), flock.SetPermissions(0o600))
-	locked, err := lock.TryLockContext(ctx, nodeLockRetry)
-	if err != nil {
+	if _, err := lock.TryLockContext(ctx, nodeLockRetry); err != nil {
 		return fmt.Errorf("lock node configuration: %w", err)
-	}
-	if !locked {
-		return errors.New("lock node configuration: not acquired")
 	}
 	defer func() {
 		if unlockErr := lock.Close(); unlockErr != nil {
