@@ -19,10 +19,39 @@ import (
 	"github.com/google/uuid"
 	"github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/rpc/server"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v3"
 )
+
+func TestIsolatesInstances(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos, env string
+		args            []string
+		want            bool
+	}{
+		{name: "linux with its sandbox", goos: "linux", args: []string{"tau"}, want: true},
+		{name: "linux unsafe", goos: "linux", args: []string{"tau", "--unsafe"}},
+		{name: "unsafe inside a sandbox", goos: "linux", env: "1", args: []string{"tau", "--unsafe"}, want: true},
+		{name: "unsafe with the sandboxed flag", goos: "linux", args: []string{"tau", "--unsafe", "--sandboxed"}, want: true},
+		{name: "darwin", goos: "darwin", args: []string{"tau"}},
+		{name: "darwin inside a sandbox", goos: "darwin", env: "1", args: []string{"tau"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(sandbox.Env, tc.env)
+			var got, ran bool
+			cmd := &cli.Command{Name: "tau", Flags: cloneFlags(RootFlags), Action: func(_ context.Context, cmd *cli.Command) error {
+				got, ran = isolatesInstances(tc.goos, cmd), true
+				return nil
+			}}
+			require.NoError(t, cmd.Run(t.Context(), tc.args))
+			require.True(t, ran)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
 
 func TestServeCoordinatorStopsBridgeWithCoordinator(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "c.sock")

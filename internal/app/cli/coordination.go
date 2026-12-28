@@ -127,6 +127,9 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Bool("unsafe") && !alreadySandboxed(cmd) {
 		opts = append(opts, coord.WithoutSandbox())
 	}
+	if isolatesInstances(runtime.GOOS, cmd) {
+		opts = append(opts, coord.WithIsolatedInstances())
+	}
 	run := func(ctx context.Context, path string, launch coord.LaunchFunc) error {
 		return coord.RunRecoverable(ctx, path, receiptDir, launch, opts...)
 	}
@@ -288,6 +291,14 @@ func serveCoordinator(ctx context.Context, path string, bridge *server.Coordinat
 	err := run(ctx, path, launch)
 	cancel()
 	return errors.Join(err, <-bridgeDone)
+}
+
+// isolatesInstances reports whether this daemon's instances run in the
+// sandbox. Only Linux counts: the default launcher on other systems runs
+// workers without one. A daemon that runs inside a sandbox keeps its workers
+// in it even with --unsafe.
+func isolatesInstances(goos string, cmd *cli.Command) bool {
+	return goos == "linux" && (!cmd.Bool("unsafe") || alreadySandboxed(cmd))
 }
 
 // localNodeInfo describes this machine to clients listing nodes.
