@@ -193,7 +193,8 @@ func (co *coordinator) restoreInstances() {
 var errRestoreLater = errors.New("no launch slot is free")
 
 // restore resumes e's session in a new worker, which records itself once it
-// registers. The old entry goes either way unless the attempt never ran.
+// registers. The old entry goes either way unless the attempt never ran. An
+// entry whose directory now leads elsewhere is dropped.
 func (co *coordinator) restore(e runningEntry) {
 	inst, err := co.relaunch(e, e.SessionID)
 	if errors.Is(err, sessionpkg.ErrSessionNotFound) {
@@ -224,6 +225,12 @@ func (co *coordinator) relaunch(e runningEntry, sessionID string) (Instance, err
 	cwd, err := co.projectDir(e.CWD)
 	if err != nil {
 		return Instance{}, err
+	}
+	// e.CWD was resolved when it was recorded, so a difference means a link
+	// replaced it since, and the worker would start where the instance never
+	// was.
+	if cwd != e.CWD {
+		return Instance{}, fmt.Errorf("the directory of the instance, %s, now leads to %s", e.CWD, cwd)
 	}
 
 	co.mu.Lock()

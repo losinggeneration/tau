@@ -2828,6 +2828,237 @@ func TestPeerStartCheckRunsOffTheLock(t *testing.T) {
 	}
 }
 
+func TestLaunchRequestSaysWhetherAPeerAskedForIt(t *testing.T) {
+	launches := make(chan LaunchRequest, 2)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), allowPeerStarts())
+	if got := dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "peer", RequestID: newLaunchID(), CWD: h.cwd}); got.Error != nil || got.Instance == nil {
+		t.Fatalf("peer start = %+v (error %v), want a launch", got, got.Error)
+	}
+	if req := <-launches; !req.Linked {
+		t.Fatalf("peer's launch = %+v, want it marked linked", req)
+	}
+	c, _ := h.client()
+	if got := request(t, c, Frame{Type: TypeStartInstance, ID: "local", RequestID: newLaunchID(), CWD: h.cwd}); got.Error != nil || got.Instance == nil {
+		t.Fatalf("local start = %+v (error %v), want a launch", got, got.Error)
+	}
+	if req := <-launches; req.Linked {
+		t.Fatalf("local launch = %+v, want it not marked linked", req)
+	}
+}
+
+// awaitSignal fails unless ch delivers within testTimeout.
+func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(testTimeout):
+		t.Fatal(what)
+	}
+}
+
+func TestPeerStopForRestartEndsWhenThePeerLeaves(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	ended := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		entered <- struct{}{}
+		<-ctx.Done()
+		ended <- struct{}{}
+		<-release
+		return nil
+	}))
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	awaitSignal(t, entered, "check was never asked")
+
+	if err := p.link.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitSignal(t, ended, "the check's context outlived the peer")
+	unblock()
+	wantNoCommand(t, w, inst)
+	for f := range p.frames {
+		t.Fatalf("departed peer got %+v", f)
+	}
+}
+
+func TestPeerStopForRestartAfterTheWorkerSwitchedSessions(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	awaitSignal(t, entered, "check was never asked")
+
+	switched := inst
+	switched.SessionID = uuid.NewString()
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "switch", Instance: &switched})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "switch" || f.Error != nil {
+		t.Fatalf("worker got %+v, want the reply to its session switch", f)
+	}
+	close(release)
+	wantMessage(t, p.next(), "restart", CodeConflict, "instance switched sessions; select it again")
+	wantNoCommand(t, w, switched)
+}
+
+func TestPeerStopForRestartIsAuthorizedAgainAfterTheCheck(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var co *coordinator
+	capture := func(c *coordinator) { co = c }
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), capture, WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	awaitSignal(t, entered, "check was never asked")
+
+	// What the request was authorized against stops holding while the check
+	// runs off the lock.
+	co.mu.Lock()
+	co.workers[inst.ID].instance.Unsafe = true
+	co.mu.Unlock()
+	close(release)
+
+	wantMessage(t, p.next(), "restart", CodeUnauthorized, "instance runs outside the sandbox; control it from its own machine")
+	wantNoCommand(t, w, inst)
+}
+
+func TestShutdownDoesNotWaitForAStuckPeerStopCheck(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	h := &harness{t: t, path: filepath.Join(socketDir(t), "c.sock"), workers: make(chan *fakeWorker, 8), cwd: t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	check := func(context.Context, PeerStart) error {
+		entered <- struct{}{}
+		<-stuck
+		return nil
+	}
+	go func() {
+		done <- runWithReceipts(ctx, h.path, h.spawnWorker(), launchTimeout, "", WithIsolatedInstances(), WithPeerStarts(check))
+	}()
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	awaitSignal(t, entered, "check was never asked")
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("shutdown waited for the check")
+	}
+	for f := range w.frames {
+		if f.Type == TypeCommand {
+			t.Fatalf("worker got %+v during shutdown", f)
+		}
+	}
+}
+
+func TestPeerChecksRefusedWhileEveryDirectoryReadIsTaken(t *testing.T) {
+	entered := make(chan struct{}, maxDirectoryReads)
+	release := make(chan struct{})
+	launches := make(chan LaunchRequest, 2)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), allowPeerStarts(), WithSessionList(func(ctx context.Context, _ string) ([]SessionSummary, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	<-launches
+	readers := make([]*Link, maxDirectoryReads)
+	for i := range readers {
+		readers[i], _ = h.client()
+		mustSend(t, readers[i], Frame{Type: TypeListSessions, ID: "slow", CWD: h.cwd})
+		awaitSignal(t, entered, fmt.Sprintf("lookup %d didn't start", i))
+	}
+
+	p := dialPeer(t, h)
+	const full = "too many directory checks"
+	wantMessage(t, p.request(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}), "restart", CodeLimitExceeded, full)
+	wantMessage(t, p.request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd}), "start", CodeLimitExceeded, full)
+	noneWithin(t, launches, "launch")
+	wantNoCommand(t, w, inst)
+	list := request(t, c, Frame{Type: TypeListInstances, ID: "list"})
+	if !slices.ContainsFunc(list.Instances, func(in Instance) bool { return in.ID == inst.ID && in.LinkState == LinkConnected }) {
+		t.Fatalf("instances after the refusals = %+v, want %s still connected", list.Instances, inst.ID)
+	}
+
+	close(release)
+	for i, l := range readers {
+		if got := readFrame(t, l); got.ID != "slow" || got.Error != nil {
+			t.Fatalf("lookup %d = %+v (error %v)", i, got, got.Error)
+		}
+	}
+}
+
+func TestPeerStopForRestartRefusesADuplicateWhilePending(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}
+	p.send(restart)
+	awaitSignal(t, entered, "check was never asked")
+
+	wantMessage(t, p.request(restart), "restart", CodeDuplicateID, "request id already in flight")
+	close(release)
+	stop := nextCommand(t, w)
+	if session := shutdownTarget(t, stop); session != inst.SessionID {
+		t.Fatalf("shutdown expects session %q, want %q", session, inst.SessionID)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := p.next(); f.ID != "restart" || f.Error != nil {
+		t.Fatalf("restart = %+v (error %v)", f, f.Error)
+	}
+	if n := len(entered); n != 0 {
+		t.Fatalf("the duplicate asked the check %d times", n)
+	}
+}
+
 func TestPeerCommandOutcomeUnknownAfterWorkerLinkLoss(t *testing.T) {
 	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
 	c, _ := h.client()

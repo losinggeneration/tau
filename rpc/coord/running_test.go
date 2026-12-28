@@ -77,9 +77,10 @@ func TestRunningSetIgnoresDamagedFile(t *testing.T) {
 }
 
 type recoverableHarness struct {
-	t        *testing.T
-	path     string
-	dir      string
+	t    *testing.T
+	path string
+	dir  string
+	// cwd is resolved, as the coordinator records directories.
 	cwd      string
 	launches chan LaunchRequest
 	workers  chan *fakeWorker
@@ -87,7 +88,7 @@ type recoverableHarness struct {
 
 func newRecoverableHarness(t *testing.T) *recoverableHarness {
 	return &recoverableHarness{
-		t: t, path: filepath.Join(socketDir(t), "c.sock"), dir: filepath.Join(t.TempDir(), "receipts"), cwd: t.TempDir(),
+		t: t, path: filepath.Join(socketDir(t), "c.sock"), dir: filepath.Join(t.TempDir(), "receipts"), cwd: resolvedDir(t, t.TempDir()),
 		launches: make(chan LaunchRequest, 8), workers: make(chan *fakeWorker, 8),
 	}
 }
@@ -283,6 +284,37 @@ func TestRestoreRelaunchesInstancesThatWentDown(t *testing.T) {
 	slices.Sort(sessions)
 	if !slices.Equal(sessions, []string{"", "kept", "unsaved"}) {
 		t.Fatalf("launched sessions = %q", sessions)
+	}
+}
+
+func TestRestoreRefusesADirectoryThatBecameALink(t *testing.T) {
+	h := newRecoverableHarness(t)
+	project := h.cwd
+	elsewhere := filepath.Join(project, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(project, "moved")
+	if err := os.Symlink(elsewhere, moved); err != nil {
+		t.Fatal(err)
+	}
+	kept := uuid.NewString()
+	h.seed(
+		runningEntry{InstanceID: "moved", LaunchRequestID: newLaunchID(), CWD: moved, SessionID: uuid.NewString()},
+		runningEntry{InstanceID: "kept", LaunchRequestID: newLaunchID(), CWD: project, SessionID: kept},
+	)
+	h.run()
+
+	got := h.waitRunning(func(got []runningEntry) bool {
+		return len(got) == 1 && got[0].InstanceID != "kept" && got[0].SessionID == kept
+	})
+	if got[0].CWD != project {
+		t.Fatalf("restored entry = %+v, want it in %s", got[0], project)
+	}
+	for len(h.launches) > 0 {
+		if r := <-h.launches; r.CWD != project || r.SessionID != kept {
+			t.Fatalf("unexpected launch %+v", r)
+		}
 	}
 }
 

@@ -67,6 +67,10 @@ type LaunchRequest struct {
 	Lifetime *os.File
 	// Unsafe asks the launcher to run the worker outside the sandbox.
 	Unsafe bool
+	// Linked says another machine's coordinator asked for the launch, so the
+	// launcher must start it only inside a directory project sync manages on
+	// this machine.
+	Linked bool
 }
 
 // LaunchFunc starts a detached worker for a request. It may wait for Ready
@@ -262,6 +266,7 @@ type pendingLaunch struct {
 	name       string
 	requestID  string
 	unsafe     bool
+	linked     bool
 	ready      chan Instance
 	registered chan struct{}
 	lifetime   *os.File
@@ -355,7 +360,10 @@ type PeerStart struct {
 // instance for a linked coordinator, before any project trust is saved. A
 // non-nil error refuses the start and records nothing: a *Error reaches the
 // peer as it is, any other error as unauthorized with its text. check runs
-// off the registry lock with a bounded context. A peer's stop_instance that
+// off the registry lock with a bounded context that also ends when the peer
+// disconnects. It shares a small budget with saved-session reads; a call
+// that hasn't returned keeps its share, and a start that finds none free is
+// refused as limit_exceeded. A peer's stop_instance that
 // stops an instance for a restart is checked too, as the resume of that
 // session in the instance's directory, and refused when check refuses.
 // Without this option a peer can't start or resume instances here, nor stop
@@ -1370,7 +1378,9 @@ func (co *coordinator) stopInstance(c *client, f Frame) {
 // peer start check would let that resume through: stopping one it can't
 // bring back would leave nothing to resume. The check runs off co.mu and
 // off the peer's read loop, with the request pending meanwhile, and asks
-// about the directory this node launched the worker in. It requires co.mu.
+// about the directory this node launched the worker in. The request is
+// authorized again once the check returns, since the worker may have
+// changed meanwhile. It requires co.mu.
 func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
 	w := co.workers[f.InstanceID]
 	if w == nil || w.link == nil || w.instance.SessionID != f.SessionID {
@@ -1386,7 +1396,7 @@ func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
 	c.pending[f.ID] = ref
 	start := PeerStart{Directory: w.instance.CWD, SessionID: f.SessionID}
 	co.wg.Go(func() {
-		refusal := co.checkPeerStart(start)
+		refusal := co.checkPeerStart(c.ctx, start)
 		co.mu.Lock()
 		defer co.mu.Unlock()
 		// dropClient clears pending, so a peer that left gets no reply.
@@ -1394,6 +1404,12 @@ func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
 			return
 		}
 		delete(c.pending, f.ID)
+		switch {
+		case co.ctx.Err() != nil:
+			refusal = &Error{Code: CodeUnavailable, Message: "coordinator is shutting down"}
+		case refusal == nil:
+			refusal = co.authorizePeer(f)
+		}
 		if refusal != nil {
 			replyError(c, f, refusal.Code, refusal.Message)
 			return
@@ -1613,7 +1629,7 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		if answer == "" && !c.answersTrust {
 			answer = TrustNo
 		}
-		refusal = co.checkPeerStart(PeerStart{Directory: cwd, SessionID: f.SessionID, Trust: answer})
+		refusal = co.checkPeerStart(c.ctx, PeerStart{Directory: cwd, SessionID: f.SessionID, Trust: answer})
 		if refusal == nil {
 			refusal = co.settleTrust(cwd, answer)
 		}
@@ -1652,6 +1668,7 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 	}
 	pl := newPendingLaunch(cwd, f.SessionID, f.Name, f.RequestID)
 	pl.unsafe = co.unsandboxed || f.Type == TypeStartUnsafeInstance
+	pl.linked = c.peer
 	co.launches[id] = pl
 	co.mu.Unlock()
 
@@ -1682,13 +1699,36 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 // start or resume an instance here at all. Without a check nothing is
 // started for a peer: a saved session's directory proves nothing, since an
 // agent's sandbox can write the session store.
-func (co *coordinator) checkPeerStart(start PeerStart) *Error {
+//
+// ctx is the requesting client's. The check holds a directoryReads slot
+// until it returns, even after ctx ends, so a check that never returns
+// holds nothing else.
+func (co *coordinator) checkPeerStart(ctx context.Context, start PeerStart) *Error {
 	if co.peerStarts == nil {
 		return &Error{Code: CodeUnauthorized, Message: "this node doesn't start instances for other machines"}
 	}
-	ctx, cancel := context.WithTimeout(co.ctx, trustTimeout)
+	select {
+	case co.directoryReads <- struct{}{}:
+	default:
+		return &Error{Code: CodeLimitExceeded, Message: "too many directory checks"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, trustTimeout)
 	defer cancel()
-	err := co.peerStarts(ctx, start)
+	done := make(chan error, 1)
+	check := co.peerStarts
+	go func() {
+		defer func() { <-co.directoryReads }()
+		done <- check(ctx, start)
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		if co.ctx.Err() != nil {
+			return &Error{Code: CodeUnavailable, Message: "coordinator is shutting down"}
+		}
+		return &Error{Code: CodeUnavailable, Message: "the check of this start timed out"}
+	}
 	if err == nil {
 		return nil
 	}
@@ -1780,7 +1820,7 @@ func (co *coordinator) superviseLaunch(id string, pl *pendingLaunch) (Instance, 
 	defer cancel()
 	launched := make(chan error, 1)
 	co.wg.Go(func() {
-		err := co.launch(ctx, LaunchRequest{InstanceID: id, LaunchRequestID: pl.requestID, Token: pl.token, CWD: pl.cwd, SessionID: pl.sessionID, Name: pl.name, Ready: pl.registered, Lifetime: pl.lifetime, Unsafe: pl.unsafe})
+		err := co.launch(ctx, LaunchRequest{InstanceID: id, LaunchRequestID: pl.requestID, Token: pl.token, CWD: pl.cwd, SessionID: pl.sessionID, Name: pl.name, Ready: pl.registered, Lifetime: pl.lifetime, Unsafe: pl.unsafe, Linked: pl.linked})
 		if pl.lifetime != nil {
 			err = errors.Join(err, pl.lifetime.Close())
 		}
