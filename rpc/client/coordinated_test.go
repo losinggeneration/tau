@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2114,5 +2115,198 @@ func TestRunCommandSkipsNilHandlers(t *testing.T) {
 	sendFrames(t, srv, outcomeReply(id, coord.CommandOutcome{DurationMS: 1}))
 	if r := waitRun(t, done); r.err != nil || r.outcome.DurationMS != 1 {
 		t.Fatalf("RunCommand = %+v, %v", r.outcome, r.err)
+	}
+}
+
+func TestHelloAsksForNodeInstances(t *testing.T) {
+	_, _, hello := fakeCoordinator(t, coordinatedEventBuffer)
+	if !slices.Contains(hello.Operations, coord.OperationInstanceNodes) {
+		t.Fatalf("hello operations = %q, want %q", hello.Operations, coord.OperationInstanceNodes)
+	}
+}
+
+func TestListSessions(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.TypeListSessions, coord.OperationInstanceNodes)
+	if !c.CanListSessions() || !c.ShowsNodeInstances() {
+		t.Fatalf("CanListSessions = %v, ShowsNodeInstances = %v with operations %q", c.CanListSessions(), c.ShowsNodeInstances(), c.welcome.Operations)
+	}
+	want := []coord.SessionSummary{
+		{ID: "s-2", Name: "newer", CWD: "/work/a", LastModified: "2026-12-28T10:00:00Z", Model: "provider/model", MessageCount: 3, Tokens: coord.SessionTokens{Input: 10, Output: 5}, ParentID: "s-1"},
+		{ID: "s-1", CWD: "/work/a"},
+	}
+	type result struct {
+		sessions []coord.SessionSummary
+		err      error
+	}
+	for _, node := range []string{"", "n64"} {
+		ctx := testContext(t)
+		done := make(chan result, 1)
+		go func() {
+			sessions, err := c.ListSessions(ctx, node, "/work/a")
+			done <- result{sessions, err}
+		}()
+		f := readFrame(t, srv)
+		if f.Type != coord.TypeListSessions || f.ID == "" || f.Node != node || f.CWD != "/work/a" {
+			t.Fatalf("node %q: coordinator received %+v", node, f)
+		}
+		sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, Sessions: want})
+		select {
+		case r := <-done:
+			if r.err != nil || !reflect.DeepEqual(r.sessions, want) {
+				t.Fatalf("node %q: ListSessions = %+v, %v; want %+v", node, r.sessions, r.err, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("node %q: ListSessions did not return", node)
+		}
+	}
+}
+
+func TestListSessionsRequiresAdvertisedSupport(t *testing.T) {
+	ctx := testContext(t)
+	// A nil link panics if ListSessions tries to send.
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeListInstances, coord.OperationInstanceNodes}}}
+	if old.CanListSessions() {
+		t.Fatal("CanListSessions = true without list_sessions advertised")
+	}
+	if _, err := old.ListSessions(ctx, "", "/work/a"); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("ListSessions on an old coordinator = %v, want an unsupported error", err)
+	}
+	local := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeListSessions}}}
+	if local.ShowsNodeInstances() {
+		t.Fatal("ShowsNodeInstances = true without instance_nodes advertised")
+	}
+	if _, err := local.ListSessions(ctx, "n64", "/work/a"); err == nil || !strings.Contains(err.Error(), "other nodes") {
+		t.Fatalf("ListSessions on a node without instance_nodes = %v, want an unsupported error", err)
+	}
+	if _, err := local.ListSessions(ctx, "", "work/a"); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("ListSessions with a relative directory = %v, want a refusal", err)
+	}
+}
+
+func TestStartSavedSessionOnNode(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes)
+	ctx := testContext(t)
+	id := uuid.NewString()
+	type result struct {
+		inst *coord.Instance
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inst, err := c.StartSavedSession(ctx, "/work/a", id, OnNode("n64"))
+		done <- result{inst, err}
+	}()
+	f := readFrame(t, srv)
+	if f.Type != coord.TypeStartInstance || f.Node != "n64" || f.SessionID != id || f.CWD != "/work/a" || f.RequestID == "" {
+		t.Fatalf("coordinator received %+v", f)
+	}
+	remote := coord.Instance{ID: "remote", SessionID: id, CWD: "/work/a", Node: "n64", LinkState: coord.LinkConnected}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &remote})
+	select {
+	case r := <-done:
+		if r.err != nil || r.inst == nil || r.inst.ID != "remote" || r.inst.Node != "n64" {
+			t.Fatalf("StartSavedSession(OnNode) = %+v, %v", r.inst, r.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("StartSavedSession(OnNode) did not return")
+	}
+}
+
+func TestStartOnNodeRefusesWithoutSending(t *testing.T) {
+	ctx := testContext(t)
+	id := uuid.NewString()
+	// A nil link panics if a refused start tries to send.
+	nodes := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.TypeStartUnsafeInstance}}}
+	local := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationSavedSessionLaunch, coord.TypeStartUnsafeInstance}}}
+	for name, tc := range map[string]struct {
+		start func() error
+		want  string
+	}{
+		"without instance_nodes": {func() error {
+			_, err := local.StartSavedSession(ctx, "/work/a", id, OnNode("n64"))
+			return err
+		}, "on this machine"},
+		"without a session": {func() error {
+			_, err := nodes.StartInstance(ctx, "/work/a", OnNode("n64"))
+			return err
+		}, "StartSavedSession"},
+		"unsafe": {func() error {
+			_, err := nodes.StartSavedSession(ctx, "/work/a", id, OnNode("n64"), Unsafe())
+			return err
+		}, "drop Unsafe"},
+	} {
+		if err := tc.start(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want one mentioning %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestHandoffCarriesAttachedInstance(t *testing.T) {
+	c, srv, _ := fakeCoordinator(t, coordinatedEventBuffer)
+	ctx := testContext(t)
+	remote := coord.Instance{ID: "inst-a", SessionID: "s", Node: "n64", LinkState: coord.LinkConnected}
+	type result struct {
+		h   *Handoff
+		err error
+	}
+	done := make(chan result, 1)
+
+	go func() {
+		h, err := c.AttachSnapshot(ctx, "inst-a")
+		done <- result{h, err}
+	}()
+	attach := readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: attach.ID, InstanceID: "inst-a", Instance: &remote})
+	f, _ := readCommand(t, srv)
+	sendWorkerResult(t, srv, f, json.RawMessage(testSnapshot))
+	r := <-done
+	if r.err != nil || r.h.Instance == nil || r.h.Instance.ID != remote.ID || r.h.Instance.Node != remote.Node {
+		t.Fatalf("AttachSnapshot = %+v, %v; want instance %+v", r.h, r.err, remote)
+	}
+	after := r.h.Cursor.Position()
+
+	go func() {
+		h, err := c.Resume(ctx, after)
+		done <- result{h, err}
+	}()
+	attach = readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: attach.ID, InstanceID: "inst-a", Instance: &remote})
+	f, _ = readCommand(t, srv)
+	sendWorkerResult(t, srv, f, ReplayPage{})
+	r = <-done
+	if r.err != nil || r.h.Instance == nil || r.h.Instance.Node != "n64" {
+		t.Fatalf("Resume = %+v, %v; want instance on n64", r.h, r.err)
+	}
+
+	go func() {
+		h, err := c.Resume(ctx, after)
+		done <- result{h, err}
+	}()
+	attach = readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: attach.ID, InstanceID: "inst-a"})
+	f, _ = readCommand(t, srv)
+	sendWorkerResult(t, srv, f, ReplayPage{})
+	if r = <-done; r.err != nil || r.h.Instance != nil {
+		t.Fatalf("Resume without a summary = %+v, %v; want a nil instance", r.h, r.err)
+	}
+}
+
+func TestEventCursorResyncsAfterNodeLinkLost(t *testing.T) {
+	c, srv, _ := fakeCoordinator(t, coordinatedEventBuffer)
+	ctx := testContext(t)
+	cursor := NewEventCursor(coord.Position{InstanceID: "inst-a", Epoch: testEpoch, Offset: 4})
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeEvent, InstanceID: "inst-a", SessionID: "s", Error: &coord.Error{Code: coord.CodeNodeLinkLost, Message: "node n64 unreachable"}})
+	select {
+	case f := <-c.Events():
+		ok, err := cursor.Accept(f)
+		perr, isCoord := errors.AsType[*coord.Error](err)
+		if ok || !errors.Is(err, ErrResyncRequired) || !isCoord || perr.Code != coord.CodeNodeLinkLost {
+			t.Fatalf("Accept = %v, %v; want a resync for node_link_lost", ok, err)
+		}
+		if cursor.Position().Offset != 4 {
+			t.Fatalf("cursor moved to %d", cursor.Position().Offset)
+		}
+	case <-ctx.Done():
+		t.Fatal("node_link_lost event was not delivered")
 	}
 }

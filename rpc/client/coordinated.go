@@ -231,7 +231,7 @@ func dialCoordinated(ctx context.Context, path string, eventBuffer int, opts ...
 		Version:    coord.Version,
 		Role:       coord.RoleClient,
 		ClientID:   clientID,
-		Operations: []string{coord.OperationInstancePrompts, coord.OperationInstanceNames, coord.OperationInstanceBuild, coord.OperationInstanceReplacement, coord.OperationInstanceRename},
+		Operations: []string{coord.OperationInstancePrompts, coord.OperationInstanceNames, coord.OperationInstanceBuild, coord.OperationInstanceReplacement, coord.OperationInstanceRename, coord.OperationInstanceNodes},
 	})
 	if err != nil {
 		return nil, err
@@ -382,6 +382,43 @@ func (c *CoordinatedClient) CanLocateSession() bool {
 // CanListNodes reports whether the coordinator reports node status.
 func (c *CoordinatedClient) CanListNodes() bool {
 	return slices.Contains(c.welcome.Operations, coord.TypeListNodes)
+}
+
+// ShowsNodeInstances reports whether the coordinator lists and routes to
+// instances on other nodes.
+func (c *CoordinatedClient) ShowsNodeInstances() bool {
+	return slices.Contains(c.welcome.Operations, coord.OperationInstanceNodes)
+}
+
+// CanListSessions reports whether the coordinator lists saved sessions.
+func (c *CoordinatedClient) CanListSessions() bool {
+	return slices.Contains(c.welcome.Operations, coord.TypeListSessions)
+}
+
+// ListSessions lists the sessions saved for the project at cwd on node, or
+// on the coordinator's own machine when node is empty.
+func (c *CoordinatedClient) ListSessions(ctx context.Context, node, cwd string) ([]coord.SessionSummary, error) {
+	if !c.CanListSessions() {
+		return nil, errors.New("this connection does not support listing saved sessions")
+	}
+	if node != "" && !c.ShowsNodeInstances() {
+		return nil, errors.New("this connection does not support listing saved sessions on other nodes")
+	}
+	// The coordinator drops the whole connection over a malformed frame, so
+	// bad input is refused here.
+	switch {
+	case len(node) > maxFrameIDBytes:
+		return nil, fmt.Errorf("list sessions: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
+	case len(cwd) > maxFrameTextBytes:
+		return nil, fmt.Errorf("list sessions: %w: directory exceeds %d bytes", coord.ErrInvalidFrame, maxFrameTextBytes)
+	case !filepath.IsAbs(cwd):
+		return nil, fmt.Errorf("list sessions: directory %.80q must be absolute", cwd)
+	}
+	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeListSessions, Node: node, CWD: cwd})
+	if err != nil {
+		return nil, err
+	}
+	return reply.Sessions, nil
 }
 
 // LocateSession asks the coordinator which project owns a session ID or
@@ -814,12 +851,21 @@ func (c *CoordinatedClient) UnwatchInstances(ctx context.Context) error {
 // StartOption configures an instance launch.
 type StartOption func(*startOptions)
 
-type startOptions struct{ frameType string }
+type startOptions struct {
+	frameType string
+	node      string
+}
 
 // Unsafe starts the instance outside the sandbox. The coordinator only
 // accepts it from clients, which sandboxed agents can't reach.
 func Unsafe() StartOption {
 	return func(o *startOptions) { o.frameType = coord.TypeStartUnsafeInstance }
+}
+
+// OnNode starts the instance on the named node. Only a saved session can be
+// started on a node.
+func OnNode(name string) StartOption {
+	return func(o *startOptions) { o.node = name }
 }
 
 // StartInstance asks the coordinator to launch an instance rooted at cwd,
@@ -878,6 +924,19 @@ func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, n
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.node != "" {
+		// An older coordinator ignores the node and starts the instance here.
+		switch {
+		case !c.ShowsNodeInstances():
+			return nil, errors.New("this connection does not support instances on other nodes; start the instance on this machine instead")
+		case o.frameType == coord.TypeStartUnsafeInstance:
+			return nil, fmt.Errorf("an unsafe instance can't be started on node %q; start it on that machine, or drop Unsafe", o.node)
+		case sessionID == "":
+			return nil, fmt.Errorf("only a saved session can be started on node %q; pass its session ID to StartSavedSession", o.node)
+		case len(o.node) > maxFrameIDBytes:
+			return nil, fmt.Errorf("start instance: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
+		}
+	}
 	if o.frameType == coord.TypeStartUnsafeInstance && !slices.Contains(c.welcome.Operations, o.frameType) {
 		return nil, errors.New("this connection does not support unsafe instances")
 	}
@@ -886,7 +945,7 @@ func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, n
 	} else if !coord.ValidLaunchRequestID(requestID) {
 		return nil, ErrInvalidRequestID
 	}
-	reply, err := c.request(ctx, coord.Frame{Type: o.frameType, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
+	reply, err := c.request(ctx, coord.Frame{Type: o.frameType, Node: o.node, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
 	if err != nil {
 		return nil, err
 	}
@@ -915,8 +974,18 @@ func (c *CoordinatedClient) NewStartRequestID() string {
 
 // Attach subscribes to events from instanceID.
 func (c *CoordinatedClient) Attach(ctx context.Context, instanceID string) error {
-	_, err := c.targeted(ctx, coord.Frame{Type: coord.TypeAttach, InstanceID: instanceID})
+	_, err := c.attach(ctx, instanceID)
 	return err
+}
+
+// attach is Attach returning the summary the coordinator sent with its
+// reply, or nil when it sent none.
+func (c *CoordinatedClient) attach(ctx context.Context, instanceID string) (*coord.Instance, error) {
+	reply, err := c.targeted(ctx, coord.Frame{Type: coord.TypeAttach, InstanceID: instanceID})
+	if err != nil {
+		return nil, err
+	}
+	return reply.Instance, nil
 }
 
 // Detach unsubscribes from instanceID's events. The instance keeps running.
@@ -1096,6 +1165,9 @@ type Handoff struct {
 	// Cursor is positioned after Events. Pass every later frame for this
 	// instance from Events() through Cursor.Accept.
 	Cursor *EventCursor
+	// Instance is the summary the coordinator returned when attaching, or
+	// nil when it sent none.
+	Instance *coord.Instance
 }
 
 // Snapshot fetches instanceID's current baseline without attaching. Use
@@ -1232,7 +1304,7 @@ func (c *CoordinatedClient) AttachSnapshot(ctx context.Context, instanceID strin
 	if err := c.beginStage(instanceID); err != nil {
 		return nil, err
 	}
-	snap, err := c.attachSnapshot(ctx, instanceID)
+	inst, snap, err := c.attachSnapshot(ctx, instanceID)
 	stage := c.endStage(instanceID)
 	if err != nil {
 		return nil, err
@@ -1242,14 +1314,19 @@ func (c *CoordinatedClient) AttachSnapshot(ctx context.Context, instanceID strin
 	if err != nil {
 		return nil, err
 	}
-	return &Handoff{Snapshot: snap, Events: events, Cursor: cursor}, nil
+	return &Handoff{Snapshot: snap, Events: events, Cursor: cursor, Instance: inst}, nil
 }
 
-func (c *CoordinatedClient) attachSnapshot(ctx context.Context, instanceID string) (*Snapshot, error) {
-	if err := c.Attach(ctx, instanceID); err != nil {
-		return nil, err
+func (c *CoordinatedClient) attachSnapshot(ctx context.Context, instanceID string) (*coord.Instance, *Snapshot, error) {
+	inst, err := c.attach(ctx, instanceID)
+	if err != nil {
+		return nil, nil, err
 	}
-	return c.Snapshot(ctx, instanceID)
+	snap, err := c.Snapshot(ctx, instanceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return inst, snap, nil
 }
 
 // Resume continues a view the caller retained up to after, typically on a
@@ -1267,7 +1344,7 @@ func (c *CoordinatedClient) Resume(ctx context.Context, after coord.Position) (*
 		return nil, err
 	}
 	cursor := NewEventCursor(after)
-	replayed, err := c.resume(ctx, cursor)
+	inst, replayed, err := c.resume(ctx, cursor)
 	stage := c.endStage(instanceID)
 	if err != nil {
 		return nil, err
@@ -1276,12 +1353,13 @@ func (c *CoordinatedClient) Resume(ctx context.Context, after coord.Position) (*
 	if err != nil {
 		return nil, err
 	}
-	return &Handoff{Events: append(replayed, live...), Cursor: cursor}, nil
+	return &Handoff{Events: append(replayed, live...), Cursor: cursor, Instance: inst}, nil
 }
 
-func (c *CoordinatedClient) resume(ctx context.Context, cursor *EventCursor) ([]coord.Frame, error) {
-	if err := c.Attach(ctx, cursor.position.InstanceID); err != nil {
-		return nil, err
+func (c *CoordinatedClient) resume(ctx context.Context, cursor *EventCursor) (*coord.Instance, []coord.Frame, error) {
+	inst, err := c.attach(ctx, cursor.position.InstanceID)
+	if err != nil {
+		return nil, nil, err
 	}
 	var (
 		events []coord.Frame
@@ -1290,7 +1368,7 @@ func (c *CoordinatedClient) resume(ctx context.Context, cursor *EventCursor) ([]
 	for {
 		page, err := c.ReplayEvents(ctx, cursor.position)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, f := range page.Events {
 			size += len(f.Event)
@@ -1300,14 +1378,14 @@ func (c *CoordinatedClient) resume(ctx context.Context, cursor *EventCursor) ([]
 			cursor.position = *page.Events[n-1].Position
 		}
 		if len(events) > maxReplayFrames || size > maxReplayBytes {
-			return nil, cursor.resync(nil, ErrReconstructionOverflow)
+			return nil, nil, cursor.resync(nil, ErrReconstructionOverflow)
 		}
 		covered, overflow := c.stageStatus(cursor.position)
 		if overflow {
-			return nil, cursor.resync(nil, ErrReconstructionOverflow)
+			return nil, nil, cursor.resync(nil, ErrReconstructionOverflow)
 		}
 		if !page.More || covered {
-			return events, nil
+			return inst, events, nil
 		}
 	}
 }

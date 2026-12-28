@@ -783,6 +783,81 @@ func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
 	}
 }
 
+func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
+	// Registered first so it runs after the bridge stops, which ends every
+	// fake coordinator before the test does.
+	var fakes sync.WaitGroup
+	t.Cleanup(fakes.Wait)
+	hellos := make(chan coord.Frame, 1)
+	requests := make(chan coord.Frame, 4)
+	h := startRelayWith(t, func(h *relayHarness) {
+		h.bridge.dial = func(_ context.Context, _ string, hello coord.Frame) (*coord.Link, coord.Frame, error) {
+			hellos <- hello
+			local, remote := net.Pipe()
+			fakes.Go(func() {
+				srv := coord.NewLink(remote)
+				defer func() {
+					if err := srv.Close(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+						t.Errorf("close fake coordinator link: %v", err)
+					}
+				}()
+				for {
+					f, err := srv.Read()
+					if err != nil {
+						return
+					}
+					select {
+					case requests <- f:
+					default:
+					}
+					if err := srv.Send(coord.Frame{Type: coord.TypeResponse, ID: f.ID}); err != nil {
+						return
+					}
+				}
+			})
+			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{
+				coord.TypeListInstances, coord.OperationInstanceNodes, coord.TypeListSessions, coord.OperationSavedSessionLaunch,
+			}}
+			return coord.NewLink(local), welcome, nil
+		}
+	})
+	conn := h.dial(t, websocket.DefaultDialer, http.Header{"Authorization": {"Bearer " + h.static}})
+	select {
+	case hello := <-hellos:
+		if hello.Role != coord.RoleClient || !slices.Contains(hello.Operations, coord.OperationInstanceNodes) {
+			t.Fatalf("bridge hello = %+v, want a client asking for %s", hello, coord.OperationInstanceNodes)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge did not dial the coordinator")
+	}
+	welcome, _ := relayRead(t, conn)
+	ops, _ := welcome["operations"].([]any)
+	if !slices.Contains(ops, any(coord.OperationInstanceNodes)) {
+		t.Fatalf("bridged welcome = %v, want %s kept", welcome, coord.OperationInstanceNodes)
+	}
+	if slices.Contains(ops, any(coord.TypeListSessions)) || slices.Contains(ops, any(coord.OperationSavedSessionLaunch)) {
+		t.Fatalf("bridged welcome = %v, want saved-session operations removed", welcome)
+	}
+
+	relaySend(t, conn, `{"type":"list_sessions","id":"sessions","cwd":"/work/a","node":"n64"}`)
+	refused := relayResponse(t, conn, "sessions")
+	if e, _ := refused["error"].(map[string]any); e["code"] != coord.CodeInvalidFrame {
+		t.Fatalf("list_sessions = %v, want %s", refused, coord.CodeInvalidFrame)
+	}
+
+	// The refused listing never reached the coordinator, so this is next.
+	relaySend(t, conn, `{"type":"start_instance","id":"start","cwd":"/work/a","node":"n64","session_id":"s"}`)
+	relayResponse(t, conn, "start")
+	select {
+	case f := <-requests:
+		if f.Type != coord.TypeStartInstance || f.ID != "start" || f.CWD != "/work/a" || f.Node != "" || f.SessionID != "" {
+			t.Fatalf("coordinator received %+v, want a start without node or session", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive start_instance")
+	}
+}
+
 func TestParseBrowserFrameCommands(t *testing.T) {
 	encode := func(in map[string]any) []byte {
 		t.Helper()

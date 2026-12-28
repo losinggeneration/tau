@@ -185,7 +185,7 @@ func (b *CoordinatedBridge) serveRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	guard := b.guard(token)
 	dialCtx, cancel := context.WithTimeout(b.ctx, coordBridgeIOTimeout)
-	link, welcome, err := b.dial(dialCtx, b.socket, coord.Frame{Role: coord.RoleClient})
+	link, welcome, err := b.dial(dialCtx, b.socket, coord.Frame{Role: coord.RoleClient, Operations: []string{coord.OperationInstanceNodes}})
 	cancel()
 	if err != nil {
 		http.Error(w, "coordinator unavailable", http.StatusServiceUnavailable)
@@ -243,7 +243,7 @@ func (b *CoordinatedBridge) relay(conn *websocket.Conn, link *coord.Link, welcom
 		}
 		welcome.Operations = slices.DeleteFunc(welcome.Operations, func(op string) bool {
 			return op == coord.TypeSessionDirectory || op == coord.TypeLocateSession || op == coord.OperationSavedSessionLaunch ||
-				op == coord.TypeStartUnsafeInstance
+				op == coord.TypeListSessions || op == coord.TypeStartUnsafeInstance
 		})
 		if err := sock.send(welcome); err != nil {
 			return
