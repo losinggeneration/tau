@@ -284,7 +284,8 @@ tau --node build
 ```
 
 The daemon syncs the project to the node first, the same push as
-`tau node sync`, then starts the instance in the project's directory there.
+`tau node sync`, then starts the instance in the same directory there. From
+a subdirectory it syncs the whole project and starts in that subdirectory.
 The first message you send, and "Start a new instance" in the picker, start
 on the node. `/new` typed in a node's instance starts another instance on
 that node in the same directory, and `/instance-new <dir>` starts one in the
@@ -293,8 +294,10 @@ machine's instances, they start here.
 
 Nothing is synced when an instance on the node already works in that
 directory, or in one containing it or inside it: the new instance joins
-that working copy, and the UI says so. `--no-sync` skips the sync and uses
-the node's directory as it is. Resuming a saved session, with `--resume` or
+that working copy, and the UI says so. An instance in a sibling
+subdirectory of the project doesn't count, so the node refuses that sync
+while it runs; stop it, or pass `--no-sync`. `--no-sync` skips the sync and
+uses the node's directory as it is. Resuming a saved session, with `--resume` or
 `/resume`, never syncs; with `--node`, `--resume` lists and resumes the
 sessions saved on the node for this directory. `--continue` reads this
 machine's sessions, so it doesn't combine with `--node`.
