@@ -355,9 +355,11 @@ type PeerStart struct {
 // instance for a linked coordinator, before any project trust is saved. A
 // non-nil error refuses the start and records nothing: a *Error reaches the
 // peer as it is, any other error as unauthorized with its text. check runs
-// off the registry lock with a bounded context. Without this option a peer
-// may only resume saved sessions here, and never save project trust, and
-// this node doesn't offer start_on_node to peers.
+// off the registry lock with a bounded context. A peer's stop_instance that
+// stops an instance for a restart is checked too, as the resume of that
+// session in the instance's directory, and refused when check refuses.
+// Without this option a peer can't start or resume instances here, nor stop
+// one for a restart, and this node doesn't offer start_on_node to peers.
 func WithPeerStarts(check func(ctx context.Context, start PeerStart) error) RecoverableOption {
 	return func(co *coordinator) { co.peerStarts = check }
 }
@@ -1321,36 +1323,87 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 		}
 		co.forward(c, f, f.Command)
 	case TypeStopInstance:
-		cmd := shutdownCommand
-		w := co.workers[f.InstanceID]
-		var restart bool
-		if f.SessionID != "" && w != nil && w.link != nil {
-			if w.instance.SessionID != f.SessionID {
-				replyError(c, f, CodeConflict, "instance switched sessions; select it again")
-				return
-			}
-			var err error
-			cmd, err = json.Marshal(map[string]any{"type": "shutdown", "args": map[string]string{"expected_session_id": f.SessionID}})
-			if err != nil {
-				replyError(c, f, CodeInvalidFrame, "cannot encode shutdown target")
-				return
-			}
-			restart = true
+		if c.peer && f.SessionID != "" {
+			co.stopForPeerRestart(c, f)
+			return
 		}
-		if co.forward(c, f, cmd) {
-			w.restarting, w.restartRoute = false, ""
-			if restart {
-				w.trackRestart(c, f.ID)
-			} else if co.running != nil {
-				// A plain shutdown ends the worker even when its cleanup fails.
-				// A restart keeps the entry until the replacement registers.
-				w.stopped = true
-				co.running.remove(f.InstanceID)
-			}
-		}
+		co.stopInstance(c, f)
 	default:
 		replyError(c, f, CodeInvalidFrame, "unexpected frame type")
 	}
+}
+
+// stopInstance routes c's stop_instance to its worker. A stop that carries
+// the session ID stops the worker for a restart. It requires co.mu.
+func (co *coordinator) stopInstance(c *client, f Frame) {
+	cmd := shutdownCommand
+	w := co.workers[f.InstanceID]
+	var restart bool
+	if f.SessionID != "" && w != nil && w.link != nil {
+		if w.instance.SessionID != f.SessionID {
+			replyError(c, f, CodeConflict, "instance switched sessions; select it again")
+			return
+		}
+		var err error
+		cmd, err = json.Marshal(map[string]any{"type": "shutdown", "args": map[string]string{"expected_session_id": f.SessionID}})
+		if err != nil {
+			replyError(c, f, CodeInvalidFrame, "cannot encode shutdown target")
+			return
+		}
+		restart = true
+	}
+	if co.forward(c, f, cmd) {
+		w.restarting, w.restartRoute = false, ""
+		if restart {
+			w.trackRestart(c, f.ID)
+		} else if co.running != nil {
+			// A plain shutdown ends the worker even when its cleanup fails.
+			// A restart keeps the entry until the replacement registers.
+			w.stopped = true
+			co.running.remove(f.InstanceID)
+		}
+	}
+}
+
+// stopForPeerRestart serves a peer's stop_instance for a restart. The peer
+// resumes the session afterwards, so the instance is stopped only if the
+// peer start check would let that resume through: stopping one it can't
+// bring back would leave nothing to resume. The check runs off co.mu and
+// off the peer's read loop, with the request pending meanwhile, and asks
+// about the directory this node launched the worker in. It requires co.mu.
+func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
+	w := co.workers[f.InstanceID]
+	if w == nil || w.link == nil || w.instance.SessionID != f.SessionID {
+		// Nothing would be stopped for a restart; stopInstance answers why.
+		co.stopInstance(c, f)
+		return
+	}
+	if e := admit(c, f.ID); e != nil {
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: e})
+		return
+	}
+	ref := pendingRef{instanceID: f.InstanceID}
+	c.pending[f.ID] = ref
+	start := PeerStart{Directory: w.instance.CWD, SessionID: f.SessionID}
+	co.wg.Go(func() {
+		refusal := co.checkPeerStart(start)
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		// dropClient clears pending, so a peer that left gets no reply.
+		if c.pending[f.ID] != ref {
+			return
+		}
+		delete(c.pending, f.ID)
+		if refusal != nil {
+			replyError(c, f, refusal.Code, refusal.Message)
+			return
+		}
+		if now := co.workers[f.InstanceID]; now == nil || now.instance.CWD != start.Directory {
+			replyError(c, f, CodeNotFound, "instance not found")
+			return
+		}
+		co.stopInstance(c, f)
+	})
 }
 
 // commandRefusal says why cmd can't be routed as a command, or returns "".
@@ -1626,16 +1679,12 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 }
 
 // checkPeerStart decides, off the coordinator lock, whether a peer may
-// start an instance here at all.
+// start or resume an instance here at all. Without a check nothing is
+// started for a peer: a saved session's directory proves nothing, since an
+// agent's sandbox can write the session store.
 func (co *coordinator) checkPeerStart(start PeerStart) *Error {
 	if co.peerStarts == nil {
-		switch {
-		case start.SessionID == "":
-			return &Error{Code: CodeUnauthorized, Message: "this node doesn't start new instances for other machines"}
-		case start.Trust == TrustYes:
-			return &Error{Code: CodeUnauthorized, Message: "this node doesn't save project trust for other machines"}
-		}
-		return nil
+		return &Error{Code: CodeUnauthorized, Message: "this node doesn't start instances for other machines"}
 	}
 	ctx, cancel := context.WithTimeout(co.ctx, trustTimeout)
 	defer cancel()

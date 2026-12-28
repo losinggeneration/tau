@@ -2628,35 +2628,173 @@ func TestPeerStartWithoutACheck(t *testing.T) {
 	launches := make(chan LaunchRequest, 1)
 	ft := &fakeTrust{}
 	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
-	p := dialTrustingPeer(t, h)
-	for _, tc := range []struct {
-		f   Frame
-		msg string
-	}{
-		{Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}, "this node doesn't start new instances for other machines"},
-		{Frame{Type: TypeStartInstance, ID: "new-trusted", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes}, "this node doesn't start new instances for other machines"},
-		{
-			Frame{Type: TypeStartInstance, ID: "trusted", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString(), Trust: TrustYes},
-			"this node doesn't save project trust for other machines",
-		},
-	} {
-		wantMessage(t, p.request(tc.f), tc.f.ID, CodeUnauthorized, tc.msg)
+	const refusal = "this node doesn't start instances for other machines"
+	for _, p := range []*peerConn{dialTrustingPeer(t, h), dialPeer(t, h)} {
+		for _, f := range []Frame{
+			{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd},
+			{Type: TypeStartInstance, ID: "new-trusted", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes},
+			{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString()},
+			{Type: TypeStartInstance, ID: "resume-trusted", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString(), Trust: TrustYes},
+		} {
+			wantMessage(t, p.request(f), f.ID, CodeUnauthorized, refusal)
+		}
 	}
 	noneWithin(t, launches, "launch")
 	if checked, granted := ft.calls(); len(checked)+len(granted) != 0 {
 		t.Fatalf("refused starts checked trust for %q and granted it for %q", checked, granted)
 	}
 
+	c, _ := h.client()
+	h.start(c, "local")
+	<-launches
 	session := uuid.NewString()
-	got := p.request(Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	got := request(t, c, Frame{Type: TypeStartInstance, ID: "local-resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
 	if got.Error != nil || got.Instance == nil || got.Instance.SessionID != session {
-		t.Fatalf("resume = %+v (error %v), want a launch", got, got.Error)
+		t.Fatalf("local resume = %+v (error %v), want a launch", got, got.Error)
 	}
-	if req := <-launches; req.SessionID != session || req.Unsafe {
-		t.Fatalf("launch = %+v, want session %s in the sandbox", req, session)
+	if req := <-launches; req.SessionID != session {
+		t.Fatalf("launch = %+v, want session %s", req, session)
 	}
-	if _, granted := ft.calls(); len(granted) != 0 {
-		t.Fatalf("trust granted for %q, want none", granted)
+}
+
+// shutdownTarget returns the session a routed shutdown command expects, or
+// "" for a plain shutdown. It fails on any other frame.
+func shutdownTarget(t *testing.T, f Frame) string {
+	t.Helper()
+	var cmd struct {
+		Type string `json:"type"`
+		Args struct {
+			ExpectedSessionID string `json:"expected_session_id"`
+		} `json:"args"`
+	}
+	if f.Type != TypeCommand || json.Unmarshal(f.Command, &cmd) != nil || cmd.Type != "shutdown" {
+		t.Fatalf("worker got %+v, want a shutdown", f)
+	}
+	return cmd.Args.ExpectedSessionID
+}
+
+// wantNoCommand fails unless the worker's next frame is the reply to a
+// probe, so nothing was routed to it before.
+func wantNoCommand(t *testing.T, w *fakeWorker, inst Instance) {
+	t.Helper()
+	probe := inst
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &probe})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want only the probe reply", f)
+	}
+}
+
+func TestPeerStopForRestartAsksTheCheck(t *testing.T) {
+	sc := &startCheck{err: errors.New("not a project synced here")}
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(sc.check))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+
+	restart := Frame{Type: TypeStopInstance, ID: "refused", InstanceID: inst.ID, SessionID: inst.SessionID}
+	wantMessage(t, p.request(restart), "refused", CodeUnauthorized, "not a project synced here")
+	wantNoCommand(t, w, inst)
+	list := request(t, c, Frame{Type: TypeListInstances, ID: "list"})
+	if !slices.ContainsFunc(list.Instances, func(in Instance) bool { return in.ID == inst.ID && in.LinkState == LinkConnected }) {
+		t.Fatalf("instances after a refused restart = %+v, want %s still connected", list.Instances, inst.ID)
+	}
+	want := PeerStart{Directory: inst.CWD, SessionID: inst.SessionID}
+	if seen := sc.seen(); !slices.Equal(seen, []PeerStart{want}) {
+		t.Fatalf("check saw %+v, want %+v", seen, want)
+	}
+
+	sc.answer(nil)
+	restart.ID = "allowed"
+	p.send(restart)
+	stop := nextCommand(t, w)
+	if session := shutdownTarget(t, stop); session != inst.SessionID {
+		t.Fatalf("shutdown expects session %q, want %q", session, inst.SessionID)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := p.next(); f.ID != "allowed" || f.Error != nil {
+		t.Fatalf("allowed restart = %+v (error %v)", f, f.Error)
+	}
+	if seen := sc.seen(); !slices.Equal(seen, []PeerStart{want, want}) {
+		t.Fatalf("check saw %+v, want the restart twice", seen)
+	}
+}
+
+func TestPeerStopForRestartWithoutACheck(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}
+	wantMessage(t, dialPeer(t, h).request(restart), "restart", CodeUnauthorized, "this node doesn't start instances for other machines")
+	wantNoCommand(t, w, inst)
+}
+
+func TestStopsThatNeverAskThePeerStartCheck(t *testing.T) {
+	sc := &startCheck{err: errors.New("refused")}
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(sc.check))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	stop := nextCommand(t, w)
+	if session := shutdownTarget(t, stop); session != inst.SessionID {
+		t.Fatalf("local restart expects session %q, want %q", session, inst.SessionID)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := readFrame(t, c); f.ID != "restart" || f.Error != nil {
+		t.Fatalf("local restart = %+v (error %v)", f, f.Error)
+	}
+
+	other, ow := h.start(c, "other")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "stop", InstanceID: other.ID})
+	stop = nextCommand(t, ow)
+	if session := shutdownTarget(t, stop); session != "" {
+		t.Fatalf("plain stop expects session %q, want none", session)
+	}
+	mustSend(t, ow.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := p.next(); f.ID != "stop" || f.Error != nil {
+		t.Fatalf("peer stop = %+v (error %v)", f, f.Error)
+	}
+	if seen := sc.seen(); len(seen) != 0 {
+		t.Fatalf("check saw %+v, want nothing", seen)
+	}
+}
+
+func TestPeerStopForRestartCheckRunsOffTheLock(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(func(ctx context.Context, _ PeerStart) error {
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	p := dialPeer(t, h)
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	select {
+	case <-entered:
+	case <-time.After(testTimeout):
+		t.Fatal("check was never asked")
+	}
+
+	if list := request(t, c, Frame{Type: TypeListInstances, ID: "list"}); list.ID != "list" || list.Error != nil {
+		t.Fatalf("list while the check blocks = %+v (error %v)", list, list.Error)
+	}
+	if list := p.request(Frame{Type: TypeListInstances, ID: "peer-list"}); list.ID != "peer-list" || list.Error != nil {
+		t.Fatalf("peer list while the check blocks = %+v (error %v)", list, list.Error)
+	}
+	close(release)
+	stop := nextCommand(t, w)
+	if session := shutdownTarget(t, stop); session != inst.SessionID {
+		t.Fatalf("shutdown expects session %q, want %q", session, inst.SessionID)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := p.next(); f.ID != "restart" || f.Error != nil {
+		t.Fatalf("restart = %+v (error %v)", f, f.Error)
 	}
 }
 
