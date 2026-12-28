@@ -86,6 +86,29 @@ func TestProjectSyncerRoots(t *testing.T) {
 	assert.True(t, isConfig, "a missing policy directory is a configuration error: %v", err)
 }
 
+func TestProjectSyncerRootsFromSubdirectory(t *testing.T) {
+	requireGit(t)
+	repo := newTestRepo(t, map[string]string{"README.md": "app\n"})
+	sub := filepath.Join(repo, "sub", "dir")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	lib := filepath.Join(t.TempDir(), "lib")
+	policy := syncPolicyDir(t)
+	writeSyncConfig(t, policy, repo, "include .env\nroot "+lib+"\n")
+	writeSyncConfig(t, policy, sub, "include never\n")
+	s := &projectSyncer{policyDir: staticPolicyDir(policy), targetDir: func(_ coord.Peer, dir string) string { return "/node" + dir }}
+	repoRoot := nodesync.Root{Dir: repo, Target: "/node" + repo, Include: []string{".env"}}
+
+	for _, dir := range []string{sub, repo} {
+		roots, err := s.roots(coord.SyncRequest{Peer: coord.Peer{Name: "build"}, Action: coord.SyncPush, Directory: dir})
+		require.NoError(t, err)
+		assert.Equal(t, []nodesync.Root{repoRoot, {Dir: lib, Target: "/node" + lib}}, roots, "push from %s", dir)
+
+		roots, err = s.roots(coord.SyncRequest{Peer: coord.Peer{Name: "build"}, Action: coord.SyncFetch, Directory: dir})
+		require.NoError(t, err)
+		assert.Equal(t, []nodesync.Root{repoRoot}, roots, "fetch from %s", dir)
+	}
+}
+
 func TestSyncError(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -199,7 +222,43 @@ func TestInstanceUsing(t *testing.T) {
 		{name: "another node's instance doesn't hide this one", dir: mirror, instances: []coord.Instance{{ID: "i14", CWD: mirror, Node: "n64"}, {ID: "i15", CWD: mirror}}, want: "instance i15 is running in " + mirror},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := instanceUsing(tc.instances, tc.dir, home)
+			err := instanceUsing(tc.instances, tc.dir, home, filepath.Join(base, "policy"), filepath.Join(base, "state"))
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestInstanceUsingExtraRoots(t *testing.T) {
+	r, base, lib, _ := testNodeRunner(t)
+	home := filepath.Join(base, "home")
+	app, other, broken := filepath.Join(base, "app"), filepath.Join(base, "other"), filepath.Join(base, "broken")
+	for _, dir := range []string{app, other, broken} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	require.NoError(t, writeGrants(r.policyDir, app, []string{lib}))
+	require.NoError(t, os.WriteFile(grantsPath(r.policyDir, broken), []byte("not a list of roots\n"), 0o600))
+
+	for _, tc := range []struct {
+		name      string
+		instances []coord.Instance
+		dir       string
+		want      string
+	}{
+		{
+			name: "push of the extra root", dir: lib, instances: []coord.Instance{{ID: "i1", Name: "fixer", CWD: app}},
+			want: "instance fixer in " + app + " uses " + lib + " as an extra root; stop it before syncing",
+		},
+		{name: "push of an unrelated directory", dir: other, instances: []coord.Instance{{ID: "i2", CWD: app}}},
+		{name: "exited", dir: lib, instances: []coord.Instance{{ID: "i3", CWD: app, LinkState: coord.LinkExited}}},
+		{name: "on another node", dir: lib, instances: []coord.Instance{{ID: "i4", CWD: app, Node: "n64"}}},
+		{name: "grants unreadable", dir: other, instances: []coord.Instance{{ID: "i5", CWD: broken}}, want: errInstancesUnchecked.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := instanceUsing(tc.instances, tc.dir, home, r.policyDir, r.stateDir)
 			if tc.want == "" {
 				require.NoError(t, err)
 				return
@@ -210,7 +269,8 @@ func TestInstanceUsing(t *testing.T) {
 }
 
 func TestMirrorInUseFailsClosed(t *testing.T) {
-	err := mirrorInUse(filepath.Join(t.TempDir(), "missing.sock"))(t.Context(), "/work/app")
+	dir := t.TempDir()
+	err := mirrorInUse(filepath.Join(dir, "missing.sock"), filepath.Join(dir, "policy"), filepath.Join(dir, "state"))(t.Context(), "/work/app")
 	require.ErrorIs(t, err, errInstancesUnchecked)
 }
 

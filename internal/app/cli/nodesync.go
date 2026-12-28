@@ -138,9 +138,12 @@ func finishedRootsError(err error, node string, reports []nodesync.RootReport) e
 }
 
 // roots returns the project, then for a push each of its extra roots, with
-// their included paths. An extra root's own configuration supplies its
-// included paths; its root lines aren't followed. A fetch reads only the
-// project's configuration, so a broken one for an extra root can't block it.
+// their included paths. The project is the top of the work tree that holds
+// the requested directory, as `tau node sync` resolves it, so a start from a
+// subdirectory syncs the whole project. An extra root's own configuration
+// supplies its included paths; its root lines aren't followed. A fetch reads
+// only the project's configuration, so a broken one for an extra root can't
+// block it.
 func (s *projectSyncer) roots(req coord.SyncRequest) ([]nodesync.Root, error) {
 	policyDir, err := s.policyDir()
 	if err != nil {
@@ -150,11 +153,16 @@ func (s *projectSyncer) roots(req coord.SyncRequest) ([]nodesync.Root, error) {
 	if err != nil {
 		return nil, &syncConfigError{err: fmt.Errorf("resolve home directory: %w", err)}
 	}
-	cfg, err := readSyncConfig(policyDir, req.Directory, home)
+	tree, err := projectRoot(req.Directory, home)
+	if err != nil {
+		return nil, fmt.Errorf("find the project of %s: %w", req.Directory, err)
+	}
+	project := tree.root
+	cfg, err := readSyncConfig(policyDir, project, home)
 	if err != nil {
 		return nil, &syncConfigError{err: err}
 	}
-	roots := []nodesync.Root{{Dir: req.Directory, Target: s.targetDir(req.Peer, req.Directory), Include: cfg.Include}}
+	roots := []nodesync.Root{{Dir: project, Target: s.targetDir(req.Peer, project), Include: cfg.Include}}
 	if req.Action == coord.SyncFetch {
 		return roots, nil
 	}
@@ -230,7 +238,7 @@ func runNodeMirror(ctx context.Context, cmd *cli.Command) error {
 	}
 	srv := &nodesync.Server{
 		StateDir: stateDir,
-		InUse:    mirrorInUse(server.SocketPath()),
+		InUse:    mirrorInUse(server.SocketPath(), policyDir, stateDir),
 		Grant: func(_ context.Context, project string, roots []string) error {
 			return writeGrants(policyDir, project, roots)
 		},
@@ -258,9 +266,10 @@ func mirrorStateDir() (string, error) {
 }
 
 // mirrorInUse returns the check that refuses a sync into a directory that a
-// running instance on this machine uses. It fails closed when the
+// running instance on this machine uses, as its project or as an extra root
+// granted in policyDir to a mirror under stateDir. It fails closed when the
 // coordinator at socket can't say which instances are running.
-func mirrorInUse(socket string) func(ctx context.Context, dir string) error {
+func mirrorInUse(socket, policyDir, stateDir string) func(ctx context.Context, dir string) error {
 	return func(ctx context.Context, dir string) (err error) {
 		ctx, cancel := context.WithTimeout(ctx, nodeStatusTimeout)
 		defer cancel()
@@ -281,13 +290,15 @@ func mirrorInUse(socket string) func(ctx context.Context, dir string) error {
 		if err != nil {
 			return fmt.Errorf("%w: resolve home directory: %w", errInstancesUnchecked, err)
 		}
-		return instanceUsing(instances, dir, home)
+		return instanceUsing(instances, dir, home, policyDir, stateDir)
 	}
 }
 
 // instanceUsing returns an error naming the first instance on this machine
-// that hasn't exited whose project contains dir or lies inside it.
-func instanceUsing(instances []coord.Instance, dir, home string) error {
+// that hasn't exited whose project, or an extra root granted to its project
+// in policyDir that is still a mirror under stateDir, contains dir or lies
+// inside it.
+func instanceUsing(instances []coord.Instance, dir, home, policyDir, stateDir string) error {
 	for _, inst := range instances {
 		// An instance on another node uses that machine's copy of the path.
 		if inst.LinkState == coord.LinkExited || inst.Node != "" {
@@ -315,6 +326,15 @@ func instanceUsing(instances []coord.Instance, dir, home string) error {
 		}
 		if within(root, dir) || within(dir, root) {
 			return fmt.Errorf("instance %s is running in %s; stop it before syncing", name, tree.root)
+		}
+		extras, err := grantedRoots(policyDir, stateDir, root)
+		if err != nil {
+			return fmt.Errorf("%w: the extra roots of instance %s: %w", errInstancesUnchecked, name, err)
+		}
+		for _, extra := range extras {
+			if within(extra, dir) || within(dir, extra) {
+				return fmt.Errorf("instance %s in %s uses %s as an extra root; stop it before syncing", name, tree.root, extra)
+			}
 		}
 	}
 	return nil
