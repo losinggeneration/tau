@@ -301,15 +301,17 @@ func (b *CoordinatedBridge) relay(conn *websocket.Conn, link *coord.Link, welcom
 // token, client and worker identities are dropped by decoding. RequestID is
 // a correlation identifier the coordinator validates; it grants nothing.
 type browserFrame struct {
-	Type       string          `json:"type"`
-	ID         string          `json:"id"`
-	RequestID  string          `json:"request_id"`
-	InstanceID string          `json:"instance_id"`
-	CWD        string          `json:"cwd"`
-	Command    json.RawMessage `json:"command"`
-	Node       string          `json:"node"`
-	Action     string          `json:"action"`
-	Capture    string          `json:"capture"`
+	Type       string            `json:"type"`
+	ID         string            `json:"id"`
+	RequestID  string            `json:"request_id"`
+	InstanceID string            `json:"instance_id"`
+	CWD        string            `json:"cwd"`
+	Command    json.RawMessage   `json:"command"`
+	Node       string            `json:"node"`
+	Action     string            `json:"action"`
+	Capture    string            `json:"capture"`
+	Run        *coord.CommandRun `json:"run"`
+	Acked      int               `json:"acked"`
 }
 
 // parseBrowserFrame turns one browser message into a client operation. On
@@ -328,12 +330,16 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {
 	case coord.TypeListInstances, coord.TypeListNodes, coord.TypeSyncProject, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
-		coord.TypeDetach, coord.TypeCommand, coord.TypeStopInstance:
+		coord.TypeDetach, coord.TypeCommand, coord.TypeStopInstance, coord.TypeRunCommand, coord.TypeCancelCommand, coord.TypeCommandAck:
 	default:
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "unsupported client operation"}
 	}
 	if len(in.CWD) > maxBrowserTextBytes {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "cwd exceeds limit"}
+	}
+	switch in.Type {
+	case coord.TypeRunCommand, coord.TypeCancelCommand, coord.TypeCommandAck:
+		return parseCommandFrame(in)
 	}
 	f.CWD, f.Command = in.CWD, in.Command
 	if in.Type == coord.TypeSyncProject {
@@ -345,6 +351,52 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 		f.Node, f.Action, f.Capture = in.Node, in.Action, in.Capture
 	}
 	return f, nil
+}
+
+// parseCommandFrame builds a run_command, cancel_command or command_ack
+// frame. Like a malformed sync_project, a frame the coordinator would reject
+// costs the browser its whole connection, so it is refused here.
+func parseCommandFrame(in browserFrame) (coord.Frame, *coord.Error) {
+	refuse := func(msg string) (coord.Frame, *coord.Error) {
+		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: msg}
+	}
+	f := coord.Frame{Type: in.Type, ID: in.ID}
+	switch in.Type {
+	case coord.TypeRunCommand:
+		if msg := commandRunProblem(in.Run); msg != "" {
+			return refuse(msg)
+		}
+		f.Node, f.CWD, f.Run = in.Node, in.CWD, in.Run
+	case coord.TypeCommandAck:
+		if in.Acked < 0 || in.Acked > coord.CommandWindow {
+			return refuse(fmt.Sprintf("acked must be between 0 and %d", coord.CommandWindow))
+		}
+		f.Acked = in.Acked
+	}
+	return f, nil
+}
+
+// commandRunProblem describes why the coordinator would reject run, or
+// returns the empty string.
+func commandRunProblem(run *coord.CommandRun) string {
+	switch {
+	case run == nil:
+		return "run_command requires run"
+	case strings.TrimSpace(run.Command) == "":
+		return "command is empty"
+	case len(run.Command) > coord.MaxCommandBytes:
+		return fmt.Sprintf("command exceeds %d bytes", coord.MaxCommandBytes)
+	case len(run.Results) > coord.MaxCommandResults:
+		return fmt.Sprintf("more than %d result files", coord.MaxCommandResults)
+	case run.TimeoutMS < 0:
+		return "timeout_ms must not be negative"
+	}
+	for _, path := range run.Results {
+		if !coord.ValidResultPath(path) {
+			return fmt.Sprintf("result path %.80q must be a clean relative path outside .git", path)
+		}
+	}
+	return ""
 }
 
 // relaySocket serializes data writes; gorilla allows control frames and

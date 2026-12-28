@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -779,6 +780,181 @@ func TestCoordinatedBridgeRelaysSyncProject(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("coordinator did not receive list_instances")
+	}
+}
+
+func TestParseBrowserFrameCommands(t *testing.T) {
+	encode := func(in map[string]any) []byte {
+		t.Helper()
+		data, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	// Fields outside each operation's allowlist, which must never travel.
+	outside := map[string]any{
+		"role": "worker", "token": "t", "session_id": "s", "name": "n", "instance_id": "inst",
+		"action": "push", "capture": "c", "client_id": "other", "command": map[string]any{"type": "x"},
+	}
+	for name, tc := range map[string]struct {
+		in   map[string]any
+		want coord.Frame
+	}{
+		"run": {
+			in: map[string]any{"type": coord.TypeRunCommand, "id": "r1", "node": "n64", "cwd": "/work/a", "acked": 3, "run": map[string]any{
+				"command": "make test", "timeout_ms": 1500, "results": []string{"out/report.txt"}, "no_sync": true, "merge": true, "extra": "dropped",
+			}},
+			want: coord.Frame{Type: coord.TypeRunCommand, ID: "r1", Node: "n64", CWD: "/work/a", Run: &coord.CommandRun{
+				Command: "make test", TimeoutMS: 1500, Results: []string{"out/report.txt"}, NoSync: true, Merge: true,
+			}},
+		},
+		"cancel": {
+			in:   map[string]any{"type": coord.TypeCancelCommand, "id": "r1", "node": "n64", "cwd": "/work/a", "acked": 2, "run": map[string]any{"command": "x"}},
+			want: coord.Frame{Type: coord.TypeCancelCommand, ID: "r1"},
+		},
+		"ack": {
+			in:   map[string]any{"type": coord.TypeCommandAck, "id": "r1", "acked": coord.CommandWindow, "node": "n64", "cwd": "/work/a", "run": map[string]any{"command": "x"}},
+			want: coord.Frame{Type: coord.TypeCommandAck, ID: "r1", Acked: coord.CommandWindow},
+		},
+		"zero ack": {
+			in:   map[string]any{"type": coord.TypeCommandAck, "id": "r1"},
+			want: coord.Frame{Type: coord.TypeCommandAck, ID: "r1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range outside {
+				tc.in[k] = v
+			}
+			f, rejection := parseBrowserFrame(encode(tc.in))
+			if rejection != nil {
+				t.Fatalf("rejected: %v", rejection)
+			}
+			if !reflect.DeepEqual(f, tc.want) {
+				t.Fatalf("frame = %+v, want %+v", f, tc.want)
+			}
+		})
+	}
+
+	run := func(fields map[string]any) map[string]any {
+		return map[string]any{"type": coord.TypeRunCommand, "id": "r", "node": "n64", "cwd": "/work/a", "run": fields}
+	}
+	for name, tc := range map[string]struct {
+		in   map[string]any
+		want string
+	}{
+		"missing run":      {map[string]any{"type": coord.TypeRunCommand, "id": "r", "node": "n64", "cwd": "/work/a"}, "requires run"},
+		"empty command":    {run(map[string]any{"command": ""}), "command is empty"},
+		"blank command":    {run(map[string]any{"command": " \n\t"}), "command is empty"},
+		"long command":     {run(map[string]any{"command": strings.Repeat("x", coord.MaxCommandBytes+1)}), "command exceeds"},
+		"too many results": {run(map[string]any{"command": "true", "results": slices.Repeat([]string{"out/a"}, coord.MaxCommandResults+1)}), "result files"},
+		"parent result":    {run(map[string]any{"command": "true", "results": []string{"../secret"}}), "result path"},
+		"absolute result":  {run(map[string]any{"command": "true", "results": []string{"/etc/passwd"}}), "result path"},
+		"git result":       {run(map[string]any{"command": "true", "results": []string{".git/config"}}), "result path"},
+		"negative timeout": {run(map[string]any{"command": "true", "timeout_ms": -1}), "timeout_ms"},
+		"negative ack":     {map[string]any{"type": coord.TypeCommandAck, "id": "r", "acked": -1}, "acked"},
+		"large ack":        {map[string]any{"type": coord.TypeCommandAck, "id": "r", "acked": coord.CommandWindow + 1}, "acked"},
+		"long cwd":         {map[string]any{"type": coord.TypeRunCommand, "id": "r", "cwd": "/" + strings.Repeat("x", maxBrowserTextBytes), "run": map[string]any{"command": "true"}}, "cwd exceeds"},
+		"long node":        {map[string]any{"type": coord.TypeRunCommand, "id": "r", "node": strings.Repeat("n", maxBrowserIDBytes+1), "run": map[string]any{"command": "true"}}, "identifier exceeds"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, rejection := parseBrowserFrame(encode(tc.in))
+			if rejection == nil || rejection.Code != coord.CodeInvalidFrame || !strings.Contains(rejection.Message, tc.want) {
+				t.Fatalf("rejection = %v, want %s mentioning %q", rejection, coord.CodeInvalidFrame, tc.want)
+			}
+			if name != "long node" && f.ID != "r" {
+				t.Fatalf("rejection echoes id %q, want r", f.ID)
+			}
+		})
+	}
+}
+
+func TestCoordinatedBridgeRelaysRunCommand(t *testing.T) {
+	// Registered first so it runs after the bridge stops, which ends every
+	// fake coordinator before the test does.
+	var fakes sync.WaitGroup
+	t.Cleanup(fakes.Wait)
+	requests := make(chan coord.Frame, 4)
+	h := startRelayWith(t, func(h *relayHarness) {
+		h.bridge.dial = func(context.Context, string, coord.Frame) (*coord.Link, coord.Frame, error) {
+			local, remote := net.Pipe()
+			fakes.Go(func() {
+				srv := coord.NewLink(remote)
+				defer func() {
+					if err := srv.Close(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+						t.Errorf("close fake coordinator link: %v", err)
+					}
+				}()
+				for {
+					f, err := srv.Read()
+					if err != nil {
+						return
+					}
+					select {
+					case requests <- f:
+					default:
+					}
+					var reply coord.Frame
+					switch f.Type {
+					case coord.TypeRunCommand:
+						reply = coord.Frame{Type: coord.TypeCommandUpdate, ID: f.ID, Update: &coord.CommandUpdate{Stage: coord.CommandRunning, Stdout: []byte("hi\n")}}
+					case coord.TypeCommandAck:
+						reply = coord.Frame{Type: coord.TypeResponse, ID: f.ID, Outcome: &coord.CommandOutcome{ExitCode: 3, DurationMS: 7}}
+					default:
+						continue
+					}
+					if err := srv.Send(reply); err != nil {
+						return
+					}
+				}
+			})
+			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{coord.TypeListNodes, coord.TypeRunCommand}}
+			return coord.NewLink(local), welcome, nil
+		}
+	})
+	conn := h.dial(t, websocket.DefaultDialer, http.Header{"Authorization": {"Bearer " + h.static}})
+	welcome, _ := relayRead(t, conn)
+	if ops, _ := welcome["operations"].([]any); !slices.Contains(ops, any(coord.TypeRunCommand)) {
+		t.Fatalf("bridged welcome = %v, want %s advertised", welcome, coord.TypeRunCommand)
+	}
+	received := func() coord.Frame {
+		t.Helper()
+		select {
+		case f := <-requests:
+			return f
+		case <-time.After(2 * time.Second):
+			t.Fatal("coordinator received nothing")
+			return coord.Frame{}
+		}
+	}
+
+	relaySend(t, conn, `{"type":"run_command","id":"run","node":"n64","cwd":"/work/a","role":"worker","token":"t","run":{"command":"make test","timeout_ms":5000,"results":["out/report.txt"],"merge":true}}`)
+	update, raw := relayRead(t, conn)
+	if update["type"] != coord.TypeCommandUpdate || update["id"] != "run" || !strings.Contains(raw, `"stdout":"aGkK"`) || !strings.Contains(raw, `"stage":"running"`) {
+		t.Fatalf("browser received %s, want the command update", raw)
+	}
+	f := received()
+	wantRun := &coord.CommandRun{Command: "make test", TimeoutMS: 5000, Results: []string{"out/report.txt"}, Merge: true}
+	if f.Type != coord.TypeRunCommand || f.ID != "run" || f.Node != "n64" || f.CWD != "/work/a" || !reflect.DeepEqual(f.Run, wantRun) || f.Role != "" || f.Token != "" {
+		t.Fatalf("coordinator received %+v", f)
+	}
+
+	relaySend(t, conn, `{"type":"command_ack","id":"run","acked":1}`)
+	resp := relayResponse(t, conn, "run")
+	if outcome, _ := resp["outcome"].(map[string]any); resp["error"] != nil || outcome["exit_code"] != float64(3) || outcome["duration_ms"] != float64(7) {
+		t.Fatalf("run_command response = %v", resp)
+	}
+	if f := received(); f.Type != coord.TypeCommandAck || f.ID != "run" || f.Acked != 1 {
+		t.Fatalf("coordinator received %+v, want one acknowledgment", f)
+	}
+
+	relaySend(t, conn, `{"type":"command_ack","id":"bad","acked":99}`)
+	if refused, _ := relayResponse(t, conn, "bad")["error"].(map[string]any); refused["code"] != coord.CodeInvalidFrame {
+		t.Fatalf("oversized acknowledgment = %v, want %s", refused, coord.CodeInvalidFrame)
+	}
+	relaySend(t, conn, `{"type":"list_nodes","id":"after"}`)
+	if f := received(); f.Type != coord.TypeListNodes || f.ID != "after" {
+		t.Fatalf("coordinator received %+v after the refused acknowledgment", f)
 	}
 }
 

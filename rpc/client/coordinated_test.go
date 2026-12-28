@@ -1565,3 +1565,506 @@ func TestStartUnsafeInstance(t *testing.T) {
 		t.Fatalf("StartInstance(Unsafe) on an old coordinator = %v, want an unsupported error", err)
 	}
 }
+
+// commandCoordinator connects a client to a fake coordinator that offers
+// run_command and passes every frame it receives to the returned channel.
+func commandCoordinator(t *testing.T) (*CoordinatedClient, *coord.Link, <-chan coord.Frame) {
+	t.Helper()
+	c, srv, _ := pipeCoordinator(t, coord.TypeListInstances, coord.TypeRunCommand)
+	received := make(chan coord.Frame, 64)
+	stop := t.Context()
+	go func() {
+		defer close(received)
+		for {
+			f, err := srv.Read()
+			if err != nil {
+				return
+			}
+			select {
+			case received <- f:
+			case <-stop.Done():
+				return
+			}
+		}
+	}()
+	return c, srv, received
+}
+
+func nextFrame(t *testing.T, received <-chan coord.Frame) coord.Frame {
+	t.Helper()
+	select {
+	case f, ok := <-received:
+		if !ok {
+			t.Fatal("coordinator link closed")
+		}
+		return f
+	case <-time.After(time.Second):
+		t.Fatal("coordinator received nothing")
+	}
+	return coord.Frame{}
+}
+
+func expectFrame(t *testing.T, received <-chan coord.Frame, frameType, id string) coord.Frame {
+	t.Helper()
+	f := nextFrame(t, received)
+	if f.Type != frameType || f.ID != id {
+		t.Fatalf("coordinator received %+v, want %s for %s", f, frameType, id)
+	}
+	return f
+}
+
+func expectAck(t *testing.T, received <-chan coord.Frame, id string) {
+	t.Helper()
+	if f := expectFrame(t, received, coord.TypeCommandAck, id); f.Acked != 1 {
+		t.Fatalf("acknowledgment = %+v, want acked 1", f)
+	}
+}
+
+func noFrame(t *testing.T, received <-chan coord.Frame, wait time.Duration) {
+	t.Helper()
+	select {
+	case f := <-received:
+		t.Fatalf("coordinator received %+v, want nothing", f)
+	case <-time.After(wait):
+	}
+}
+
+type commandResult struct {
+	outcome coord.CommandOutcome
+	err     error
+}
+
+func startRun(ctx context.Context, c *CoordinatedClient, req CommandRequest, h CommandHandler) <-chan commandResult {
+	done := make(chan commandResult, 1)
+	go func() {
+		outcome, err := c.RunCommand(ctx, req, h)
+		done <- commandResult{outcome, err}
+	}()
+	return done
+}
+
+func waitRun(t *testing.T, done <-chan commandResult) commandResult {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunCommand did not return")
+		return commandResult{}
+	}
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not called")
+	}
+}
+
+func commandUpdate(id string, u coord.CommandUpdate) coord.Frame {
+	return coord.Frame{Type: coord.TypeCommandUpdate, ID: id, Update: &u}
+}
+
+func outcomeReply(id string, outcome coord.CommandOutcome) coord.Frame {
+	return coord.Frame{Type: coord.TypeResponse, ID: id, Outcome: &outcome}
+}
+
+// runFrame returns the ID of the run_command the coordinator receives next.
+func runFrame(t *testing.T, received <-chan coord.Frame) string {
+	t.Helper()
+	f := nextFrame(t, received)
+	if f.Type != coord.TypeRunCommand {
+		t.Fatalf("coordinator received %+v, want run_command", f)
+	}
+	return f.ID
+}
+
+func testCommand() CommandRequest {
+	return CommandRequest{Node: "n64", Directory: "/work/a", Command: "make test"}
+}
+
+func commandCount(c *CoordinatedClient) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.commands)
+}
+
+func TestRunCommandRequest(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	if !c.CanRunCommands() {
+		t.Fatalf("CanRunCommands = false with operations %q", c.welcome.Operations)
+	}
+	seen := make(map[string]bool)
+	for _, tc := range []struct {
+		timeout time.Duration
+		want    int64
+	}{
+		{0, 0},
+		{time.Nanosecond, 1},
+		{1500 * time.Microsecond, 2},
+		{3 * time.Second, 3000},
+	} {
+		req := CommandRequest{Node: "n64", Directory: "/work/a", Command: "go test ./...", Timeout: tc.timeout, Results: []string{"out/report.txt", "cover.out"}, NoSync: true, Merge: true}
+		done := startRun(testContext(t), c, req, CommandHandler{})
+		f := nextFrame(t, received)
+		want := &coord.CommandRun{Command: "go test ./...", TimeoutMS: tc.want, Results: []string{"out/report.txt", "cover.out"}, NoSync: true, Merge: true}
+		if f.Type != coord.TypeRunCommand || f.Node != "n64" || f.CWD != "/work/a" || !reflect.DeepEqual(f.Run, want) {
+			t.Fatalf("timeout %s: coordinator received %+v with run %+v, want %+v", tc.timeout, f, f.Run, want)
+		}
+		if !coord.ValidRequestID(f.ID) || seen[f.ID] {
+			t.Fatalf("request id %q is not a fresh UUID", f.ID)
+		}
+		seen[f.ID] = true
+		sendFrames(t, srv, outcomeReply(f.ID, coord.CommandOutcome{DurationMS: 5}))
+		if r := waitRun(t, done); r.err != nil || r.outcome.DurationMS != 5 {
+			t.Fatalf("RunCommand = %+v, %v", r.outcome, r.err)
+		}
+	}
+}
+
+func TestRunCommandRefusesBadRequests(t *testing.T) {
+	c, _, received := commandCoordinator(t)
+	for name, tc := range map[string]struct {
+		edit func(*CommandRequest)
+		want string
+	}{
+		"no node":            {func(r *CommandRequest) { r.Node = "" }, "node required"},
+		"long node":          {func(r *CommandRequest) { r.Node = strings.Repeat("n", maxFrameIDBytes+1) }, "node name exceeds"},
+		"no directory":       {func(r *CommandRequest) { r.Directory = "" }, "directory"},
+		"relative directory": {func(r *CommandRequest) { r.Directory = "work/a" }, "directory"},
+		"unclean directory":  {func(r *CommandRequest) { r.Directory = "/work/../a" }, "directory"},
+		"trailing slash":     {func(r *CommandRequest) { r.Directory = "/work/a/" }, "directory"},
+		"long directory":     {func(r *CommandRequest) { r.Directory = "/" + strings.Repeat("d", maxFrameTextBytes) }, "directory"},
+		"empty command":      {func(r *CommandRequest) { r.Command = "" }, "command required"},
+		"blank command":      {func(r *CommandRequest) { r.Command = " \t\n" }, "command required"},
+		"long command":       {func(r *CommandRequest) { r.Command = strings.Repeat("x", coord.MaxCommandBytes+1) }, "command exceeds"},
+		"too many results": {func(r *CommandRequest) {
+			for range coord.MaxCommandResults + 1 {
+				r.Results = append(r.Results, "out/a")
+			}
+		}, "result"},
+		"parent result":    {func(r *CommandRequest) { r.Results = []string{"../secret"} }, "result"},
+		"absolute result":  {func(r *CommandRequest) { r.Results = []string{"/etc/passwd"} }, "result"},
+		"git result":       {func(r *CommandRequest) { r.Results = []string{".git/config"} }, "result"},
+		"negative timeout": {func(r *CommandRequest) { r.Timeout = -time.Second }, "negative timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := testCommand()
+			tc.edit(&req)
+			_, err := c.RunCommand(testContext(t), req, CommandHandler{})
+			if !errors.Is(err, coord.ErrInvalidFrame) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("RunCommand = %v, want an invalid frame error naming the %s", err, tc.want)
+			}
+		})
+	}
+	noFrame(t, received, 50*time.Millisecond)
+
+	// A nil link panics if RunCommand tries to send.
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.TypeListInstances, coord.TypeSyncProject}}}
+	if old.CanRunCommands() {
+		t.Fatal("CanRunCommands = true without run_command advertised")
+	}
+	_, err := old.RunCommand(testContext(t), testCommand(), CommandHandler{})
+	if err == nil || !strings.Contains(err.Error(), "does not support running commands") || errors.Is(err, coord.ErrInvalidFrame) {
+		t.Fatalf("RunCommand on an old coordinator = %v, want an unsupported error", err)
+	}
+}
+
+func TestRunCommandDeliversUpdatesInOrder(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	var calls []string
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := CommandHandler{
+		Stage: func(stage string, ahead int) {
+			calls = append(calls, fmt.Sprintf("stage %s %d", stage, ahead))
+			if len(calls) == 1 {
+				close(entered)
+				<-release
+			}
+		},
+		Stdout: func(data []byte) { calls = append(calls, "stdout "+string(data)) },
+		Stderr: func(data []byte) { calls = append(calls, "stderr "+string(data)) },
+		File: func(path string, data []byte) error {
+			calls = append(calls, fmt.Sprintf("file %s %q", path, data))
+			return nil
+		},
+	}
+	done := startRun(testContext(t), c, testCommand(), h)
+	id := runFrame(t, received)
+
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stage: coord.CommandQueued, Ahead: 2}))
+	waitSignal(t, entered)
+	noFrame(t, received, 50*time.Millisecond)
+	close(release)
+	expectAck(t, received, id)
+
+	updates := []coord.CommandUpdate{
+		{Stage: coord.CommandSyncing},
+		{Stage: coord.CommandRunning},
+		{Stdout: []byte("hello\n")},
+		{Stderr: []byte("warn\n")},
+		{File: "out/a.txt", Data: []byte("part1")},
+		{File: "out/a.txt", Data: []byte("part2")},
+		{File: "out/empty.txt"},
+	}
+	for _, u := range updates {
+		sendFrames(t, srv, commandUpdate(id, u))
+	}
+	for range updates {
+		expectAck(t, received, id)
+	}
+	want := coord.CommandOutcome{DurationMS: 42, Files: []coord.CommandFile{{Path: "out/a.txt", Size: 10}, {Path: "out/empty.txt"}}}
+	sendFrames(t, srv, outcomeReply(id, want))
+	r := waitRun(t, done)
+	if r.err != nil || !reflect.DeepEqual(r.outcome, want) {
+		t.Fatalf("RunCommand = %+v, %v; want %+v", r.outcome, r.err, want)
+	}
+	wantCalls := []string{
+		"stage queued 2", "stage syncing 0", "stage running 0", "stdout hello\n", "stderr warn\n",
+		`file out/a.txt "part1"`, `file out/a.txt "part2"`, `file out/empty.txt ""`,
+	}
+	if !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("handler calls = %q, want %q", calls, wantCalls)
+	}
+	noFrame(t, received, 20*time.Millisecond)
+}
+
+func TestRunCommandErrorResponse(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	done := startRun(testContext(t), c, testCommand(), CommandHandler{})
+	id := runFrame(t, received)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: id, Error: &coord.Error{Code: coord.CodeUnauthorized, Message: "agent commands are off"}})
+	r := waitRun(t, done)
+	if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != coord.CodeUnauthorized {
+		t.Fatalf("RunCommand error = %v, want %s", r.err, coord.CodeUnauthorized)
+	}
+
+	done = startRun(testContext(t), c, testCommand(), CommandHandler{})
+	id = runFrame(t, received)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: id})
+	if r := waitRun(t, done); !errors.Is(r.err, coord.ErrInvalidFrame) {
+		t.Fatalf("response without an outcome = %v, want an invalid reply", r.err)
+	}
+}
+
+func TestRunCommandCancelContext(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout []string
+	done := startRun(ctx, c, testCommand(), CommandHandler{Stdout: func(data []byte) { stdout = append(stdout, string(data)) }})
+	id := runFrame(t, received)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stage: coord.CommandRunning}))
+	expectAck(t, received, id)
+
+	cancel()
+	expectFrame(t, received, coord.TypeCancelCommand, id)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stdout: []byte("late\n")}))
+	expectAck(t, received, id)
+	want := coord.CommandOutcome{ExitCode: -1, DurationMS: 9, Interrupted: coord.InterruptCancelled}
+	sendFrames(t, srv, outcomeReply(id, want))
+	r := waitRun(t, done)
+	if r.err != nil || !reflect.DeepEqual(r.outcome, want) {
+		t.Fatalf("RunCommand = %+v, %v; want %+v", r.outcome, r.err, want)
+	}
+	if !reflect.DeepEqual(stdout, []string{"late\n"}) {
+		t.Fatalf("stdout = %q, want the update sent after cancelling", stdout)
+	}
+	noFrame(t, received, 50*time.Millisecond)
+}
+
+func TestRunCommandCancelWithoutAnswer(t *testing.T) {
+	old := commandCancelWait
+	commandCancelWait = 50 * time.Millisecond
+	t.Cleanup(func() { commandCancelWait = old })
+	c, _, received := commandCoordinator(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := startRun(ctx, c, testCommand(), CommandHandler{})
+	id := runFrame(t, received)
+	cancel()
+	expectFrame(t, received, coord.TypeCancelCommand, id)
+	r := waitRun(t, done)
+	if uerr, ok := errors.AsType[*OutcomeUnknownError](r.err); !ok || uerr.Op != coord.TypeRunCommand || !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("RunCommand = %v, want an unknown outcome caused by cancellation", r.err)
+	}
+}
+
+func TestRunCommandFileHandlerFailure(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	errDisk := errors.New("disk full")
+	var (
+		files  int
+		stdout []string
+	)
+	h := CommandHandler{
+		Stdout: func(data []byte) { stdout = append(stdout, string(data)) },
+		File: func(string, []byte) error {
+			files++
+			return errDisk
+		},
+	}
+	done := startRun(testContext(t), c, testCommand(), h)
+	id := runFrame(t, received)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{File: "out/a.txt", Data: []byte("part1")}))
+	expectFrame(t, received, coord.TypeCancelCommand, id)
+	expectAck(t, received, id)
+
+	sendFrames(t, srv,
+		commandUpdate(id, coord.CommandUpdate{File: "out/a.txt", Data: []byte("part2")}),
+		commandUpdate(id, coord.CommandUpdate{Stdout: []byte("more\n")}))
+	expectAck(t, received, id)
+	expectAck(t, received, id)
+	want := coord.CommandOutcome{ExitCode: -1, DurationMS: 3, Interrupted: coord.InterruptCancelled}
+	sendFrames(t, srv, outcomeReply(id, want))
+	r := waitRun(t, done)
+	if !errors.Is(r.err, errDisk) || !reflect.DeepEqual(r.outcome, want) {
+		t.Fatalf("RunCommand = %+v, %v; want %+v with the handler's error", r.outcome, r.err, want)
+	}
+	if files != 1 || !reflect.DeepEqual(stdout, []string{"more\n"}) {
+		t.Fatalf("File called %d times, stdout %q; want one call and the later output", files, stdout)
+	}
+	noFrame(t, received, 50*time.Millisecond)
+}
+
+func TestRunCommandConnectionLost(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	var stdout []string
+	done := startRun(testContext(t), c, testCommand(), CommandHandler{Stdout: func(data []byte) { stdout = append(stdout, string(data)) }})
+	id := runFrame(t, received)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stdout: []byte("partial\n")}))
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close server: %v", err)
+	}
+	r := waitRun(t, done)
+	if _, ok := errors.AsType[*OutcomeUnknownError](r.err); !ok || !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("RunCommand = %v, want an unknown outcome", r.err)
+	}
+	if !reflect.DeepEqual(stdout, []string{"partial\n"}) {
+		t.Fatalf("stdout = %q, want what arrived before the connection closed", stdout)
+	}
+}
+
+func TestRunCommandOverrunFailsOnlyThatCommand(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls int
+	h := CommandHandler{Stdout: func([]byte) {
+		calls++
+		if calls == 1 {
+			close(entered)
+			<-release
+		}
+	}}
+	done := startRun(testContext(t), c, testCommand(), h)
+	id := runFrame(t, received)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stdout: []byte("first")}))
+	waitSignal(t, entered)
+	// The handler holds the first update, so these overfill the stream.
+	for range 2*coord.CommandWindow + 1 {
+		sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{Stdout: []byte("x")}))
+	}
+	deadline := time.Now().Add(time.Second)
+	for commandCount(c) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("overrun command still registered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	expectAck(t, received, id)
+	expectFrame(t, received, coord.TypeCancelCommand, id)
+	if r := waitRun(t, done); !errors.Is(r.err, coord.ErrInvalidFrame) {
+		t.Fatalf("RunCommand = %v, want an invalid frame error", r.err)
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("client disconnected over one command: %v", err)
+	}
+
+	ctx := testContext(t)
+	listDone := make(chan error, 1)
+	go func() {
+		_, err := c.ListInstances(ctx)
+		listDone <- err
+	}()
+	f := nextFrame(t, received)
+	if f.Type != coord.TypeListInstances {
+		t.Fatalf("coordinator received %+v, want list_instances", f)
+	}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, Instances: []coord.Instance{{ID: "inst-a"}}})
+	select {
+	case err := <-listDone:
+		if err != nil {
+			t.Fatalf("ListInstances after an overrun: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ListInstances did not return")
+	}
+}
+
+func TestRunCommandKeepsConcurrentCommandsApart(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	var outA, outB []string
+	reqA, reqB := testCommand(), testCommand()
+	reqA.Node, reqB.Node = "a", "b"
+	doneA := startRun(testContext(t), c, reqA, CommandHandler{Stdout: func(data []byte) { outA = append(outA, string(data)) }})
+	doneB := startRun(testContext(t), c, reqB, CommandHandler{Stdout: func(data []byte) { outB = append(outB, string(data)) }})
+	ids := make(map[string]string)
+	for range 2 {
+		f := nextFrame(t, received)
+		if f.Type != coord.TypeRunCommand {
+			t.Fatalf("coordinator received %+v, want run_command", f)
+		}
+		ids[f.Node] = f.ID
+	}
+	if ids["a"] == "" || ids["b"] == "" || ids["a"] == ids["b"] {
+		t.Fatalf("request ids = %v, want one per command", ids)
+	}
+
+	sendFrames(t, srv,
+		commandUpdate(ids["b"], coord.CommandUpdate{Stdout: []byte("from b")}),
+		commandUpdate(ids["a"], coord.CommandUpdate{Stdout: []byte("from a")}))
+	acks := make(map[string]int)
+	for range 2 {
+		f := nextFrame(t, received)
+		if f.Type != coord.TypeCommandAck || f.Acked != 1 {
+			t.Fatalf("coordinator received %+v, want an acknowledgment", f)
+		}
+		acks[f.ID]++
+	}
+	if acks[ids["a"]] != 1 || acks[ids["b"]] != 1 {
+		t.Fatalf("acknowledgments = %v, want one per command", acks)
+	}
+	sendFrames(t, srv, outcomeReply(ids["a"], coord.CommandOutcome{ExitCode: 1}), outcomeReply(ids["b"], coord.CommandOutcome{ExitCode: 2}))
+	rA, rB := waitRun(t, doneA), waitRun(t, doneB)
+	if rA.err != nil || rB.err != nil || rA.outcome.ExitCode != 1 || rB.outcome.ExitCode != 2 {
+		t.Fatalf("outcomes = %+v, %v and %+v, %v", rA.outcome, rA.err, rB.outcome, rB.err)
+	}
+	if !reflect.DeepEqual(outA, []string{"from a"}) || !reflect.DeepEqual(outB, []string{"from b"}) {
+		t.Fatalf("stdout a = %q, b = %q; want each command's own output", outA, outB)
+	}
+}
+
+func TestRunCommandSkipsNilHandlers(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	done := startRun(testContext(t), c, testCommand(), CommandHandler{})
+	id := runFrame(t, received)
+	updates := []coord.CommandUpdate{
+		{Stage: coord.CommandRunning},
+		{Stdout: []byte("out")},
+		{Stderr: []byte("err")},
+		{File: "out/a.txt", Data: []byte("data")},
+	}
+	for _, u := range updates {
+		sendFrames(t, srv, commandUpdate(id, u))
+	}
+	for range updates {
+		expectAck(t, received, id)
+	}
+	sendFrames(t, srv, outcomeReply(id, coord.CommandOutcome{DurationMS: 1}))
+	if r := waitRun(t, done); r.err != nil || r.outcome.DurationMS != 1 {
+		t.Fatalf("RunCommand = %+v, %v", r.outcome, r.err)
+	}
+}

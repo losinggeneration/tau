@@ -32,7 +32,14 @@ const (
 	// needs more is chasing an unbounded stream.
 	maxReplayFrames = 4096
 	maxReplayBytes  = 16 << 20
+	// The coordinator's bounds on an identifier and on a directory in a frame.
+	maxFrameIDBytes   = 256
+	maxFrameTextBytes = 4096
 )
+
+// commandCancelWait bounds how long RunCommand waits for the coordinator's
+// answer after asking it to cancel a command.
+var commandCancelWait = 10 * time.Second
 
 // Worker reconstruction commands.
 const (
@@ -194,7 +201,10 @@ type CoordinatedClient struct {
 	mu      sync.Mutex
 	err     error
 	pending map[string]chan coord.Frame
-	stages  map[string]*liveStage
+	// commands holds running commands by request ID. They share the
+	// coord.MaxPending budget with pending.
+	commands map[string]*commandStream
+	stages   map[string]*liveStage
 }
 
 // NewCoordinatedClient connects to the coordinator socket at path and
@@ -304,6 +314,7 @@ func newCoordinatedClient(link *coord.Link, welcome coord.Frame, clientID string
 		done:     make(chan struct{}),
 		closed:   make(chan struct{}),
 		pending:  make(map[string]chan coord.Frame),
+		commands: make(map[string]*commandStream),
 		stages:   make(map[string]*liveStage),
 	}
 	go c.readLoop()
@@ -448,6 +459,330 @@ func (c *CoordinatedClient) syncProject(ctx context.Context, req coord.Frame) (c
 		return coord.SyncReport{}, fmt.Errorf("sync project: %w: reply missing report", coord.ErrInvalidFrame)
 	}
 	return *reply.Sync, nil
+}
+
+// CommandRequest describes a command to run on a node.
+type CommandRequest struct {
+	// Node names a configured node.
+	Node string
+	// Directory is the project directory: a clean absolute path.
+	Directory string
+	// Command is a shell command line.
+	Command string
+	// Timeout ends the command after this long. Zero means no timeout.
+	Timeout time.Duration
+	// Results names files, relative to Directory, to send back when the
+	// command ends.
+	Results []string
+	// NoSync runs against what the node already has.
+	NoSync bool
+	// Merge sends standard error with standard output, in the order the
+	// command wrote them.
+	Merge bool
+}
+
+// CommandHandler receives a running command's progress. Its functions are
+// called one at a time, in order, and the next update isn't requested until
+// they return. Nil functions are skipped.
+type CommandHandler struct {
+	Stage  func(stage string, ahead int)
+	Stdout func(data []byte)
+	Stderr func(data []byte)
+	// File receives the next chunk of a result file. An error ends the
+	// command.
+	File func(path string, data []byte) error
+}
+
+func (h CommandHandler) deliver(u *coord.CommandUpdate) error {
+	if u == nil {
+		return nil
+	}
+	if u.Stage != "" && h.Stage != nil {
+		h.Stage(u.Stage, u.Ahead)
+	}
+	if len(u.Stdout) > 0 && h.Stdout != nil {
+		h.Stdout(u.Stdout)
+	}
+	if len(u.Stderr) > 0 && h.Stderr != nil {
+		h.Stderr(u.Stderr)
+	}
+	if u.File != "" && h.File != nil {
+		if err := h.File(u.File, u.Data); err != nil {
+			return fmt.Errorf("run command: result file %q: %w", u.File, err)
+		}
+	}
+	return nil
+}
+
+// commandStream carries one running command's updates and response from the
+// read loop, in arrival order.
+type commandStream struct {
+	frames chan coord.Frame
+	// overrun is closed when the coordinator sent more than frames holds.
+	overrun chan struct{}
+}
+
+// CanRunCommands reports whether the coordinator runs commands on nodes.
+func (c *CoordinatedClient) CanRunCommands() bool {
+	return slices.Contains(c.welcome.Operations, coord.TypeRunCommand)
+}
+
+// RunCommand runs req.Command on req.Node against the project directory and
+// passes its progress to h. Each update is acknowledged only after h
+// returns, so a slow handler slows the command down. A command that never
+// started is reported as *coord.Error.
+//
+// When ctx ends or h.File fails, the command is cancelled and RunCommand
+// keeps delivering updates until the coordinator answers, for at most ten
+// seconds. After ctx ends, the answer is returned with a nil error; after
+// h.File fails, with that error. Without an answer, or when the connection
+// closes first, it returns an *OutcomeUnknownError.
+func (c *CoordinatedClient) RunCommand(ctx context.Context, req CommandRequest, h CommandHandler) (coord.CommandOutcome, error) {
+	f, err := c.runCommandFrame(req)
+	if err != nil {
+		return coord.CommandOutcome{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return coord.CommandOutcome{}, err
+	}
+	s, err := c.startCommand(f)
+	if err != nil {
+		return coord.CommandOutcome{}, err
+	}
+	defer c.endCommand(f.ID)
+	r := &commandRun{c: c, sent: f, stream: s, h: h}
+	return r.follow(ctx)
+}
+
+// runCommandFrame builds the run_command request. The coordinator drops the
+// whole connection over a malformed frame, so bad input is refused here.
+func (c *CoordinatedClient) runCommandFrame(req CommandRequest) (coord.Frame, error) {
+	if !c.CanRunCommands() {
+		return coord.Frame{}, errors.New("this connection does not support running commands on nodes")
+	}
+	invalid := func(problem string) (coord.Frame, error) {
+		return coord.Frame{}, fmt.Errorf("run command: %w: %s", coord.ErrInvalidFrame, problem)
+	}
+	switch {
+	case req.Node == "":
+		return invalid("node required")
+	case len(req.Node) > maxFrameIDBytes:
+		return invalid(fmt.Sprintf("node name exceeds %d bytes", maxFrameIDBytes))
+	case !filepath.IsAbs(req.Directory) || filepath.Clean(req.Directory) != req.Directory:
+		return invalid(fmt.Sprintf("directory %.80q must be a clean absolute path", req.Directory))
+	case len(req.Directory) > maxFrameTextBytes:
+		return invalid(fmt.Sprintf("directory exceeds %d bytes", maxFrameTextBytes))
+	case strings.TrimSpace(req.Command) == "":
+		return invalid("command required")
+	case len(req.Command) > coord.MaxCommandBytes:
+		return invalid(fmt.Sprintf("command exceeds %d bytes", coord.MaxCommandBytes))
+	case len(req.Results) > coord.MaxCommandResults:
+		return invalid(fmt.Sprintf("more than %d result files", coord.MaxCommandResults))
+	case req.Timeout < 0:
+		return invalid(fmt.Sprintf("negative timeout %s", req.Timeout))
+	}
+	for _, path := range req.Results {
+		if !coord.ValidResultPath(path) {
+			return invalid(fmt.Sprintf("result path %.80q must be a clean relative path outside .git", path))
+		}
+	}
+	// Rounded up so a sub-millisecond timeout isn't sent as none.
+	timeout := int64(req.Timeout / time.Millisecond)
+	if req.Timeout%time.Millisecond != 0 {
+		timeout++
+	}
+	return coord.Frame{
+		Type: coord.TypeRunCommand,
+		ID:   uuid.NewString(),
+		Node: req.Node,
+		CWD:  req.Directory,
+		Run:  &coord.CommandRun{Command: req.Command, TimeoutMS: timeout, Results: req.Results, NoSync: req.NoSync, Merge: req.Merge},
+	}, nil
+}
+
+// startCommand registers a stream for f and sends it, under one lock so no
+// update can arrive for an unregistered ID.
+func (c *CoordinatedClient) startCommand(f coord.Frame) (*commandStream, error) {
+	s := &commandStream{frames: make(chan coord.Frame, 2*coord.CommandWindow), overrun: make(chan struct{})}
+	c.mu.Lock()
+	if c.err != nil {
+		err := c.err
+		c.mu.Unlock()
+		return nil, err
+	}
+	if len(c.pending)+len(c.commands) >= coord.MaxPending {
+		c.mu.Unlock()
+		return nil, ErrTooManyPending
+	}
+	if err := c.link.Send(f); err != nil {
+		c.mu.Unlock()
+		err = fmt.Errorf("send %s: %w", f.Type, err)
+		if !errors.Is(err, coord.ErrFrameTooLarge) {
+			c.fail(err)
+		}
+		return nil, err
+	}
+	c.commands[f.ID] = s
+	c.mu.Unlock()
+	return s, nil
+}
+
+func (c *CoordinatedClient) endCommand(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.commands, id)
+}
+
+// routeCommandLocked hands f to its command without blocking. A full stream
+// means the coordinator ignored the window, which fails that command alone.
+// Frames for unknown commands are dropped, since the command may have just
+// ended. c.mu must be held.
+func (c *CoordinatedClient) routeCommandLocked(f coord.Frame) {
+	s, ok := c.commands[f.ID]
+	if !ok {
+		return
+	}
+	select {
+	case s.frames <- f:
+		if f.Type == coord.TypeResponse {
+			delete(c.commands, f.ID)
+		}
+	default:
+		delete(c.commands, f.ID)
+		close(s.overrun)
+	}
+}
+
+// sendFrame sends a frame that gets no reply. A failure ends the connection.
+func (c *CoordinatedClient) sendFrame(f coord.Frame) error {
+	if err := c.link.Send(f); err != nil {
+		err = fmt.Errorf("send %s: %w", f.Type, err)
+		c.fail(err)
+		return err
+	}
+	return nil
+}
+
+// commandRun follows one running command for RunCommand.
+type commandRun struct {
+	c      *CoordinatedClient
+	sent   coord.Frame
+	stream *commandStream
+	h      CommandHandler
+	// failed is h.File's error. Once it is set, file chunks are acknowledged
+	// without being delivered.
+	failed error
+	// timer bounds the wait for an answer once the command was cancelled.
+	timer *time.Timer
+}
+
+func (r *commandRun) follow(ctx context.Context) (coord.CommandOutcome, error) {
+	defer func() {
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+	}()
+	done := ctx.Done()
+	for {
+		// An overrun stream fails the command before anything else is handled.
+		select {
+		case <-r.stream.overrun:
+			return r.overrun()
+		default:
+		}
+		select {
+		case f := <-r.stream.frames:
+			if f.Type == coord.TypeResponse {
+				return r.result(f)
+			}
+			if err := r.handle(f); err != nil {
+				return coord.CommandOutcome{}, outcomeUnknown(r.sent, errors.Join(r.failed, err))
+			}
+		case <-r.stream.overrun:
+		case <-r.c.closed:
+			return r.drain()
+		case <-done:
+			done = nil
+			if err := r.cancel(); err != nil {
+				return coord.CommandOutcome{}, outcomeUnknown(r.sent, errors.Join(ctx.Err(), err))
+			}
+		case <-r.expired():
+			cause := r.failed
+			if cause == nil {
+				cause = ctx.Err()
+			}
+			return coord.CommandOutcome{}, outcomeUnknown(r.sent, cause)
+		}
+	}
+}
+
+// handle delivers one update, then acknowledges it.
+func (r *commandRun) handle(f coord.Frame) error {
+	r.deliver(f)
+	if r.failed != nil {
+		if err := r.cancel(); err != nil {
+			return err
+		}
+	}
+	return r.c.sendFrame(coord.Frame{Type: coord.TypeCommandAck, ID: r.sent.ID, Acked: 1})
+}
+
+func (r *commandRun) deliver(f coord.Frame) {
+	if err := r.h.deliver(f.Update); err != nil {
+		r.failed = err
+		r.h.File = nil
+	}
+}
+
+// cancel asks the coordinator once to stop the command and starts the wait
+// for its answer.
+func (r *commandRun) cancel() error {
+	if r.timer != nil {
+		return nil
+	}
+	r.timer = time.NewTimer(commandCancelWait)
+	return r.c.sendFrame(coord.Frame{Type: coord.TypeCancelCommand, ID: r.sent.ID})
+}
+
+func (r *commandRun) expired() <-chan time.Time {
+	if r.timer == nil {
+		return nil
+	}
+	return r.timer.C
+}
+
+func (r *commandRun) overrun() (coord.CommandOutcome, error) {
+	err := fmt.Errorf("run command: %w: coordinator sent more than %d unacknowledged updates", coord.ErrInvalidFrame, 2*coord.CommandWindow)
+	cancelErr := r.cancel()
+	return coord.CommandOutcome{}, errors.Join(err, r.failed, cancelErr)
+}
+
+// drain delivers what arrived before the connection closed.
+func (r *commandRun) drain() (coord.CommandOutcome, error) {
+	for {
+		select {
+		case f := <-r.stream.frames:
+			if f.Type == coord.TypeResponse {
+				return r.result(f)
+			}
+			r.deliver(f)
+		default:
+			return coord.CommandOutcome{}, outcomeUnknown(r.sent, errors.Join(r.c.Err(), r.failed))
+		}
+	}
+}
+
+func (r *commandRun) result(f coord.Frame) (coord.CommandOutcome, error) {
+	if _, err := replyResult(r.sent, f); err != nil {
+		if r.failed != nil {
+			return coord.CommandOutcome{}, errors.Join(r.failed, err)
+		}
+		return coord.CommandOutcome{}, err
+	}
+	if f.Outcome == nil {
+		return coord.CommandOutcome{}, errors.Join(fmt.Errorf("run command: %w: reply missing outcome", coord.ErrInvalidFrame), r.failed)
+	}
+	return *f.Outcome, r.failed
 }
 
 // WatchInstances subscribes to status and attention without subscribing to
@@ -1263,7 +1598,7 @@ func (c *CoordinatedClient) request(ctx context.Context, f coord.Frame) (coord.F
 		c.mu.Unlock()
 		return coord.Frame{}, err
 	}
-	if len(c.pending) >= coord.MaxPending {
+	if len(c.pending)+len(c.commands) >= coord.MaxPending {
 		c.mu.Unlock()
 		return coord.Frame{}, ErrTooManyPending
 	}
@@ -1324,6 +1659,10 @@ func (c *CoordinatedClient) readLoop() {
 		switch f.Type {
 		case coord.TypeResponse:
 			c.resolve(f)
+		case coord.TypeCommandUpdate:
+			c.mu.Lock()
+			c.routeCommandLocked(f)
+			c.mu.Unlock()
 		case coord.TypeEvent, coord.TypeInstanceUpdate, coord.TypeInstanceReplacement:
 			if f.Type == coord.TypeEvent && c.stageEvent(f) {
 				continue
@@ -1345,6 +1684,9 @@ func (c *CoordinatedClient) resolve(f coord.Frame) {
 	c.mu.Lock()
 	reply, ok := c.pending[f.ID]
 	delete(c.pending, f.ID)
+	if !ok {
+		c.routeCommandLocked(f)
+	}
 	c.mu.Unlock()
 	if ok {
 		reply <- f
