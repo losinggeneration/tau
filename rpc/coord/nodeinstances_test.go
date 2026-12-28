@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -322,6 +323,9 @@ func shortenRegisterGrace(t *testing.T, d time.Duration) {
 type scriptNode struct {
 	ops   []string
 	links chan *scriptLink
+	// clock, when set before the first link, is the node's own clock in the
+	// status it reports.
+	clock func() time.Time
 
 	mu         sync.Mutex
 	generation string
@@ -365,7 +369,11 @@ func (n *scriptNode) serve(_ Peer, link *Link) {
 		}
 		switch f.Type {
 		case TypeListNodes:
-			if link.Send(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{{NodeID: "script", Local: true}}}) != nil {
+			self := Node{NodeID: "script", Git: true, Local: true}
+			if n.clock != nil {
+				self.LastContact = n.clock()
+			}
+			if link.Send(Frame{Type: TypeResponse, ID: f.ID, Nodes: []Node{self}}) != nil {
 				return
 			}
 		case TypePong:
@@ -839,7 +847,7 @@ func TestSavedSessionRefusalsOnNode(t *testing.T) {
 		msg  string
 	}{
 		{c, resume("unsafe", func(f *Frame) { f.Type = TypeStartUnsafeInstance }), CodeUnauthorized, "an instance outside the sandbox can't be started on another node"},
-		{c, resume("new", func(f *Frame) { f.SessionID = "" }), CodeInvalidFrame, "only a saved session can be started on another node"},
+		{c, resume("new", func(f *Frame) { f.SessionID = "" }), CodeUnavailable, "project sync is unavailable here; start with no_sync to use the node's own copy"},
 		{c, resume("elsewhere", func(f *Frame) { f.Node = "elsewhere" }), CodeNotFound, "node not found"},
 		{plain, resume("plain", same), CodeNotFound, "node not found"},
 		{c, Frame{Type: TypeListSessions, ID: "list-elsewhere", CWD: node.cwd, Node: "elsewhere"}, CodeNotFound, "node not found"},
@@ -1230,5 +1238,431 @@ func TestAttachReplyAfterWaitersLeftDetaches(t *testing.T) {
 	time.Sleep(quietPeriod)
 	if n := r.count(TypeDetach); n != 1 {
 		t.Fatalf("origin sent %d detach frames, want one", n)
+	}
+}
+
+// nodeStartOps are the operations of a node that starts new instances for
+// other machines.
+var nodeStartOps = []string{TypeListNodes, TypeWatchInstances, OperationNodeStart}
+
+// startableNode links an origin that has the fake sync function to n, which
+// lists listed, and returns a client that sees other nodes once it sees
+// every listed instance.
+func startableNode(t *testing.T, n *scriptNode, listed []Instance, opts ...RecoverableOption) (*nodeRig, *scriptLink, chan *syncCall, *Link) {
+	t.Helper()
+	syncs := make(chan *syncCall, 16)
+	r := newNodeRig(t, pipeDialer(n.serve), append([]RecoverableOption{WithProjectSync(fakeSync(syncs))}, opts...)...)
+	s := n.next(t)
+	s.list(t, listed...)
+	c := r.client(OperationInstanceNodes)
+	for _, inst := range listed {
+		waitInstance(t, c, inst.ID, func(in *Instance) bool { return in != nil })
+	}
+	return r, s, syncs, c
+}
+
+func nodeStart(id, requestID, dir string) Frame {
+	return Frame{Type: TypeStartInstance, ID: id, RequestID: requestID, CWD: dir, Node: "n64"}
+}
+
+// answerStart answers the origin's relayed start as a node that started
+// inst does.
+func (s *scriptLink) answerStart(t *testing.T, start Frame, inst Instance) {
+	t.Helper()
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: start.ID, RequestID: start.RequestID, InstanceID: inst.ID, SessionID: inst.SessionID, Instance: &inst})
+}
+
+func wantStarted(t *testing.T, got Frame, id string, inst Instance) {
+	t.Helper()
+	if got.Type != TypeResponse || got.ID != id || got.Error != nil || got.Instance == nil || got.Instance.ID != inst.ID || got.Instance.Node != "n64" {
+		t.Fatalf("start reply = %+v (error %v), want instance %s on n64", got, got.Error, inst.ID)
+	}
+}
+
+func wantReport(t *testing.T, got Frame, report SyncReport) {
+	t.Helper()
+	if got.Sync == nil || !reflect.DeepEqual(*got.Sync, report) {
+		t.Fatalf("reply sync = %+v, want %+v", got.Sync, report)
+	}
+}
+
+// syncAccepted sends pushes of dir to n64 until one isn't refused as busy,
+// and returns its ID and call. c must have nothing else to read.
+func syncAccepted(t *testing.T, c *Link, syncs <-chan *syncCall, dir string) (string, *syncCall) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for i := 0; ; i++ {
+		id := fmt.Sprintf("sync-%d", i)
+		mustSend(t, c, syncFrame(id, "n64", SyncPush, dir))
+		// A running sync doesn't reply, so the probe's reply comes first.
+		got := request(t, c, Frame{Type: TypeListInstances, ID: "probe-" + id})
+		if got.ID == "probe-"+id {
+			return id, nextCall(t, syncs)
+		}
+		wantError(t, got, id, CodeBusy)
+		readFrame(t, c)
+		if time.Now().After(deadline) {
+			t.Fatal("directory stayed busy")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestNodeStartSyncsThenRelays(t *testing.T) {
+	mirror := func(_ Peer, dir string) string { return filepath.Join("/mirror", dir) }
+	r, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil, WithNodeDirectory(mirror))
+	launchID := newLaunchID()
+	f := nodeStart("start", launchID, "/work/a")
+	f.Name = "fresh"
+	mustSend(t, c, f)
+	call := nextCall(t, syncs)
+	if want := (SyncRequest{Peer: Peer{Name: "n64", Destination: "n64.local"}, Action: SyncPush, Directory: "/work/a"}); call.req != want {
+		t.Fatalf("sync request = %+v, want %+v", call.req, want)
+	}
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts before the sync ended", n)
+	}
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/mirror/work/a", Snapshot: "abc123", Files: 3}}, DurationMS: 40}
+	call.finish(report, nil)
+
+	start := s.expect(t, TypeStartInstance)
+	if start.CWD != "/mirror/work/a" || start.RequestID != launchID || start.Name != "fresh" || start.SessionID != "" || start.NoSync || start.Trust != "" || start.Node != "" {
+		t.Fatalf("relayed start = %+v", start)
+	}
+	inst := Instance{ID: "fresh", SessionID: "fresh-session", CWD: start.CWD, LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, start, inst)
+	got := readFrame(t, c)
+	wantStarted(t, got, "start", inst)
+	if got.RequestID != launchID {
+		t.Fatalf("reply request_id = %q, want %q", got.RequestID, launchID)
+	}
+	wantReport(t, got, report)
+}
+
+func TestNodeStartJoinsAnInstanceInItsDirectory(t *testing.T) {
+	retryID := newLaunchID()
+	n64 := newScriptNode("first", nodeStartOps...)
+	pi := newScriptNode("pi", TypeListNodes, TypeWatchInstances)
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		if p.Name == "pi" {
+			return pipeDialer(pi.serve)(ctx, p)
+		}
+		return pipeDialer(n64.serve)(ctx, p)
+	}
+	syncs := make(chan *syncCall, 16)
+	r := newNodeRig(t, dial, WithProjectSync(fakeSync(syncs)))
+	r.config.mu.Lock()
+	r.config.peers = append(r.config.peers, Peer{Name: "pi", Destination: "pi.local"})
+	r.config.mu.Unlock()
+	s := n64.next(t)
+	s.list(t,
+		Instance{ID: "same", CWD: "/same", LinkState: LinkConnected},
+		Instance{ID: "parent", CWD: "/parent", LinkState: LinkConnected},
+		Instance{ID: "child", CWD: "/child/a/sub", LinkState: LinkConnected},
+		Instance{ID: "sibling", CWD: "/sib/ab", LinkState: LinkConnected},
+		Instance{ID: "exited", CWD: "/exited", LinkState: LinkExited},
+		Instance{ID: "retry", CWD: "/elsewhere", LinkState: LinkConnected, LaunchRequestID: retryID},
+	)
+	pi.next(t).list(t, Instance{ID: "other", CWD: "/other", LinkState: LinkConnected})
+	c := r.client(OperationInstanceNodes)
+	for _, id := range []string{"same", "parent", "child", "sibling", "exited", "retry", "other"} {
+		waitInstance(t, c, id, func(in *Instance) bool { return in != nil })
+	}
+
+	for i, tc := range []struct {
+		name      string
+		dir       string
+		requestID string
+		syncs     bool
+	}{
+		{name: "same directory", dir: "/same"},
+		{name: "inside the instance's directory", dir: "/parent/a"},
+		{name: "around the instance's directory", dir: "/child/a"},
+		{name: "sibling with a common prefix", dir: "/sib/a", syncs: true},
+		{name: "exited instance", dir: "/exited", syncs: true},
+		{name: "another node's instance", dir: "/other", syncs: true},
+		{name: "retry of a started launch", dir: "/retry", requestID: retryID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestID := tc.requestID
+			if requestID == "" {
+				requestID = newLaunchID()
+			}
+			mustSend(t, c, nodeStart("start", requestID, tc.dir))
+			var report *SyncReport
+			if tc.syncs {
+				call := nextCall(t, syncs)
+				if call.req.Directory != tc.dir || call.req.Peer.Name != "n64" {
+					t.Fatalf("sync request = %+v, want %s on n64", call.req, tc.dir)
+				}
+				report = &SyncReport{Roots: []SyncRoot{{Directory: tc.dir, Target: tc.dir}}, DurationMS: 1}
+				call.finish(*report, nil)
+			}
+			start := s.expect(t, TypeStartInstance)
+			if start.CWD != tc.dir || start.RequestID != requestID {
+				t.Fatalf("relayed start = %+v, want %s under %s", start, tc.dir, requestID)
+			}
+			noCalls(t, syncs)
+			inst := Instance{ID: fmt.Sprintf("started-%d", i), SessionID: fmt.Sprintf("session-%d", i), LinkState: LinkConnected}
+			s.answerStart(t, start, inst)
+			got := readFrame(t, c)
+			wantStarted(t, got, "start", inst)
+			if !reflect.DeepEqual(got.Sync, report) {
+				t.Fatalf("reply sync = %+v, want %+v", got.Sync, report)
+			}
+		})
+	}
+}
+
+func TestNodeStartWithoutSync(t *testing.T) {
+	mirror := func(_ Peer, dir string) string { return filepath.Join("/mirror", dir) }
+	_, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil, WithNodeDirectory(mirror))
+	for _, f := range []Frame{
+		{Type: TypeStartInstance, ID: "no-sync", RequestID: newLaunchID(), CWD: "/node/a", Node: "n64", NoSync: true},
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: "/node/b", Node: "n64", SessionID: uuid.NewString()},
+		{Type: TypeStartInstance, ID: "resume-no-sync", RequestID: newLaunchID(), CWD: "/node/c", Node: "n64", SessionID: uuid.NewString(), NoSync: true},
+	} {
+		mustSend(t, c, f)
+		start := s.expect(t, TypeStartInstance)
+		if start.CWD != f.CWD || start.RequestID != f.RequestID || start.SessionID != f.SessionID || start.NoSync || start.Trust != "" {
+			t.Fatalf("relayed %s = %+v", f.ID, start)
+		}
+		noCalls(t, syncs)
+		inst := Instance{ID: f.ID, SessionID: "session-" + f.ID, LinkState: LinkConnected}
+		s.answerStart(t, start, inst)
+		got := readFrame(t, c)
+		wantStarted(t, got, f.ID, inst)
+		if got.Sync != nil {
+			t.Fatalf("%s reply carries sync %+v", f.ID, got.Sync)
+		}
+	}
+}
+
+func TestNodeStartIDInProgressDuringSync(t *testing.T) {
+	_, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	launchID := newLaunchID()
+	mustSend(t, c, nodeStart("first", launchID, "/work/a"))
+	call := nextCall(t, syncs)
+	wantMessage(t, request(t, c, nodeStart("second", launchID, "/work/a")), "second", CodeOutcomeUnknown, "launch intent already in progress; check the registry")
+	call.finish(SyncReport{}, nil)
+	first := s.expect(t, TypeStartInstance)
+
+	// Once relayed, the start is the node's to deduplicate.
+	mustSend(t, c, nodeStart("third", launchID, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	third := s.expect(t, TypeStartInstance)
+	if first.RequestID != launchID || third.RequestID != launchID {
+		t.Fatalf("relayed request IDs %q and %q, want %q", first.RequestID, third.RequestID, launchID)
+	}
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: first.ID, RequestID: launchID, Error: &Error{Code: CodeLaunchFailed, Message: "no room"}})
+	got := readFrame(t, c)
+	wantMessage(t, got, "first", CodeLaunchFailed, "no room")
+	if got.Sync == nil {
+		t.Fatal("refusal after the sync lacks the sync report")
+	}
+	inst := Instance{ID: "third", SessionID: "third-session", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, third, inst)
+	wantStarted(t, readFrame(t, c), "third", inst)
+}
+
+func TestNodeStartSyncFailureStartsNothing(t *testing.T) {
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	mustSend(t, c, nodeStart("start", newLaunchID(), "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, &Error{Code: CodeConflict, Message: "target has uncommitted changes"})
+	got := readFrame(t, c)
+	wantMessage(t, got, "start", CodeConflict, "target has uncommitted changes")
+	if got.Sync != nil {
+		t.Fatalf("failed sync reported %+v", got.Sync)
+	}
+
+	mustSend(t, c, syncFrame("sync", "n64", SyncPush, "/work/a"))
+	nextCall(t, syncs).finish(SyncReport{}, nil)
+	wantSync(t, readFrame(t, c), "sync")
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts after a failed sync", n)
+	}
+}
+
+func TestNodeStartClientLeavesDuringSync(t *testing.T) {
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	leaving := r.client(OperationInstanceNodes)
+	mustSend(t, leaving, nodeStart("start", newLaunchID(), "/work/a"))
+	call := nextCall(t, syncs)
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitContextDone(t, call.ctx, "sync for a departed client")
+
+	id, next := syncAccepted(t, c, syncs, "/work/a")
+	next.finish(SyncReport{}, nil)
+	wantSync(t, readFrame(t, c), id)
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts for a departed client", n)
+	}
+}
+
+func TestNodeStartLinkLostDuringSync(t *testing.T) {
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	mustSend(t, c, nodeStart("start", newLaunchID(), "/work/a"))
+	call := nextCall(t, syncs)
+	r.cut()
+	waitNode(t, r.client(), "n64", func(n Node) bool { return n.State != NodeConnected })
+
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 3}
+	call.finish(report, nil)
+	got := readFrame(t, c)
+	wantMessage(t, got, "start", CodeUnavailable, "node n64 became unreachable after the sync; nothing was started")
+	wantReport(t, got, report)
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts", n)
+	}
+}
+
+func TestNodeStartTrustRefusalCarriesTheSync(t *testing.T) {
+	_, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	launchID := newLaunchID()
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a", Snapshot: "abc"}}, DurationMS: 2}
+	mustSend(t, c, nodeStart("start", launchID, "/work/a"))
+	nextCall(t, syncs).finish(report, nil)
+	start := s.expect(t, TypeStartInstance)
+	refusal := Error{Code: CodeTrustRequired, Message: "/work/a holds project settings or extensions that this machine hasn't been told to trust"}
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: start.ID, RequestID: launchID, Error: &refusal})
+	got := readFrame(t, c)
+	wantMessage(t, got, "start", refusal.Code, refusal.Message)
+	if got.RequestID != launchID {
+		t.Fatalf("refusal request_id = %q, want %q", got.RequestID, launchID)
+	}
+	wantReport(t, got, report)
+
+	again := nodeStart("again", launchID, "/work/a")
+	again.Trust = TrustYes
+	mustSend(t, c, again)
+	nextCall(t, syncs).finish(report, nil)
+	trusted := s.expect(t, TypeStartInstance)
+	if trusted.Trust != TrustYes || trusted.RequestID != launchID {
+		t.Fatalf("relayed start = %+v, want trust %s under %s", trusted, TrustYes, launchID)
+	}
+	inst := Instance{ID: "trusted", SessionID: "trusted-session", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, trusted, inst)
+	got = readFrame(t, c)
+	wantStarted(t, got, "again", inst)
+	wantReport(t, got, report)
+}
+
+func TestNodeStartLinkLostAfterRelay(t *testing.T) {
+	r, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 4}
+	mustSend(t, c, nodeStart("start", newLaunchID(), "/work/a"))
+	nextCall(t, syncs).finish(report, nil)
+	s.expect(t, TypeStartInstance)
+	r.cut()
+	got := readFrame(t, c)
+	wantMessage(t, got, "start", CodeOutcomeUnknown, "link to node n64 was lost after the request was sent; its outcome is unknown")
+	wantReport(t, got, report)
+}
+
+func TestNodeStartOnAnOlderNode(t *testing.T) {
+	r, s, syncs, c := startableNode(t, newScriptNode("first", TypeListNodes, TypeWatchInstances), nil)
+	const old = "node n64 runs a Tau that can't start new instances for other machines; update it"
+	wantMessage(t, request(t, c, nodeStart("new", newLaunchID(), "/work/a")), "new", CodeUnavailable, old)
+	trusted := Frame{Type: TypeStartInstance, ID: "trusted", RequestID: newLaunchID(), CWD: "/work/a", Node: "n64", SessionID: uuid.NewString(), Trust: TrustYes}
+	wantMessage(t, request(t, c, trusted), "trusted", CodeUnavailable, old)
+	noCalls(t, syncs)
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d refused starts", n)
+	}
+
+	resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: "/work/a", Node: "n64", SessionID: uuid.NewString()}
+	mustSend(t, c, resume)
+	start := s.expect(t, TypeStartInstance)
+	if start.Trust != "" || start.SessionID != resume.SessionID || start.CWD != resume.CWD {
+		t.Fatalf("relayed resume = %+v", start)
+	}
+	inst := Instance{ID: "resumed", SessionID: resume.SessionID, LinkState: LinkConnected}
+	s.answerStart(t, start, inst)
+	wantStarted(t, readFrame(t, c), "resume", inst)
+}
+
+func TestNodeStartChecksTheNodesClock(t *testing.T) {
+	for name, tc := range map[string]struct {
+		clock func() time.Time
+		msg   string
+	}{
+		"ten minutes behind": {
+			clock: func() time.Time { return time.Now().Add(-10 * time.Minute) },
+			msg:   "node n64's clock is 10m0s behind this machine's, so it would refuse the start; set the clock on n64",
+		},
+		"a minute behind": {clock: func() time.Time { return time.Now().Add(-time.Minute) }},
+		"a day and an hour ahead": {
+			clock: func() time.Time { return time.Now().Add(25 * time.Hour) },
+			msg:   "node n64's clock is 25h0m0s ahead of this machine's, so it would refuse the start; set the clock on n64",
+		},
+		"not measured": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newScriptNode("first", nodeStartOps...)
+			n.clock = tc.clock
+			_, s, syncs, c := startableNode(t, n, nil)
+			f := nodeStart("start", newLaunchID(), "/work/a")
+			if tc.msg != "" {
+				wantMessage(t, request(t, c, f), "start", CodeClockSkew, tc.msg)
+				noCalls(t, syncs)
+				return
+			}
+			mustSend(t, c, f)
+			nextCall(t, syncs).finish(SyncReport{}, nil)
+			s.expect(t, TypeStartInstance)
+		})
+	}
+}
+
+func TestNodeStartRefusesUnmappedDirectory(t *testing.T) {
+	relative := func(Peer, string) string { return "mirror/work" }
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil, WithNodeDirectory(relative))
+	wantMessage(t, request(t, c, nodeStart("mapped", newLaunchID(), "/work/a")), "mapped", CodeInvalidFrame, "node n64 has no clean absolute directory for this project")
+	wantMessage(t, request(t, c, nodeStart("unclean", newLaunchID(), "/work/../work/a")), "unclean", CodeInvalidFrame, "clean absolute project directory required")
+	noCalls(t, syncs)
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d refused starts", n)
+	}
+}
+
+func TestNodeStartSyncSharesTheProjectGate(t *testing.T) {
+	coordinators := make(chan *coordinator, 1)
+	r, s, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil, func(co *coordinator) { coordinators <- co })
+	origin := <-coordinators
+	key := gateKey("n64", "/work/a")
+	origin.mu.Lock()
+	origin.gate.enterCommand(key)
+	origin.mu.Unlock()
+	mustSend(t, c, nodeStart("start", newLaunchID(), "/work/a"))
+	noneWithin(t, syncs, "sync while a command runs in the directory")
+	origin.mu.Lock()
+	origin.gate.leaveCommand(key)
+	origin.mu.Unlock()
+
+	call := nextCall(t, syncs)
+	other := r.client()
+	wantMessage(t, request(t, other, syncFrame("sync", "n64", SyncPush, "/work/a")), "sync", CodeBusy, "this directory is already syncing with the node")
+	call.finish(SyncReport{}, nil)
+	s.expect(t, TypeStartInstance)
+}
+
+func TestNodeStartRespectsTheSyncLimit(t *testing.T) {
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	other := r.client()
+	var calls []*syncCall
+	for i := range maxSyncs {
+		mustSend(t, other, syncFrame(fmt.Sprintf("sync-%d", i), "n64", SyncPush, fmt.Sprintf("/work/%d", i)))
+		calls = append(calls, nextCall(t, syncs))
+	}
+	wantMessage(t, request(t, c, nodeStart("start", newLaunchID(), "/work/a")), "start", CodeLimitExceeded, syncLimitError().Message)
+	noCalls(t, syncs)
+	for i, call := range calls {
+		call.finish(SyncReport{}, nil)
+		wantSync(t, readFrame(t, other), fmt.Sprintf("sync-%d", i))
+	}
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts past the sync limit", n)
 	}
 }

@@ -36,7 +36,8 @@ var (
 var errNodeOverran = errors.New("node sent more updates than the window allows")
 
 // WithNodeDirectory maps a project directory on this machine to its
-// directory on a node. Without it, the paths are the same.
+// directory on a node. Without it, the paths are the same. fn may run under
+// the registry lock, so it must only compute the path.
 func WithNodeDirectory(fn func(peer Peer, dir string) string) RecoverableOption {
 	return func(co *coordinator) { co.nodeDir = fn }
 }

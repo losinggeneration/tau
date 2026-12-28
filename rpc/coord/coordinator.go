@@ -35,6 +35,12 @@ const (
 	maxConnections    = maxClients + maxWorkers + 16
 	heartbeatInterval = 2 * time.Second
 	heartbeatTimeout  = 8 * time.Second
+	// launchReceiptTTL is how old a launch request ID may be, and
+	// launchClockSkew how far ahead of this machine's clock, for a new launch.
+	launchReceiptTTL = 24 * time.Hour
+	launchClockSkew  = 5 * time.Minute
+	// trustTimeout bounds settling project trust for one launch.
+	trustTimeout = 5 * time.Second
 )
 
 // maxPeerClients bounds the other nodes' coordinators connected at once,
@@ -134,6 +140,8 @@ type coordinator struct {
 	nodeLease   NodeLeaseFunc
 	nodeCommand NodeCommandFunc
 	nodeDir     func(Peer, string) string
+
+	projectTrust *ProjectTrust
 
 	buildMu     sync.Mutex
 	mu          sync.Mutex
@@ -302,10 +310,27 @@ func WithoutSandbox() RecoverableOption {
 
 // WithIsolatedInstances says the launcher isolates every instance it
 // doesn't start as unsafe. Without it a peer may list and watch this
-// machine's instances and saved sessions, but not attach to, command, stop
-// or resume them.
+// machine's instances and saved sessions, but not start, attach to, command,
+// stop or resume them.
 func WithIsolatedInstances() RecoverableOption {
 	return func(co *coordinator) { co.isolated = true }
+}
+
+// ProjectTrust decides project trust for the instances another machine
+// starts here.
+type ProjectTrust struct {
+	// Undecided reports whether dir holds project resources that need a
+	// trust decision nobody has made on this machine.
+	Undecided func(ctx context.Context, dir string) (bool, error)
+	// Grant saves that dir is trusted on this machine.
+	Grant func(ctx context.Context, dir string) error
+}
+
+// WithProjectTrust makes the coordinator settle project trust before it
+// launches an instance for a peer. Without it a peer's start is launched as
+// a local one is.
+func WithProjectTrust(t ProjectTrust) RecoverableOption {
+	return func(co *coordinator) { co.projectTrust = &t }
 }
 
 // WithLocalNode enables list_nodes. node supplies this machine's identity:
@@ -604,6 +629,9 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		if co.sessionList != nil {
 			ops = append(ops, TypeListSessions)
 		}
+		if co.isolated && !co.unsandboxed {
+			ops = append(ops, OperationNodeStart)
+		}
 		return ops
 	}
 	ops := []string{
@@ -627,7 +655,7 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 	}
 	if c.instanceNodes {
 		if co.peers != nil {
-			ops = append(ops, OperationInstanceNodes)
+			ops = append(ops, OperationInstanceNodes, OperationNodeStart)
 		}
 		if co.sessionList != nil {
 			ops = append(ops, TypeListSessions)
@@ -1313,6 +1341,9 @@ func commandRefusal(cmd json.RawMessage) string {
 // co.mu, held until the request is served, so the worker it checks is the
 // one the request acts on. A type it doesn't name is refused.
 func (co *coordinator) authorizePeer(f Frame) *Error {
+	if f.NoSync {
+		return &Error{Code: CodeInvalidFrame, Message: "a node link never sends no_sync"}
+	}
 	controls := f.Type == TypeAttach || f.Type == TypeCommand || f.Type == TypeStopInstance || f.Type == TypeStartInstance
 	if controls && !co.isolated {
 		return &Error{Code: CodeUnauthorized, Message: "this node can't isolate its instances; control them on that machine"}
@@ -1330,11 +1361,9 @@ func (co *coordinator) authorizePeer(f Frame) *Error {
 	case TypeStartInstance:
 		switch {
 		case f.Node != "":
-			return &Error{Code: CodeInvalidFrame, Message: "a node resumes saved sessions only for itself"}
+			return &Error{Code: CodeInvalidFrame, Message: "a node starts instances only for itself"}
 		case co.unsandboxed:
 			return &Error{Code: CodeUnauthorized, Message: "this node runs its instances outside the sandbox"}
-		case f.SessionID == "":
-			return &Error{Code: CodeUnauthorized, Message: "a node link can only resume a saved session"}
 		}
 		// startInstance answers with a live worker for the session or the
 		// launch request ID instead of launching.
@@ -1342,7 +1371,7 @@ func (co *coordinator) authorizePeer(f Frame) *Error {
 			if !w.instance.Unsafe || w.instance.LinkState == LinkExited {
 				continue
 			}
-			if w.instance.SessionID == f.SessionID || (f.RequestID != "" && w.instance.LaunchRequestID == f.RequestID) {
+			if (f.SessionID != "" && w.instance.SessionID == f.SessionID) || (f.RequestID != "" && w.instance.LaunchRequestID == f.RequestID) {
 				return unsafeInstanceRefusal()
 			}
 		}
@@ -1373,6 +1402,10 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 	}
 	if !filepath.IsAbs(f.CWD) {
 		replyError(c, f, CodeInvalidFrame, "absolute cwd required")
+		return
+	}
+	if f.Node == "" && !c.peer && (f.NoSync || f.Trust != "") {
+		replyError(c, f, CodeInvalidFrame, "no_sync and trust are only for a start on another node")
 		return
 	}
 	if f.Node != "" {
@@ -1483,10 +1516,16 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 	if co.receipts != nil {
 		receiptErr = co.receipts.check(f.RequestID, time.Now())
 	}
-	var cwd string
-	var err error
+	var (
+		cwd     string
+		err     error
+		refusal *Error
+	)
 	if receiptErr == nil {
 		cwd, err = co.projectDir(f.CWD)
+	}
+	if receiptErr == nil && err == nil && c.peer {
+		refusal = co.settleTrust(cwd, f.Trust)
 	}
 	reply := Frame{ID: requestID, RequestID: f.RequestID}
 
@@ -1511,6 +1550,12 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 	if err != nil {
 		delete(c.pending, requestID)
 		replyError(c, reply, CodeInvalidFrame, boundedText(err.Error()))
+		co.mu.Unlock()
+		return
+	}
+	if refusal != nil {
+		delete(c.pending, requestID)
+		replyError(c, reply, refusal.Code, refusal.Message)
 		co.mu.Unlock()
 		return
 	}
@@ -1540,6 +1585,34 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		return
 	}
 	send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, SessionID: inst.SessionID, Instance: &inst})
+}
+
+// settleTrust decides, off the coordinator lock, whether a peer's launch in
+// dir may go ahead given its answer to a trust_required refusal. Nothing is
+// recorded when it refuses, so the request may be sent again.
+func (co *coordinator) settleTrust(dir, answer string) *Error {
+	t := co.projectTrust
+	if t == nil || t.Undecided == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(co.ctx, trustTimeout)
+	defer cancel()
+	undecided, err := t.Undecided(ctx, dir)
+	if err != nil {
+		return &Error{Code: CodeLaunchFailed, Message: boundedText("check project trust: " + err.Error())}
+	}
+	switch {
+	case !undecided, answer == TrustNo:
+		return nil
+	case answer != TrustYes:
+		return &Error{Code: CodeTrustRequired, Message: boundedText(dir + " holds project settings or extensions that this machine hasn't been told to trust")}
+	case t.Grant == nil:
+		return &Error{Code: CodeLaunchFailed, Message: "save project trust: this machine can't save trust"}
+	}
+	if err := t.Grant(ctx, dir); err != nil {
+		return &Error{Code: CodeLaunchFailed, Message: boundedText("save project trust: " + err.Error())}
+	}
+	return nil
 }
 
 func newPendingLaunch(cwd, sessionID, name, requestID string) *pendingLaunch {

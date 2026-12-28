@@ -201,6 +201,10 @@ type peerLink struct {
 	cancel   context.CancelFunc
 	node     Node        // guarded by peerManager.mu
 	reported peerOutcome // owned by runPeer
+	// ahead is how far the node's clock was ahead of this machine's at the
+	// last probe, when measured is set. Both are guarded by peerManager.mu.
+	ahead    time.Duration
+	measured bool
 }
 
 // peerOutcome is what the log last said about a node.
@@ -309,6 +313,18 @@ func (m *peerManager) lookup(name string) (Peer, Node, bool) {
 	return l.config, l.node, true
 }
 
+// clockAhead returns how far the clock of the node named name was ahead of
+// this machine's at its last probe. It reports false before a measurement.
+func (m *peerManager) clockAhead(name string) (time.Duration, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.links[name]
+	if l == nil || !l.measured {
+		return 0, false
+	}
+	return l.ahead, true
+}
+
 // runPeer links to one node until ctx ends, redialing with capped,
 // jittered exponential backoff. The node starts as connecting and, while
 // redialing, keeps its last failure until a session connects or fails
@@ -350,12 +366,21 @@ func (m *peerManager) setState(l *peerLink, state, detail string) {
 	l.node.State, l.node.Detail, l.node.Instances = state, detail, 0
 }
 
+// record keeps the status the node reported about itself. The node's own
+// LastContact is its clock when it answered.
 func (m *peerManager) record(l *peerLink, remote Node) {
+	now := time.Now()
+	measured := !remote.LastContact.IsZero()
+	var ahead time.Duration
+	if measured {
+		ahead = remote.LastContact.Sub(now)
+	}
 	remote.Name, remote.Local = l.peer.Name, false
 	remote.State, remote.Detail = NodeConnected, ""
-	remote.LastContact = time.Now().UTC()
+	remote.LastContact = now.UTC()
 	m.mu.Lock()
 	l.node = remote
+	l.ahead, l.measured = ahead, measured
 	m.mu.Unlock()
 	m.report(l, peerOutcome{state: NodeConnected})
 }
@@ -424,6 +449,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	var route *instanceRoute
 	if slices.Contains(welcome.Operations, TypeWatchInstances) {
 		route = newInstanceRoute(l.peer.Name, link, welcome.Generation)
+		route.nodeStart = slices.Contains(welcome.Operations, OperationNodeStart)
 		defer m.co.closeNodeRoute(route)
 	}
 

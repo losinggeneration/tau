@@ -105,6 +105,19 @@ const OperationInstanceRename = "instance_rename"
 // clients whose hello carries it.
 const OperationInstanceNodes = "instance_nodes"
 
+// OperationNodeStart advertises starts of new instances on another node. A
+// coordinator sends it to a client that opted into instance_nodes: it reads
+// no_sync and trust on a start_instance that names a node and answers with
+// the sync report. A node sends it to a peer: it starts new instances for
+// the peer and reads trust.
+const OperationNodeStart = "start_on_node"
+
+// Answers to a trust_required refusal.
+const (
+	TrustYes = "yes"
+	TrustNo  = "no"
+)
+
 // MaxInstanceNameBytes bounds a user-assigned instance name.
 const MaxInstanceNameBytes = 128
 
@@ -117,9 +130,9 @@ const (
 	RoleWorker = "worker"
 	// RolePeer is another node's coordinator. It sees only this node and
 	// its own instances. It may list nodes, run commands, list, watch,
-	// attach to, command and stop instances that run in the sandbox, and
-	// list and resume saved sessions; anything else is refused as
-	// unauthorized.
+	// attach to, command and stop instances that run in the sandbox, start
+	// instances in the sandbox, and list and resume saved sessions; anything
+	// else is refused as unauthorized.
 	RolePeer = "peer"
 )
 
@@ -188,6 +201,10 @@ const (
 	CodeClockSkew = "clock_skew"
 	// CodeCommandFailed reports a command that couldn't be started.
 	CodeCommandFailed = "command_failed"
+	// CodeTrustRequired refuses a start on another node whose project holds
+	// resources that need a trust decision that machine hasn't made. Nothing
+	// was launched. Send the start again with trust set.
+	CodeTrustRequired = "trust_required"
 )
 
 // Stages a command_update may report.
@@ -343,6 +360,12 @@ type Frame struct {
 	Acked int `json:"acked,omitempty"`
 	// Sessions is the answer to list_sessions.
 	Sessions []SessionSummary `json:"sessions,omitempty"`
+	// NoSync starts an instance on another node in that node's directory as
+	// it is. Only on a start_instance that names a node.
+	NoSync bool `json:"no_sync,omitempty"`
+	// Trust answers a trust_required refusal: TrustYes or TrustNo. Only on a
+	// start_instance that names a node, or from a peer.
+	Trust string `json:"trust,omitempty"`
 }
 
 // SessionSummary describes one saved session.
@@ -817,6 +840,12 @@ func (f *Frame) validate() error {
 	}
 	if !ValidCapture(f.Capture) {
 		return fmt.Errorf("%w: capture must be at most %d letters, digits or hyphens", ErrInvalidFrame, maxCaptureBytes)
+	}
+	if f.Trust != "" && f.Trust != TrustYes && f.Trust != TrustNo {
+		return fmt.Errorf("%w: trust must be %s or %s", ErrInvalidFrame, TrustYes, TrustNo)
+	}
+	if (f.NoSync || f.Trust != "") && f.Type != TypeStartInstance {
+		return fmt.Errorf("%w: no_sync and trust are only for start_instance", ErrInvalidFrame)
 	}
 	if f.Position != nil && (len(f.Position.InstanceID) > maxIDBytes || len(f.Position.Epoch) > maxIDBytes) {
 		return fmt.Errorf("%w: event position exceeds limits", ErrInvalidFrame)

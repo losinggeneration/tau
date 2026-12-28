@@ -70,6 +70,49 @@ func TestDecodeFrameRejects(t *testing.T) {
 	}
 }
 
+func TestNodeStartFieldRules(t *testing.T) {
+	for name, line := range map[string]string{
+		"unknown trust answer":     `{"type":"start_instance","id":"1","node":"n","trust":"maybe"}`,
+		"no_sync on another type":  `{"type":"sync_project","id":"1","node":"n","no_sync":true}`,
+		"trust on another type":    `{"type":"attach","id":"1","trust":"yes"}`,
+		"trust on an unsafe start": `{"type":"start_unsafe_instance","id":"1","node":"n","trust":"no"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		line string
+		want Frame
+	}{
+		"trust yes": {`{"type":"start_instance","id":"1","node":"n","trust":"yes"}`, Frame{Type: TypeStartInstance, ID: "1", Node: "n", Trust: TrustYes}},
+		"trust no":  {`{"type":"start_instance","id":"1","node":"n","trust":"no"}`, Frame{Type: TypeStartInstance, ID: "1", Node: "n", Trust: TrustNo}},
+		"no_sync with a session": {
+			`{"type":"start_instance","id":"1","node":"n","no_sync":true,"session_id":"s"}`,
+			Frame{Type: TypeStartInstance, ID: "1", Node: "n", NoSync: true, SessionID: "s"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := decodeFrame([]byte(tc.line))
+			if err != nil {
+				t.Fatalf("decodeFrame(%s): %v", tc.line, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("decoded %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	data, err := json.Marshal(Frame{Type: TypeStartInstance, ID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "no_sync") || strings.Contains(string(data), "trust") {
+		t.Fatalf("encoded frame %s includes empty node start fields", data)
+	}
+}
+
 func TestListNodesFrameRoundTrip(t *testing.T) {
 	if _, err := decodeFrame([]byte(`{"type":"list_nodes","id":"1"}`)); err != nil {
 		t.Fatalf("decode list_nodes: %v", err)

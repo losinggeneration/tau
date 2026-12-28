@@ -28,11 +28,7 @@ type launchReceipt struct {
 	Unsafe     bool `json:",omitempty"`
 }
 
-const (
-	launchReceiptTTL  = 24 * time.Hour
-	launchClockSkew   = 5 * time.Minute
-	maxLaunchReceipts = 4096
-)
+const maxLaunchReceipts = 4096
 
 var (
 	errExpiredLaunchIntent = errors.New("launch intent predates the current receipt window")

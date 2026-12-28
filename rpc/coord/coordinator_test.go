@@ -2031,7 +2031,7 @@ func TestClientWelcomeWithoutOptInKeepsOldOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = link.Close() })
-	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, TypeListSessions)
+	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, OperationNodeStart, TypeListSessions)
 	if !slices.Equal(optedIn.Operations, want) {
 		t.Fatalf("welcome with the opt-in = %q, want %q", optedIn.Operations, want)
 	}
@@ -2046,8 +2046,8 @@ func TestInstanceNodesNeedsLinkedNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = link.Close() })
-	if slices.Contains(welcome.Operations, OperationInstanceNodes) || !slices.Contains(welcome.Operations, TypeListSessions) {
-		t.Fatalf("welcome without nodes = %q, want %s and not %s", welcome.Operations, TypeListSessions, OperationInstanceNodes)
+	if slices.Contains(welcome.Operations, OperationInstanceNodes) || slices.Contains(welcome.Operations, OperationNodeStart) || !slices.Contains(welcome.Operations, TypeListSessions) {
+		t.Fatalf("welcome without nodes = %q, want %s and neither %s nor %s", welcome.Operations, TypeListSessions, OperationInstanceNodes, OperationNodeStart)
 	}
 }
 
@@ -2217,6 +2217,7 @@ func TestPeerOnlyWatchesWithoutIsolation(t *testing.T) {
 		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"get_state"}`)},
 		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
 		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: uuid.NewString()},
+		{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd},
 	} {
 		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, refusal)
 	}
@@ -2240,15 +2241,21 @@ func TestPeerOnlyWatchesWithoutIsolation(t *testing.T) {
 	}
 }
 
-func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
-	launches := make(chan LaunchRequest, 4)
-	record := func(h *harness) LaunchFunc {
+// recordLaunches is a launcher that sends each request to launches before
+// starting its worker.
+func recordLaunches(launches chan<- LaunchRequest) func(*harness) LaunchFunc {
+	return func(h *harness) LaunchFunc {
 		spawn := h.spawnWorker()
 		return func(ctx context.Context, req LaunchRequest) error {
 			launches <- req
 			return spawn(ctx, req)
 		}
 	}
+}
+
+func TestPeerStartsInstancesInTheSandbox(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	record := recordLaunches(launches)
 	h := startCoordinator(t, record, launchTimeout, WithIsolatedInstances())
 	p := dialPeer(t, h)
 	session := uuid.NewString()
@@ -2257,13 +2264,22 @@ func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 		code string
 		msg  string
 	}{
-		{Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}, CodeUnauthorized, "a node link can only resume a saved session"},
 		{Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}, CodeUnauthorized, "a node link can't start an instance outside the sandbox"},
-		{Frame{Type: TypeStartInstance, ID: "elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node resumes saved sessions only for itself"},
+		{Frame{Type: TypeStartInstance, ID: "elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node starts instances only for itself"},
+		{Frame{Type: TypeStartInstance, ID: "no-sync", RequestID: newLaunchID(), CWD: h.cwd, NoSync: true}, CodeInvalidFrame, "a node link never sends no_sync"},
 	} {
 		wantMessage(t, p.request(tc.f), tc.f.ID, tc.code, tc.msg)
 	}
 	noneWithin(t, launches, "launch")
+
+	fresh := Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd, Name: "remote"}
+	started := p.request(fresh)
+	if started.Error != nil || started.Instance == nil || started.Instance.Unsafe || started.RequestID != fresh.RequestID {
+		t.Fatalf("peer start = %+v (error %v)", started, started.Error)
+	}
+	if req := <-launches; req.Unsafe || req.SessionID != "" || req.Name != "remote" || req.LaunchRequestID != fresh.RequestID {
+		t.Fatalf("launch = %+v, want a new instance in the sandbox", req)
+	}
 
 	requestID := newLaunchID()
 	resume := Frame{Type: TypeStartInstance, ID: "resume", RequestID: requestID, CWD: h.cwd, SessionID: session}
@@ -2282,9 +2298,176 @@ func TestPeerStartsOnlySavedSessionsInTheSandbox(t *testing.T) {
 
 	unsandboxed := startCoordinator(t, record, launchTimeout, WithoutSandbox(), WithIsolatedInstances())
 	up := dialPeer(t, unsandboxed)
-	f := Frame{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: unsandboxed.cwd, SessionID: uuid.NewString()}
-	wantMessage(t, up.request(f), f.ID, CodeUnauthorized, "this node runs its instances outside the sandbox")
+	for _, f := range []Frame{
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: unsandboxed.cwd, SessionID: uuid.NewString()},
+		{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: unsandboxed.cwd},
+	} {
+		wantMessage(t, up.request(f), f.ID, CodeUnauthorized, "this node runs its instances outside the sandbox")
+	}
 	noneWithin(t, launches, "unsandboxed launch")
+}
+
+func TestNodeStartAdvertising(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts []RecoverableOption
+		want bool
+	}{
+		"isolated in the sandbox":      {opts: []RecoverableOption{WithIsolatedInstances()}, want: true},
+		"not isolated":                 {},
+		"isolated outside the sandbox": {opts: []RecoverableOption{WithIsolatedInstances(), WithoutSandbox()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
+			if _, welcome := h.dial(RolePeer); slices.Contains(welcome.Operations, OperationNodeStart) != tc.want {
+				t.Fatalf("peer welcome operations = %q, want %s: %t", welcome.Operations, OperationNodeStart, tc.want)
+			}
+		})
+	}
+
+	h := startCoordinator(t, nil, launchTimeout, WithPeers(staticPeers(), unixDialer(filepath.Join(t.TempDir(), "none"))))
+	if _, plain := h.client(); slices.Contains(plain.Operations, OperationNodeStart) {
+		t.Fatalf("welcome without the opt-in offers %s: %q", OperationNodeStart, plain.Operations)
+	}
+	link, optedIn, err := Dial(t.Context(), h.path, Frame{Role: RoleClient, Operations: []string{OperationInstanceNodes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+	if !slices.Contains(optedIn.Operations, OperationNodeStart) {
+		t.Fatalf("welcome with the opt-in and nodes lacks %s: %q", OperationNodeStart, optedIn.Operations)
+	}
+}
+
+// fakeTrust records the project trust calls a coordinator makes.
+type fakeTrust struct {
+	undecided    bool
+	undecidedErr error
+	grantErr     error
+
+	mu      sync.Mutex
+	checked []string
+	granted []string
+}
+
+func (f *fakeTrust) trust() ProjectTrust {
+	return ProjectTrust{
+		Undecided: func(_ context.Context, dir string) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checked = append(f.checked, dir)
+			return f.undecided, f.undecidedErr
+		},
+		Grant: func(_ context.Context, dir string) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.granted = append(f.granted, dir)
+			return f.grantErr
+		},
+	}
+}
+
+func (f *fakeTrust) calls() (checked, granted []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.checked), slices.Clone(f.granted)
+}
+
+func resolvedDir(t *testing.T, dir string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestPeerStartSettlesProjectTrust(t *testing.T) {
+	failure := errors.New("disk on fire")
+	for name, tc := range map[string]struct {
+		undecided    bool
+		undecidedErr error
+		grantErr     error
+		answer       string
+		code         string
+		msg          string
+		grants       int
+	}{
+		"undecided without an answer": {undecided: true, code: CodeTrustRequired, msg: " holds project settings or extensions that this machine hasn't been told to trust"},
+		"undecided, trusted":          {undecided: true, answer: TrustYes, grants: 1},
+		"undecided, not trusted":      {undecided: true, answer: TrustNo},
+		"decided, trusted":            {answer: TrustYes},
+		"decided, not trusted":        {answer: TrustNo},
+		"decided without an answer":   {},
+		"check fails":                 {undecidedErr: failure, answer: TrustYes, code: CodeLaunchFailed, msg: "check project trust: disk on fire"},
+		"grant fails":                 {undecided: true, grantErr: failure, answer: TrustYes, code: CodeLaunchFailed, msg: "save project trust: disk on fire", grants: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			launches := make(chan LaunchRequest, 1)
+			ft := &fakeTrust{undecided: tc.undecided, undecidedErr: tc.undecidedErr, grantErr: tc.grantErr}
+			h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+			dir := resolvedDir(t, h.cwd)
+			got := dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd, Trust: tc.answer})
+			if tc.code == "" {
+				if got.Error != nil || got.Instance == nil {
+					t.Fatalf("start = %+v (error %v), want a launch", got, got.Error)
+				}
+				<-launches
+			} else {
+				msg := tc.msg
+				if tc.code == CodeTrustRequired {
+					msg = dir + tc.msg
+				}
+				wantMessage(t, got, "start", tc.code, msg)
+				noneWithin(t, launches, "launch")
+			}
+			checked, granted := ft.calls()
+			if !slices.Equal(checked, []string{dir}) {
+				t.Fatalf("trust checked for %q, want %q", checked, dir)
+			}
+			if len(granted) != tc.grants || (tc.grants > 0 && granted[0] != dir) {
+				t.Fatalf("trust granted for %q, want %d grants for %q", granted, tc.grants, dir)
+			}
+		})
+	}
+}
+
+func TestPeerTrustRefusalLeavesNoReceipt(t *testing.T) {
+	h := newRecoverableHarness(t)
+	ft := &fakeTrust{undecided: true}
+	h.run(WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	p := dialPeer(t, &harness{t: t, path: h.path})
+	start := Frame{Type: TypeStartInstance, ID: "start", RequestID: launchIDAt(time.Now().Add(time.Second)), CWD: h.cwd}
+	wantError(t, p.request(start), "start", CodeTrustRequired)
+	noneWithin(t, h.launches, "launch")
+
+	start.Trust = TrustYes
+	got := p.request(start)
+	if got.Error != nil || got.Instance == nil || got.RequestID != start.RequestID {
+		t.Fatalf("start with trust = %+v (error %v)", got, got.Error)
+	}
+	if req := <-h.launches; req.LaunchRequestID != start.RequestID || req.Unsafe {
+		t.Fatalf("launch = %+v, want %s in the sandbox", req, start.RequestID)
+	}
+	if _, granted := ft.calls(); !slices.Equal(granted, []string{resolvedDir(t, h.cwd)}) {
+		t.Fatalf("trust granted for %q, want once for the project", granted)
+	}
+}
+
+func TestLocalStartSkipsProjectTrust(t *testing.T) {
+	ft := &fakeTrust{undecided: true}
+	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithProjectTrust(ft.trust()))
+	c, _ := h.client()
+	h.start(c, "start")
+	if checked, granted := ft.calls(); len(checked)+len(granted) != 0 {
+		t.Fatalf("local start checked trust for %q and granted it for %q", checked, granted)
+	}
+	const local = "no_sync and trust are only for a start on another node"
+	for _, f := range []Frame{
+		{Type: TypeStartInstance, ID: "no-sync", RequestID: newLaunchID(), CWD: h.cwd, NoSync: true},
+		{Type: TypeStartInstance, ID: "trust", RequestID: newLaunchID(), CWD: h.cwd, Trust: TrustYes},
+	} {
+		wantMessage(t, request(t, c, f), f.ID, CodeInvalidFrame, local)
+	}
 }
 
 func TestPeerCommandOutcomeUnknownAfterWorkerLinkLoss(t *testing.T) {

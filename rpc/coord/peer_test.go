@@ -459,6 +459,33 @@ func TestPeerLookup(t *testing.T) {
 	}
 }
 
+func TestPeerMeasuresTheNodesClock(t *testing.T) {
+	m := &peerManager{logf: new(logRecorder).logf, links: make(map[string]*peerLink)}
+	l := &peerLink{peer: Peer{Name: "n64"}, config: Peer{Name: "n64"}}
+	m.links["n64"] = l
+	if _, ok := m.clockAhead("n64"); ok {
+		t.Fatal("clock measured before any probe")
+	}
+	for _, skew := range []time.Duration{-10 * time.Minute, 2 * time.Hour} {
+		before := time.Now()
+		m.record(l, Node{NodeID: "n64", LastContact: before.Add(skew)})
+		ahead, ok := m.clockAhead("n64")
+		if !ok || ahead > skew || ahead < skew-testTimeout {
+			t.Fatalf("clock ahead = %v (measured %t), want about %v", ahead, ok, skew)
+		}
+		if _, node, _ := m.lookup("n64"); node.LastContact.Before(before) || time.Since(node.LastContact) > testTimeout {
+			t.Fatalf("last contact = %v, want this machine's time of the probe", node.LastContact)
+		}
+	}
+	m.record(l, Node{NodeID: "n64"})
+	if ahead, ok := m.clockAhead("n64"); ok {
+		t.Fatalf("clock ahead = %v after a status without a clock, want no measurement", ahead)
+	}
+	if _, ok := m.clockAhead("missing"); ok {
+		t.Fatal("clock measured for a node that isn't configured")
+	}
+}
+
 func TestPeerCommandSettingsKeepLink(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	config := &peerConfig{peers: []Peer{{Name: "remote", Destination: "remote.example", Command: "tau"}}}
