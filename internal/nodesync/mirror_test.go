@@ -845,6 +845,121 @@ func TestPushWaitsForMirrorLock(t *testing.T) {
 	assert.Equal(t, "hello\n", readFile(t, target, "README.md"))
 }
 
+func TestPushWaitsWhileMirrorIsHeld(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	release, err := HoldMirrors(t.Context(), h.server.StateDir, target)
+	require.NoError(t, err)
+	writeFile(t, src, "README.md", "changed\n")
+	pushed := make(chan pushOutcome, 1)
+	go func() { pushed <- h.push(t.Context(), root) }()
+
+	select {
+	case out := <-pushed:
+		require.NoError(t, release())
+		t.Fatalf("the push finished while the mirror was held: %v, %v", out.err, out.serveErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	assert.Equal(t, "hello\n", readFile(t, target, "README.md"))
+	require.NoError(t, release())
+
+	out := <-pushed
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	assert.Equal(t, "changed\n", readFile(t, target, "README.md"))
+}
+
+func TestHoldMirrorsCoexist(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	h.mustPush(Root{Dir: src, Target: target})
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(target, link))
+
+	first, err := HoldMirrors(t.Context(), h.server.StateDir, target)
+	require.NoError(t, err)
+	second, err := HoldMirrors(t.Context(), h.server.StateDir, link, target)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = h.server.lock(ctx, realTarget(t, target))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	require.NoError(t, first())
+	require.NoError(t, second())
+	release, err := h.server.lock(t.Context(), realTarget(t, target))
+	require.NoError(t, err)
+	require.NoError(t, release())
+}
+
+func TestHoldMirrorsWaitsForPushInProgress(t *testing.T) {
+	h := newHarness(t)
+	src := newOriginRepo(t)
+	target := newTarget(t)
+	root := Root{Dir: src, Target: target}
+	h.mustPush(root)
+	writeFile(t, src, "README.md", "changed\n")
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	// The push reads the clock only while it holds the mirror's lock.
+	h.server.now = func() time.Time {
+		once.Do(func() {
+			close(entered)
+			<-proceed
+		})
+		return time.Now()
+	}
+	pushed := make(chan pushOutcome, 1)
+	go func() { pushed <- h.push(t.Context(), root) }()
+	select {
+	case <-entered:
+	case out := <-pushed:
+		t.Fatalf("the push finished without reading the clock: %v, %v", out.err, out.serveErr)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err := HoldMirrors(ctx, h.server.StateDir, target)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	close(proceed)
+	out := <-pushed
+	require.NoError(t, out.err)
+	require.NoError(t, out.serveErr)
+	release, err := HoldMirrors(t.Context(), h.server.StateDir, target)
+	require.NoError(t, err)
+	require.NoError(t, release())
+}
+
+func TestHoldingProjectAndRootBlocksPushOfEither(t *testing.T) {
+	h := newHarness(t)
+	project, lib := newOriginRepo(t), newOriginRepo(t)
+	projectTarget, libTarget := newTarget(t), newTarget(t)
+	h.mustPush(Root{Dir: project, Target: projectTarget}, Root{Dir: lib, Target: libTarget})
+	release, err := HoldMirrors(t.Context(), h.server.StateDir, projectTarget, libTarget)
+	require.NoError(t, err)
+
+	for _, root := range []Root{{Dir: project, Target: projectTarget}, {Dir: lib, Target: libTarget}} {
+		writeFile(t, root.Dir, "README.md", "changed\n")
+		serveCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		h.serveCtx = serveCtx
+		out := h.push(t.Context(), root)
+		cancel()
+		assert.ErrorIs(t, out.serveErr, context.DeadlineExceeded, root.Target)
+		require.Error(t, out.err, root.Target)
+		assert.Equal(t, "hello\n", readFile(t, root.Target, "README.md"), root.Target)
+	}
+	h.serveCtx = nil
+
+	require.NoError(t, release())
+	h.mustPush(Root{Dir: lib, Target: libTarget})
+	assert.Equal(t, "changed\n", readFile(t, libTarget, "README.md"))
+}
+
 func TestNestedRepositoryIsRefused(t *testing.T) {
 	h := newHarness(t)
 	src := newOriginRepo(t)

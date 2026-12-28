@@ -7,6 +7,12 @@ import (
 	"errors"
 )
 
+var errLockUnsupported = errors.New("nodesync: locking mirrors is unsupported on this platform")
+
 func acquireLock(context.Context, string) (func() error, error) {
-	return nil, errors.New("nodesync: locking mirrors is unsupported on this platform")
+	return nil, errLockUnsupported
+}
+
+func acquireSharedLock(context.Context, string) (func() error, error) {
+	return nil, errLockUnsupported
 }

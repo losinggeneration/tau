@@ -169,20 +169,56 @@ func (s *Server) statePath(dir string) string {
 	return filepath.Join(s.StateDir, dirKey(dir))
 }
 
-// lockPath sits beside the state directory rather than inside it, because
-// a push takes the lock before it knows whether dir becomes a mirror.
 func (s *Server) lockPath(dir string) string {
-	return s.statePath(dir) + ".lock"
+	return mirrorLockPath(s.StateDir, dir)
 }
 
-// lock holds the locks of dirs, taken in a fixed order, until release.
+// mirrorLockPath sits beside the state directory rather than inside it,
+// because a push takes the lock before it knows whether dir becomes a
+// mirror.
+func mirrorLockPath(stateDir, dir string) string {
+	return filepath.Join(stateDir, dirKey(dir)) + ".lock"
+}
+
+// lock holds the locks of dirs exclusively until release.
 func (s *Server) lock(ctx context.Context, dirs ...string) (release func() error, err error) {
-	if err := os.MkdirAll(s.StateDir, 0o700); err != nil {
+	return lockMirrors(ctx, s.StateDir, dirs, acquireLock)
+}
+
+// HoldMirrors keeps the mirrors at dirs under stateDir from being synced
+// until release is called: it takes, shared, the lock a push or a fetch
+// takes exclusively on each. It waits for a sync in progress until ctx
+// ends.
+func HoldMirrors(ctx context.Context, stateDir string, dirs ...string) (release func() error, err error) {
+	if !cleanAbs(stateDir) {
+		return nil, errors.New("nodesync: the state directory must be an absolute, clean path")
+	}
+	resolved := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if !cleanAbs(dir) {
+			return nil, fmt.Errorf("nodesync: mirror %q must be an absolute, clean path", clipMessage(dir))
+		}
+		r, err := realPath(dir)
+		if err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, r)
+	}
+	return lockMirrors(ctx, stateDir, resolved, acquireSharedLock)
+}
+
+// lockMirrors takes the lock of each of dirs once through acquire, in the
+// order of their lock paths. Every holder takes them in that order, so two
+// holders of several locks can't deadlock.
+func lockMirrors(ctx context.Context, stateDir string, dirs []string,
+	acquire func(context.Context, string) (func() error, error),
+) (release func() error, err error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
 	}
 	paths := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
-		paths = append(paths, s.lockPath(dir))
+		paths = append(paths, mirrorLockPath(stateDir, dir))
 	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
@@ -195,7 +231,7 @@ func (s *Server) lock(ctx context.Context, dirs ...string) (release func() error
 		return errors.Join(errs...)
 	}
 	for _, path := range paths {
-		r, err := acquireLock(ctx, path)
+		r, err := acquire(ctx, path)
 		if err != nil {
 			return nil, errors.Join(err, releaseAll())
 		}
