@@ -131,6 +131,9 @@ func finishedRootsError(err error, node string, reports []nodesync.RootReport) e
 	if e, ok := errors.AsType[*coord.Error](err); ok {
 		code, message = e.Code, cmp.Or(e.Message, e.Code)
 	}
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
 	return &coord.Error{Code: code, Message: singleLine(message + " " + strings.Join(notes, " "))}
 }
 

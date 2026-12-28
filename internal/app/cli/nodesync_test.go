@@ -722,7 +722,7 @@ func TestProjectSyncerNamesCaptureBeforeFailure(t *testing.T) {
 	e, ok := errors.AsType[*coord.Error](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, nodesync.CodeInUse, e.Code)
-	assert.Regexp(t, `^[^\n]*instance fixer is running in lib[^\n]* Before that, build's changes in `+
+	assert.Regexp(t, `^[^\n]*instance fixer is running in lib[^\n]*\. Before that, build's changes in `+
 		regexp.QuoteMeta(project)+` were saved as [0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\. Synced before the failure: `+
 		regexp.QuoteMeta(project)+`\.$`, e.Message)
 	require.ErrorContains(t, wait(), "fixer", "the node didn't refuse the extra root")
@@ -738,7 +738,7 @@ func TestFinishedRootsError(t *testing.T) {
 	e, ok := errors.AsType[*coord.Error](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, nodesync.CodeInUse, e.Code)
-	assert.Equal(t, "instance x is running | in /home/u/other"+
+	assert.Equal(t, "instance x is running | in /home/u/other."+
 		" Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d."+
 		" Before that, n64's own commits in /home/u/lib were kept under refs/tau/kept/20261228T081500Z-5e6f7a8b."+
 		" Synced before the failure: /home/u/app, /home/u/lib, /home/u/plain.", e.Message)
@@ -747,12 +747,12 @@ func TestFinishedRootsError(t *testing.T) {
 	e, ok = errors.AsType[*coord.Error](finishedRootsError(plain, "n64", reports[:1]))
 	require.True(t, ok)
 	assert.Equal(t, coord.CodeSyncFailed, e.Code)
-	assert.Equal(t, "connection lost Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d."+
+	assert.Equal(t, "connection lost. Before that, n64's changes in /home/u/app were saved as 20261228T081500Z-1a2b3c4d."+
 		" Synced before the failure: /home/u/app.", e.Message)
 
 	e, ok = errors.AsType[*coord.Error](finishedRootsError(plain, "n64", reports[2:]))
 	require.True(t, ok)
-	assert.Equal(t, "connection lost Synced before the failure: /home/u/plain.", e.Message,
+	assert.Equal(t, "connection lost. Synced before the failure: /home/u/plain.", e.Message,
 		"a root that saved nothing went unmentioned")
 	assert.Same(t, plain, finishedRootsError(plain, "n64", nil))
 }
@@ -766,5 +766,5 @@ func TestFinishedRootsErrorNamesEverySyncedRoot(t *testing.T) {
 	e, ok := errors.AsType[*coord.Error](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, nodesync.CodeInUse, e.Code)
-	assert.Equal(t, "instance fixer is running in /home/u/tools Synced before the failure: /home/u/app, /home/u/lib.", e.Message)
+	assert.Equal(t, "instance fixer is running in /home/u/tools. Synced before the failure: /home/u/app, /home/u/lib.", e.Message)
 }
