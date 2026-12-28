@@ -159,7 +159,7 @@ func Fetch(ctx context.Context, conn io.ReadWriter, origin Origin, root Root, ca
 		return report, err
 	}
 	if capture != "" && !capturePattern.MatchString(capture) {
-		return report, errorf(CodeInvalidRequest, "captured snapshot name %q must match %s", clipMessage(capture), capturePattern)
+		return report, errorf(CodeInvalidRequest, "%q isn't the name of a captured snapshot", clipMessage(capture))
 	}
 	proj, err := openProject(ctx, root.Dir)
 	if err != nil {
