@@ -845,8 +845,17 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 		t.Fatalf("list_sessions = %v, want %s", refused, coord.CodeInvalidFrame)
 	}
 
-	// The refused listing never reached the coordinator, so this is next.
-	relaySend(t, conn, `{"type":"start_instance","id":"start","cwd":"/work/a","node":"n64","session_id":"s"}`)
+	for _, op := range []string{coord.TypeStartInstance, coord.TypeStartUnsafeInstance} {
+		relaySend(t, conn, `{"type":"`+op+`","id":"on-node","cwd":"/work/a","node":"n64"}`)
+		refused = relayResponse(t, conn, "on-node")
+		e, _ := refused["error"].(map[string]any)
+		if e["code"] != coord.CodeUnavailable || e["message"] != "starting an instance on another node isn't available through this bridge" {
+			t.Fatalf("%s on a node = %v, want %s refusal", op, refused, coord.CodeUnavailable)
+		}
+	}
+
+	// None of the refused frames reached the coordinator, so this is next.
+	relaySend(t, conn, `{"type":"start_instance","id":"start","cwd":"/work/a","session_id":"s"}`)
 	relayResponse(t, conn, "start")
 	select {
 	case f := <-requests:

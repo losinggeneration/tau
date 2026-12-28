@@ -327,6 +327,9 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	if in.RequestID != "" && !coord.ValidOperationRequestID(in.Type, in.RequestID) {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "invalid request_id for operation"}
 	}
+	if (in.Type == coord.TypeStartInstance || in.Type == coord.TypeStartUnsafeInstance) && in.Node != "" {
+		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeUnavailable, Message: "starting an instance on another node isn't available through this bridge"}
+	}
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {
 	case coord.TypeListInstances, coord.TypeListNodes, coord.TypeSyncProject, coord.TypeWatchInstances, coord.TypeUnwatchInstances, coord.TypeStartInstance, coord.TypeAttach,
