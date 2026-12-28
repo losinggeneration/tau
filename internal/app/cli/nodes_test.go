@@ -8,7 +8,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,11 +19,22 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/rpc/coord"
 )
 
-func TestNodeStoreAddListRemove(t *testing.T) {
+// nodePolicyDir returns a directory only the current user can write. The
+// store refuses one group or others can write, and a temporary directory's
+// mode follows the umask.
+func nodePolicyDir(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	return dir
+}
+
+func TestNodeStoreAddListRemove(t *testing.T) {
+	dir := nodePolicyDir(t)
 	store := newNodeStore(dir)
 
 	nodes, err := store.List()
@@ -32,34 +46,208 @@ func TestNodeStoreAddListRemove(t *testing.T) {
 
 	build := nodeConfig{Name: "build", Destination: "user@build.example.com"}
 	web := nodeConfig{Name: "web-1", Destination: "web", Command: "~/.local/bin/tau"}
-	require.NoError(t, store.Add(build))
-	require.NoError(t, store.Add(web))
+	require.NoError(t, store.Add(t.Context(), build))
+	require.NoError(t, store.Add(t.Context(), web))
 
 	nodes, err = store.List()
 	require.NoError(t, err)
 	assert.Equal(t, []nodeConfig{build, web}, nodes)
 
-	info, err := os.Stat(filepath.Join(dir, "nodes", "nodes.json"))
+	info, err := os.Stat(filepath.Join(dir, "nodes.json"))
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
-	info, err = os.Stat(filepath.Join(dir, "nodes"))
+	info, err = os.Stat(filepath.Join(dir, "nodes.json.lock"))
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
-	data, err := os.ReadFile(filepath.Join(dir, "nodes", "nodes.json"))
+	data, err := os.ReadFile(filepath.Join(dir, "nodes.json"))
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), `"command": ""`, "an empty command is omitted")
 
-	found, err := store.Remove("build")
+	found, err := store.Remove(t.Context(), "build")
 	require.NoError(t, err)
 	assert.True(t, found)
-	found, err = store.Remove("build")
+	found, err = store.Remove(t.Context(), "build")
 	require.NoError(t, err)
 	assert.False(t, found)
 
 	nodes, err = store.List()
 	require.NoError(t, err)
 	assert.Equal(t, []nodeConfig{web}, nodes)
+}
+
+func TestNodeStoreCreatesPrivateDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tau-sandbox")
+	store := newNodeStore(dir)
+	nodes, err := store.List()
+	require.NoError(t, err)
+	assert.Empty(t, nodes, "a missing directory lists nothing")
+
+	require.NoError(t, store.Add(t.Context(), nodeConfig{Name: "build", Destination: "build"}))
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	nodes, err = store.List()
+	require.NoError(t, err)
+	assert.Equal(t, []nodeConfig{{Name: "build", Destination: "build"}}, nodes)
+}
+
+func TestNodeStoreRefusesUnsafeFiles(t *testing.T) {
+	valid := []byte(`{"nodes":[{"name":"a","destination":"h"}]}`)
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, base string) (dir string)
+		want  string
+	}{
+		{name: "symlinked file", setup: func(t *testing.T, base string) string {
+			dir := filepath.Join(base, "policy")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			target := filepath.Join(base, "elsewhere.json")
+			require.NoError(t, os.WriteFile(target, valid, 0o600))
+			require.NoError(t, os.Symlink(target, filepath.Join(dir, "nodes.json")))
+			return dir
+		}, want: "symbolic link"},
+		{name: "FIFO", setup: func(t *testing.T, base string) string {
+			dir := filepath.Join(base, "policy")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "nodes.json"), 0o600))
+			return dir
+		}, want: "not a regular file"},
+		{name: "directory named nodes.json", setup: func(t *testing.T, base string) string {
+			dir := filepath.Join(base, "policy")
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "nodes.json"), 0o700))
+			return dir
+		}, want: "not a regular file"},
+		{name: "group-writable file", setup: func(t *testing.T, base string) string {
+			dir := filepath.Join(base, "policy")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			path := filepath.Join(dir, "nodes.json")
+			require.NoError(t, os.WriteFile(path, valid, 0o600))
+			require.NoError(t, os.Chmod(path, 0o620))
+			return dir
+		}, want: "must not be able to write"},
+		{name: "symlinked directory", setup: func(t *testing.T, base string) string {
+			target := filepath.Join(base, "real")
+			require.NoError(t, os.Mkdir(target, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(target, "nodes.json"), valid, 0o600))
+			link := filepath.Join(base, "policy")
+			require.NoError(t, os.Symlink(target, link))
+			return link
+		}, want: "symbolic link"},
+		{name: "group-writable directory", setup: func(t *testing.T, base string) string {
+			dir := filepath.Join(base, "policy")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "nodes.json"), valid, 0o600))
+			require.NoError(t, os.Chmod(dir, 0o770))
+			return dir
+		}, want: "must not be able to write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newNodeStore(tc.setup(t, t.TempDir()))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, err := store.List()
+				assert.ErrorContains(t, err, tc.want)
+				peers, err := store.Peers()
+				assert.ErrorContains(t, err, tc.want)
+				assert.Empty(t, peers)
+				assert.ErrorContains(t, store.Add(t.Context(), nodeConfig{Name: "b", Destination: "h"}), tc.want, "add must not replace an unsafe file")
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("reading the node configuration blocked")
+			}
+		})
+	}
+}
+
+func TestDaemonNodeList(t *testing.T) {
+	peers, err := daemonNodeList(func() (string, error) { return "", errors.New("no home directory") })()
+	require.NoError(t, err)
+	assert.Empty(t, peers, "a daemon without a policy directory has no nodes")
+
+	dir := nodePolicyDir(t)
+	require.NoError(t, newNodeStore(dir).Add(t.Context(), nodeConfig{Name: "build", Destination: "build"}))
+	peers, err = daemonNodeList(func() (string, error) { return dir, nil })()
+	require.NoError(t, err)
+	assert.Equal(t, []coord.Peer{{Name: "build", Destination: "build"}}, peers)
+}
+
+func TestNodeStoreConcurrentWriters(t *testing.T) {
+	dir := nodePolicyDir(t)
+	first, second := newNodeStore(dir), newNodeStore(dir)
+	// Leave room under the node limit for the add in the second phase.
+	const rounds = 6
+	var wg sync.WaitGroup
+	for _, w := range []struct {
+		store  *nodeStore
+		prefix string
+	}{{first, "a"}, {second, "b"}} {
+		wg.Go(func() {
+			for i := range rounds {
+				assert.NoError(t, w.store.Add(t.Context(), nodeConfig{Name: fmt.Sprintf("%s%d", w.prefix, i), Destination: "h"}))
+			}
+		})
+	}
+	wg.Wait()
+	nodes, err := first.List()
+	require.NoError(t, err)
+	assert.Len(t, nodes, 2*rounds, "a concurrent add was lost")
+
+	for i := range 24 {
+		keep := fmt.Sprintf("keep%d", i)
+		var wg sync.WaitGroup
+		wg.Go(func() { assert.NoError(t, first.Add(t.Context(), nodeConfig{Name: keep, Destination: "h"})) })
+		wg.Go(func() {
+			_, err := second.Remove(t.Context(), fmt.Sprintf("a%d", i%rounds))
+			assert.NoError(t, err)
+		})
+		wg.Wait()
+		nodes, err := second.List()
+		require.NoError(t, err)
+		require.True(t, slices.ContainsFunc(nodes, func(n nodeConfig) bool { return n.Name == keep }), "a concurrent remove lost the add of %s", keep)
+		_, err = first.Remove(t.Context(), keep)
+		require.NoError(t, err)
+		if i%rounds == rounds-1 {
+			for j := range rounds {
+				require.NoError(t, first.Add(t.Context(), nodeConfig{Name: fmt.Sprintf("a%d", j), Destination: "h"}))
+			}
+		}
+	}
+}
+
+func TestNodeStoreLargestConfigurationRoundTrips(t *testing.T) {
+	store := newNodeStore(nodePolicyDir(t))
+	escaped := strings.Repeat("<>&", maxNodeCommandBytes)
+	var want []nodeConfig
+	for i := range maxConfiguredNodes {
+		n := nodeConfig{
+			Name:        fmt.Sprintf("%02d", i) + strings.Repeat("n", 61),
+			Destination: escaped[:maxNodeDestinationBytes],
+			Command:     escaped[:maxNodeCommandBytes],
+		}
+		require.NoError(t, store.Add(t.Context(), n))
+		want = append(want, n)
+	}
+	info, err := os.Stat(store.path)
+	require.NoError(t, err)
+	assert.Greater(t, info.Size(), int64(64<<10), "the list should exceed the old limit")
+	nodes, err := store.List()
+	require.NoError(t, err)
+	assert.Equal(t, want, nodes)
+}
+
+func TestNodeStoreSaveRefusesOversizedList(t *testing.T) {
+	store := newNodeStore(nodePolicyDir(t))
+	kept := nodeConfig{Name: "build", Destination: "h"}
+	require.NoError(t, store.Add(t.Context(), kept))
+	huge := []nodeConfig{{Name: "big", Destination: "h", Command: strings.Repeat("c", maxNodeFileBytes)}}
+	require.ErrorContains(t, store.save(huge), "at most")
+	nodes, err := store.List()
+	require.NoError(t, err)
+	assert.Equal(t, []nodeConfig{kept}, nodes, "an oversized list replaced the file")
 }
 
 func TestNodeStoreRejectsInvalidNodes(t *testing.T) {
@@ -84,8 +272,8 @@ func TestNodeStoreRejectsInvalidNodes(t *testing.T) {
 		{name: "command with a control character", node: nodeConfig{Name: "a", Destination: "h", Command: "tau\x1b"}, want: "control characters"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := newNodeStore(t.TempDir())
-			require.ErrorContains(t, store.Add(tc.node), tc.want)
+			store := newNodeStore(nodePolicyDir(t))
+			require.ErrorContains(t, store.Add(t.Context(), tc.node), tc.want)
 			nodes, err := store.List()
 			require.NoError(t, err)
 			assert.Empty(t, nodes)
@@ -93,18 +281,18 @@ func TestNodeStoreRejectsInvalidNodes(t *testing.T) {
 	}
 
 	accepted := nodeConfig{Name: "a0._-z", Destination: strings.Repeat("h", 255), Command: "/opt/my tau/it's tau"}
-	require.NoError(t, newNodeStore(t.TempDir()).Add(accepted))
+	require.NoError(t, newNodeStore(nodePolicyDir(t)).Add(t.Context(), accepted))
 }
 
 func TestNodeStoreRejectsDuplicateAndSeventeenthNode(t *testing.T) {
-	store := newNodeStore(t.TempDir())
+	store := newNodeStore(nodePolicyDir(t))
 	for i := range maxConfiguredNodes {
-		require.NoError(t, store.Add(nodeConfig{Name: fmt.Sprintf("n%d", i), Destination: "h"}))
+		require.NoError(t, store.Add(t.Context(), nodeConfig{Name: fmt.Sprintf("n%d", i), Destination: "h"}))
 	}
-	err := store.Add(nodeConfig{Name: "n0", Destination: "other"})
+	err := store.Add(t.Context(), nodeConfig{Name: "n0", Destination: "other"})
 	require.ErrorIs(t, err, errNodeExists)
 	assert.Contains(t, err.Error(), "tau node remove n0")
-	require.ErrorIs(t, store.Add(nodeConfig{Name: "n16", Destination: "h"}), errTooManyNodes)
+	require.ErrorIs(t, store.Add(t.Context(), nodeConfig{Name: "n16", Destination: "h"}), errTooManyNodes)
 
 	nodes, err := store.List()
 	require.NoError(t, err)
@@ -130,61 +318,60 @@ func TestNodeStoreLoadErrors(t *testing.T) {
 		{name: "too many nodes", data: `{"nodes":[` + strings.Join(seventeen, ",") + `]}`, want: "at most 16"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			require.NoError(t, os.MkdirAll(filepath.Join(dir, "nodes"), 0o700))
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "nodes", "nodes.json"), []byte(tc.data), 0o600))
+			dir := nodePolicyDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "nodes.json"), []byte(tc.data), 0o600))
 			store := newNodeStore(dir)
 
 			_, err := store.List()
 			require.ErrorContains(t, err, tc.want)
 			_, err = store.Peers()
 			require.ErrorContains(t, err, tc.want)
-			require.Error(t, store.Add(nodeConfig{Name: "b", Destination: "h"}), "add must not overwrite an invalid file")
+			require.Error(t, store.Add(t.Context(), nodeConfig{Name: "b", Destination: "h"}), "add must not overwrite an invalid file")
 		})
 	}
 }
 
 func TestNodeStorePeersFollowsOtherWriters(t *testing.T) {
-	dir := t.TempDir()
+	dir := nodePolicyDir(t)
 	daemon, writer := newNodeStore(dir), newNodeStore(dir)
 
 	peers, err := daemon.Peers()
 	require.NoError(t, err)
 	assert.Empty(t, peers)
 
-	require.NoError(t, writer.Add(nodeConfig{Name: "build", Destination: "user@build", Command: "/opt/tau"}))
+	require.NoError(t, writer.Add(t.Context(), nodeConfig{Name: "build", Destination: "user@build", Command: "/opt/tau"}))
 	peers, err = daemon.Peers()
 	require.NoError(t, err)
 	assert.Equal(t, []coord.Peer{{Name: "build", Destination: "user@build", Command: "/opt/tau"}}, peers)
 
-	require.NoError(t, writer.Add(nodeConfig{Name: "web", Destination: "web"}))
+	require.NoError(t, writer.Add(t.Context(), nodeConfig{Name: "web", Destination: "web"}))
 	peers, err = daemon.Peers()
 	require.NoError(t, err)
 	assert.Len(t, peers, 2)
 
-	_, err = writer.Remove("build")
+	_, err = writer.Remove(t.Context(), "build")
 	require.NoError(t, err)
 	peers, err = daemon.Peers()
 	require.NoError(t, err)
 	assert.Equal(t, []coord.Peer{{Name: "web", Destination: "web"}}, peers)
 
-	require.NoError(t, os.Remove(filepath.Join(dir, "nodes", "nodes.json")))
+	require.NoError(t, os.Remove(filepath.Join(dir, "nodes.json")))
 	peers, err = daemon.Peers()
 	require.NoError(t, err)
 	assert.Empty(t, peers)
 }
 
 func TestNodeStorePeersSkipsUnchangedFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := nodePolicyDir(t)
 	store := newNodeStore(dir)
-	require.NoError(t, store.Add(nodeConfig{Name: "build", Destination: "user@build"}))
+	require.NoError(t, store.Add(t.Context(), nodeConfig{Name: "build", Destination: "user@build"}))
 	want, err := store.Peers()
 	require.NoError(t, err)
 
 	// Rewrite the same file in place with unparseable bytes of the same
 	// size and restore its modification time, so only a reparse would
 	// notice.
-	path := filepath.Join(dir, "nodes", "nodes.json")
+	path := filepath.Join(dir, "nodes.json")
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte(" "), int(info.Size())), 0o600))
@@ -217,8 +404,10 @@ func nodeExitCode(t *testing.T, err error) int {
 }
 
 func TestNodeCommands(t *testing.T) {
-	cfg := t.TempDir()
-	t.Setenv("TAU_CONFIG_DIR", cfg)
+	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	policy, err := sandbox.Dir()
+	require.NoError(t, err)
 
 	out, err := runNodeCommand(t, "list")
 	require.NoError(t, err)
@@ -239,7 +428,7 @@ func TestNodeCommands(t *testing.T) {
 	assert.Equal(t, []string{"build", "user@build.example.com", "tau"}, strings.Fields(lines[1]))
 	assert.Equal(t, []string{"web", "web", "~/.local/bin/tau"}, strings.Fields(lines[2]))
 
-	nodes, err := newNodeStore(cfg).List()
+	nodes, err := newNodeStore(policy).List()
 	require.NoError(t, err)
 	assert.Equal(t, []nodeConfig{{Name: "build", Destination: "user@build.example.com"}, {Name: "web", Destination: "web", Command: "~/.local/bin/tau"}}, nodes)
 
@@ -265,7 +454,7 @@ func TestNodeCommands(t *testing.T) {
 		assert.Equal(t, ExitUserError, nodeExitCode(t, err), "tau node %v", args)
 	}
 
-	require.NoError(t, os.WriteFile(filepath.Join(cfg, "nodes", "nodes.json"), []byte("{"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(policy, "nodes.json"), []byte("{"), 0o600))
 	_, err = runNodeCommand(t, "list")
 	assert.Equal(t, ExitSubsystemError, nodeExitCode(t, err), "a corrupt file is a subsystem failure")
 }
@@ -364,7 +553,7 @@ func TestNodeStatusFromCoordinator(t *testing.T) {
 		coord.WithPeers(
 			func() ([]coord.Peer, error) { return []coord.Peer{{Name: "build", Destination: "user@build"}}, nil },
 			func(context.Context, coord.Peer) (net.Conn, error) {
-				return nil, nodeLinkError(coord.NodeAuthFailed, msgSSHAuth)
+				return nil, nodeLinkError(coord.NodeAuthFailed, msgSSHAuth, "")
 			},
 		),
 	)

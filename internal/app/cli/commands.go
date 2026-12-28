@@ -374,7 +374,10 @@ var daemonCmd = &cli.Command{
 			Name:   "link",
 			Usage:  "Connect standard input and output to the local coordinator, for another node's daemon",
 			Hidden: true,
-			Flags:  []cli.Flag{&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"}},
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
+				&cli.BoolFlag{Name: "peer", Usage: "Required: carry a peer link from another node's daemon"},
+			},
 			Action: runDaemonLink,
 		},
 	},
@@ -392,7 +395,7 @@ var nodeCmd = &cli.Command{
 		  ssh -o BatchMode=yes <ssh-destination> true
 
 		The node needs Tau installed and 'tau daemon' running. The daemon runs
-		'tau daemon link' on the node through a non-interactive shell, which
+		'tau daemon link --peer' on the node through a non-interactive shell, which
 		doesn't read ~/.profile; Debian's default ~/.bashrc also stops early for
 		it. So a Tau in ~/.local/bin is usually not on that PATH. Name it with
 		--command, quoting a leading ~ so the node expands it:
@@ -400,8 +403,11 @@ var nodeCmd = &cli.Command{
 		  tau node add build user@build.example.com --command '~/.local/bin/tau'
 		  tau node status
 
-		A running daemon picks up changes within a few seconds. Agents in the
-		sandbox can't change the node list.`,
+		The node list belongs to your user, not to a configuration directory:
+		it is nodes.json in the sandbox policy directory, usually
+		~/.config/tau-sandbox. Tau never mounts that directory into the
+		sandbox, so agents there can't read or change the list. A running
+		daemon picks up changes within a few seconds.`,
 	Commands: []*cli.Command{
 		{
 			Name:      "add",

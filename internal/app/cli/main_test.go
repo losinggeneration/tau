@@ -1837,10 +1837,26 @@ func TestDaemonTokenAddListRevoke(t *testing.T) {
 }
 
 func TestRunDaemonRejectsPositionalArguments(t *testing.T) {
+	// If the guard regressed, a coordinator would start here. Keep it on
+	// temporary state, without restoring instances, and bound how long it
+	// can run.
+	t.Setenv("TAU_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	socket := filepath.Join(t.TempDir(), "c.sock")
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
 	cmd := newRootCommand()
 	cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
-	err := cmd.Run(t.Context(), []string{"tau", "daemon", "--socket", socket, "bogus"})
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Run(ctx, []string{"tau", "daemon", "--socket", socket, "--restore-instances=false", "bogus"})
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("tau daemon with a positional argument did not return")
+	}
 	require.Error(t, err)
 	assert.Equal(t, ExitUserError, nodeExitCode(t, err))
 	assert.Contains(t, err.Error(), `"bogus"`)

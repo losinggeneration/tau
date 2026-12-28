@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,8 +22,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gofrs/flock"
 	"github.com/urfave/cli/v3"
 
+	"github.com/losinggeneration/tau/internal/sandbox"
 	rpcclient "github.com/losinggeneration/tau/rpc/client"
 	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/rpc/server"
@@ -32,7 +35,11 @@ const (
 	maxConfiguredNodes      = 16
 	maxNodeDestinationBytes = 255
 	maxNodeCommandBytes     = 1024
-	maxNodeFileBytes        = 64 << 10
+	// maxNodeFileBytes fits the largest valid list even when JSON escapes
+	// every byte of every destination and command to six bytes.
+	maxNodeFileBytes = 256 << 10
+	nodesFileName    = "nodes.json"
+	nodeLockRetry    = 10 * time.Millisecond
 )
 
 var nodeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
@@ -54,23 +61,39 @@ type nodesFile struct {
 	Nodes []nodeConfig `json:"nodes"`
 }
 
-// nodeStore keeps the configured nodes in <config dir>/nodes/nodes.json. The
-// directory is read-only inside the sandbox, so only the CLI outside it
-// changes the file, and the daemon rereads it when it changes.
+// nodeStore keeps the configured nodes in nodes.json in the sandbox policy
+// directory, one list per user. Tau never mounts that directory into a
+// sandbox, so only Tau outside the sandbox changes the file, and the daemon
+// rereads it when it changes.
 type nodeStore struct {
-	path string
+	dir, path string
 
 	mu       sync.Mutex
 	snapshot os.FileInfo
 	peers    []coord.Peer
 }
 
-func newNodeStore(cfgDir string) *nodeStore {
-	return &nodeStore{path: filepath.Join(cfgDir, "nodes", "nodes.json")}
+func newNodeStore(policyDir string) *nodeStore {
+	return &nodeStore{dir: policyDir, path: filepath.Join(policyDir, nodesFileName)}
 }
 
-func defaultNodeStore() *nodeStore {
-	return newNodeStore(configDir())
+func defaultNodeStore() (*nodeStore, error) {
+	dir, err := sandbox.Dir()
+	if err != nil {
+		return nil, fmt.Errorf("locate node configuration: %w", err)
+	}
+	return newNodeStore(dir), nil
+}
+
+// daemonNodeList returns the daemon's source of configured nodes. A daemon
+// that can't locate the policy directory still starts, with no nodes.
+func daemonNodeList(policyDir func() (string, error)) coord.PeerListFunc {
+	dir, err := policyDir()
+	if err != nil {
+		slog.Warn("nodes disabled: locate node configuration", "error", err)
+		return func() ([]coord.Peer, error) { return nil, nil }
+	}
+	return newNodeStore(dir).Peers
 }
 
 // List returns the configured nodes in the order they were added.
@@ -83,53 +106,81 @@ func (s *nodeStore) List() ([]nodeConfig, error) {
 
 // Add appends n. It fails with errNodeExists when the name is taken and with
 // errTooManyNodes when the list is full.
-func (s *nodeStore) Add(n nodeConfig) error {
+func (s *nodeStore) Add(ctx context.Context, n nodeConfig) error {
 	if err := validateNode(n); err != nil {
 		return err
 	}
+	return s.update(ctx, func(nodes []nodeConfig) ([]nodeConfig, error) {
+		if slices.ContainsFunc(nodes, func(existing nodeConfig) bool { return existing.Name == n.Name }) {
+			return nil, fmt.Errorf("node %s %w; remove it first with: tau node remove %s", n.Name, errNodeExists, n.Name)
+		}
+		if len(nodes) >= maxConfiguredNodes {
+			return nil, errTooManyNodes
+		}
+		return append(slices.Clone(nodes), n), nil
+	})
+}
+
+// Remove deletes the named node and reports whether it existed.
+func (s *nodeStore) Remove(ctx context.Context, name string) (bool, error) {
+	var found bool
+	err := s.update(ctx, func(nodes []nodeConfig) ([]nodeConfig, error) {
+		kept := slices.DeleteFunc(slices.Clone(nodes), func(n nodeConfig) bool { return n.Name == name })
+		found = len(kept) != len(nodes)
+		return kept, nil
+	})
+	return found, err
+}
+
+// update applies change to the stored nodes while holding a lock every Tau
+// process shares, so concurrent commands can't lose each other's changes.
+// Readers skip the lock because saving replaces the file atomically.
+func (s *nodeStore) update(ctx context.Context, change func([]nodeConfig) ([]nodeConfig, error)) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return fmt.Errorf("create node configuration directory: %w", err)
+	}
+	if _, err := s.checkDir(); err != nil {
+		return err
+	}
+	lock := flock.New(filepath.Join(s.dir, nodesFileName+".lock"), flock.SetPermissions(0o600))
+	locked, err := lock.TryLockContext(ctx, nodeLockRetry)
+	if err != nil {
+		return fmt.Errorf("lock node configuration: %w", err)
+	}
+	if !locked {
+		return errors.New("lock node configuration: not acquired")
+	}
+	defer func() {
+		if unlockErr := lock.Close(); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlock node configuration: %w", unlockErr))
+		}
+	}()
 	nodes, _, err := s.read()
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(nodes, func(existing nodeConfig) bool { return existing.Name == n.Name }) {
-		return fmt.Errorf("node %s %w; remove it first with: tau node remove %s", n.Name, errNodeExists, n.Name)
-	}
-	if len(nodes) >= maxConfiguredNodes {
-		return errTooManyNodes
-	}
-	return s.save(append(nodes, n))
-}
-
-// Remove deletes the named node and reports whether it existed.
-func (s *nodeStore) Remove(name string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nodes, _, err := s.read()
+	changed, err := change(nodes)
 	if err != nil {
-		return false, err
+		return err
 	}
-	kept := slices.DeleteFunc(slices.Clone(nodes), func(n nodeConfig) bool { return n.Name == name })
-	if len(kept) == len(nodes) {
-		return false, nil
+	if slices.Equal(nodes, changed) {
+		return nil
 	}
-	return true, s.save(kept)
+	return s.save(changed)
 }
 
 // Peers returns the configured nodes for the coordinator, which calls it every
-// few seconds. It stats the file each time and parses it again only when the
+// few seconds. It checks the file each time and parses it again only when the
 // file was replaced or modified.
 func (s *nodeStore) Peers() ([]coord.Peer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	info, err := os.Stat(s.path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	info, exists, err := s.stat()
+	if err != nil || !exists {
 		s.snapshot, s.peers = nil, nil
-		return nil, nil
-	case err != nil:
-		return nil, fmt.Errorf("inspect node configuration: %w", err)
+		return nil, err
 	}
 	if s.snapshot != nil && sameFileVersion(s.snapshot, info) {
 		return slices.Clone(s.peers), nil
@@ -148,17 +199,76 @@ func (s *nodeStore) Peers() ([]coord.Peer, error) {
 }
 
 func sameFileVersion(a, b os.FileInfo) bool {
-	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	return os.SameFile(a, b) && a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+// stat returns the node file's metadata without following a symlink, and
+// whether the file exists.
+func (s *nodeStore) stat() (os.FileInfo, bool, error) {
+	exists, err := s.checkDir()
+	if err != nil || !exists {
+		return nil, false, err
+	}
+	info, err := os.Lstat(s.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, fmt.Errorf("inspect node configuration: %w", err)
+	}
+	return info, true, nil
+}
+
+// checkDir reports whether the policy directory exists. It refuses a
+// directory that a symlink or another user could redirect.
+func (s *nodeStore) checkDir() (bool, error) {
+	info, err := os.Lstat(s.dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("inspect node configuration directory: %w", err)
+	case info.Mode()&os.ModeSymlink != 0:
+		return false, fmt.Errorf("node configuration directory %s is a symbolic link; it must be a real directory", s.dir)
+	case !info.IsDir():
+		return false, fmt.Errorf("node configuration directory %s is not a directory", s.dir)
+	}
+	if err := checkUserWritableOnly(s.dir, info); err != nil {
+		return false, fmt.Errorf("node configuration directory: %w", err)
+	}
+	return true, nil
+}
+
+// checkUserWritableOnly refuses a path the current user doesn't own, or one
+// that group or others can write.
+func checkUserWritableOnly(path string, info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("%s is not owned by the current user", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("%s has mode %o; group and others must not be able to write it", path, perm)
+	}
+	return nil
 }
 
 // read returns the stored nodes and the metadata of the file it parsed. A
-// missing file is an empty list with no metadata.
+// missing file is an empty list with no metadata. The daemon acts on this
+// file, so it must be a regular file only the current user can change.
 func (s *nodeStore) read() (_ []nodeConfig, _ os.FileInfo, err error) {
-	file, err := os.Open(s.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
+	exists, err := s.checkDir()
+	if err != nil || !exists {
+		return nil, nil, err
 	}
-	if err != nil {
+	// O_NONBLOCK keeps a FIFO from blocking the open. The type is checked on
+	// the opened descriptor, so nothing can be swapped in after the check.
+	file, err := os.OpenFile(s.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, nil
+	case errors.Is(err, syscall.ELOOP):
+		return nil, nil, fmt.Errorf("node configuration %s is a symbolic link; it must be a regular file", s.path)
+	case err != nil:
 		return nil, nil, fmt.Errorf("open node configuration: %w", err)
 	}
 	defer func() {
@@ -171,6 +281,12 @@ func (s *nodeStore) read() (_ []nodeConfig, _ os.FileInfo, err error) {
 	info, err := file.Stat()
 	if err != nil {
 		return nil, nil, fmt.Errorf("inspect node configuration: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("node configuration %s is not a regular file", s.path)
+	}
+	if err := checkUserWritableOnly(s.path, info); err != nil {
+		return nil, nil, fmt.Errorf("node configuration: %w", err)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxNodeFileBytes+1))
 	if err != nil {
@@ -202,10 +318,9 @@ func decodeNodes(data []byte) ([]nodeConfig, error) {
 	return f.Nodes, nil
 }
 
+// save replaces the node file. It refuses an encoding that reading would
+// reject, so a saved list always loads again.
 func (s *nodeStore) save(nodes []nodeConfig) error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return fmt.Errorf("create node configuration directory: %w", err)
-	}
 	if nodes == nil {
 		nodes = []nodeConfig{}
 	}
@@ -213,7 +328,11 @@ func (s *nodeStore) save(nodes []nodeConfig) error {
 	if err != nil {
 		return fmt.Errorf("encode node configuration: %w", err)
 	}
-	if err := writeFileAtomic(s.path, append(data, '\n')); err != nil {
+	data = append(data, '\n')
+	if len(data) > maxNodeFileBytes {
+		return fmt.Errorf("node configuration would be %d bytes; at most %d are supported", len(data), maxNodeFileBytes)
+	}
+	if err := writeFileAtomic(s.path, data); err != nil {
 		return fmt.Errorf("save node configuration: %w", err)
 	}
 	return nil
@@ -264,7 +383,7 @@ func validateNode(n nodeConfig) error {
 	return nil
 }
 
-func runNodeAdd(_ context.Context, cmd *cli.Command) error {
+func runNodeAdd(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Args().Len() != 2 {
 		return cli.Exit("usage: tau node add <name> <ssh-destination> [--command <remote tau>]", ExitUserError)
 	}
@@ -272,7 +391,11 @@ func runNodeAdd(_ context.Context, cmd *cli.Command) error {
 	if err := validateNode(n); err != nil {
 		return cli.Exit(err.Error(), ExitUserError)
 	}
-	err := defaultNodeStore().Add(n)
+	store, err := defaultNodeStore()
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("add node: %v", err), ExitSubsystemError)
+	}
+	err = store.Add(ctx, n)
 	switch {
 	case errors.Is(err, errNodeExists) || errors.Is(err, errTooManyNodes):
 		return cli.Exit(fmt.Sprintf("add node: %v", err), ExitUserError)
@@ -283,12 +406,16 @@ func runNodeAdd(_ context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-func runNodeRemove(_ context.Context, cmd *cli.Command) error {
+func runNodeRemove(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Args().Len() != 1 {
 		return cli.Exit("usage: tau node remove <name>", ExitUserError)
 	}
 	name := cmd.Args().First()
-	found, err := defaultNodeStore().Remove(name)
+	store, err := defaultNodeStore()
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("remove node: %v", err), ExitSubsystemError)
+	}
+	found, err := store.Remove(ctx, name)
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("remove node: %v", err), ExitSubsystemError)
 	}
@@ -303,7 +430,11 @@ func runNodeList(_ context.Context, cmd *cli.Command) error {
 	if cmd.Args().Present() {
 		return cli.Exit("usage: tau node list", ExitUserError)
 	}
-	nodes, err := defaultNodeStore().List()
+	store, err := defaultNodeStore()
+	if err != nil {
+		return cli.Exit(fmt.Sprintf("list nodes: %v", err), ExitSubsystemError)
+	}
+	nodes, err := store.List()
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("list nodes: %v", err), ExitSubsystemError)
 	}

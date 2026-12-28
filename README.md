@@ -83,6 +83,11 @@ tau node status
 `tau node remove build` drops a node. A running daemon picks up changes
 within a few seconds.
 
+The node list is per user, shared by every tau configuration directory. It
+lives in `nodes.json` in the sandbox policy directory, `~/.config/tau-sandbox/`.
+tau never mounts that directory into the sandbox, so agents can't read or
+change which machines the daemon connects to.
+
 Each node needs tau installed and `tau daemon` running. The link uses your
 own OpenSSH configuration, keys and `known_hosts`. tau stores no credentials
 and never prompts, so `ssh -o BatchMode=yes user@build.example.com true` has
@@ -99,6 +104,12 @@ tau node add build user@build.example.com --command '~/.local/bin/tau'
 
 The node's shell startup files must not print anything for non-interactive
 shells, because the link carries tau's protocol over the same stream.
+
+On the node, you can limit the origin's key to node links with a forced
+command in `~/.ssh/authorized_keys`, such as
+`command="~/.local/bin/tau daemon link --peer",restrict ssh-ed25519 AAAA...`.
+That key can then only connect as a peer, which lets the origin see this
+node's status and nothing else: no instances, no shell, no forwarding.
 
 ## Packages
 

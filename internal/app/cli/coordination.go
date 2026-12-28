@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/ai"
+	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/logging"
 	"github.com/losinggeneration/tau/paths"
 	"github.com/losinggeneration/tau/rpc/coord"
@@ -92,7 +93,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe")}.node),
-		coord.WithPeers(newNodeStore(cfgDir).Peers, dialNode),
+		coord.WithPeers(daemonNodeList(sandbox.Dir), dialNode),
 	}
 	if !cmd.Bool("restore-instances") {
 		opts = append(opts, coord.WithoutInstanceRestore())

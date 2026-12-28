@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,12 +13,12 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/urfave/cli/v3"
 
@@ -29,18 +32,32 @@ var (
 	errCoordinatorUnavailable = errors.New("the coordinator isn't running")
 	// errLinkEnded wraps a copy failure after the link was established.
 	errLinkEnded = errors.New("link ended")
+	// errNotPeerLink reports input that doesn't start with a peer hello.
+	errNotPeerLink = errors.New("refused: this command only carries a peer link from another node's daemon")
 )
 
-// runDaemonLink handles `tau daemon link`, which another node's daemon runs
-// over SSH to reach this machine's coordinator.
+var (
+	// linkHelloTimeout bounds the wait for the first line of a link.
+	linkHelloTimeout = 10 * time.Second
+	// linkDrainTimeout bounds how long a link whose input ended waits for
+	// the copy to its output to finish.
+	linkDrainTimeout = time.Second
+)
+
+// runDaemonLink handles `tau daemon link --peer`, which another node's daemon
+// runs over SSH to reach this machine's coordinator. --peer exists so that a
+// Tau too old to have this command fails on the unknown flag instead of
+// starting a coordinator.
 func runDaemonLink(ctx context.Context, cmd *cli.Command) error {
-	if cmd.Args().Present() {
-		return cli.Exit("usage: tau daemon link [--socket <path>]", ExitUserError)
+	if cmd.Args().Present() || !cmd.Bool("peer") {
+		return cli.Exit("usage: tau daemon link --peer [--socket <path>]", ExitUserError)
 	}
 	err := linkCoordinator(ctx, cmp.Or(cmd.String("socket"), server.SocketPath()), os.Stdin, os.Stdout)
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, errNotPeerLink):
+		return cli.Exit(fmt.Sprintf("tau daemon link: %v", err), ExitUserError)
 	case errors.Is(err, errLinkEnded):
 		// The origin classifies a nonzero exit as a failed link, so a link
 		// that worked and then broke still exits 0.
@@ -52,10 +69,16 @@ func runDaemonLink(ctx context.Context, cmd *cli.Command) error {
 	return cli.Exit(fmt.Sprintf("tau daemon link: %v", err), ExitSubsystemError)
 }
 
-// linkCoordinator connects in and out to the coordinator socket at path and
-// copies both ways until either side closes, then closes the socket. Only
-// bytes from the socket are written to out. It never starts a coordinator.
+// linkCoordinator reads a peer hello from in, connects to the coordinator
+// socket at path, forwards the hello and then copies both ways until either
+// side closes. Only bytes from the socket are written to out. Input that
+// doesn't start with a peer hello never reaches the socket, so the link only
+// grants what the coordinator allows peers. It never starts a coordinator.
 func linkCoordinator(ctx context.Context, path string, in io.Reader, out io.Writer) error {
+	hello, rest, err := readPeerHello(ctx, in)
+	if err != nil {
+		return err
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -64,10 +87,13 @@ func linkCoordinator(ctx context.Context, path string, in io.Reader, out io.Writ
 		}
 		return fmt.Errorf("connect to the coordinator: %w", err)
 	}
+	if _, err := conn.Write(hello); err != nil {
+		return fmt.Errorf("%w: %w", errLinkEnded, errors.Join(err, conn.Close()))
+	}
 	toSocket := make(chan error, 1)
 	fromSocket := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(conn, in)
+		_, err := io.Copy(conn, rest)
 		toSocket <- err
 	}()
 	go func() {
@@ -79,10 +105,18 @@ func linkCoordinator(ctx context.Context, path string, in io.Reader, out io.Writ
 	select {
 	case copyErr = <-toSocket:
 		closeErr := conn.Close()
-		// Closing the socket ends the other copy with net.ErrClosed.
-		if err := <-fromSocket; !errors.Is(err, net.ErrClosed) {
-			copyErr = errors.Join(copyErr, err)
+		// Closing the socket ends the other copy with net.ErrClosed unless
+		// it is blocked writing to out. The process exits after the link,
+		// so a copy still blocked after the wait is abandoned.
+		timer := time.NewTimer(linkDrainTimeout)
+		select {
+		case err := <-fromSocket:
+			if !errors.Is(err, net.ErrClosed) {
+				copyErr = errors.Join(copyErr, err)
+			}
+		case <-timer.C:
 		}
+		timer.Stop()
 		copyErr = errors.Join(copyErr, closeErr)
 	case copyErr = <-fromSocket:
 		// The input copy may stay blocked reading in, which the caller owns;
@@ -97,6 +131,49 @@ func linkCoordinator(ctx context.Context, path string, in io.Reader, out io.Writ
 	return nil
 }
 
+// readPeerHello reads the first line of in, which must be a hello frame
+// declaring the peer role, within linkHelloTimeout. It returns that line
+// unchanged and a reader for the rest of in, including any bytes already
+// buffered. The coordinator validates everything else in the hello.
+func readPeerHello(ctx context.Context, in io.Reader) ([]byte, io.Reader, error) {
+	type result struct {
+		line []byte
+		err  error
+	}
+	buffered := bufio.NewReaderSize(in, coord.MaxFrameBytes)
+	done := make(chan result, 1)
+	// Standard input may not support deadlines, so a timer bounds the read.
+	// A read still blocked after the timer is abandoned; the process exits.
+	go func() {
+		line, err := buffered.ReadSlice('\n')
+		done <- result{line: bytes.Clone(line), err: err}
+	}()
+	timer := time.NewTimer(linkHelloTimeout)
+	defer timer.Stop()
+	var r result
+	select {
+	case r = <-done:
+	case <-timer.C:
+		return nil, nil, fmt.Errorf("%w; no peer hello arrived within %s", errNotPeerLink, linkHelloTimeout)
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	switch {
+	case errors.Is(r.err, bufio.ErrBufferFull):
+		return nil, nil, fmt.Errorf("%w; the first line is longer than %d bytes", errNotPeerLink, coord.MaxFrameBytes)
+	case r.err != nil:
+		return nil, nil, fmt.Errorf("%w; reading the first line failed: %w", errNotPeerLink, r.err)
+	}
+	var hello struct {
+		Type string `json:"type"`
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(r.line, &hello); err != nil || hello.Type != coord.TypeHello || hello.Role != coord.RolePeer {
+		return nil, nil, fmt.Errorf("%w; the first line isn't a peer hello", errNotPeerLink)
+	}
+	return r.line, buffered, nil
+}
+
 const (
 	sshStderrTail = 4 << 10
 	// sshExitWait bounds how long a read that hit the end of the stream
@@ -105,27 +182,37 @@ const (
 	// sshWaitDelay bounds how long reaping waits for a descendant of ssh
 	// that still holds its standard error.
 	sshWaitDelay = time.Second
+	// sshStopGrace is how long Close waits for ssh's process group to exit
+	// after SIGTERM before it sends SIGKILL.
+	sshStopGrace = time.Second
 	// sshExitError is the exit code ssh uses for its own failures.
 	sshExitError = 255
+	// maxDiagnosticBytes bounds the detail the coordinator logs for a failed
+	// link.
+	maxDiagnosticBytes = 512
 )
 
 // The messages a node link failure shows every client. They never include
 // the destination, the remote command, or anything ssh printed.
 const (
-	msgSSHMissing      = "ssh isn't installed on this machine."
-	msgSSHStart        = "ssh couldn't be started on this machine."
-	msgSSHAuth         = "SSH authentication failed. Check that ssh -o BatchMode=yes reaches the node without a prompt."
-	msgSSHHostKey      = "The node's SSH host key isn't trusted. Connect to it once with ssh to verify the key."
-	msgSSHUnreachable  = "SSH couldn't reach the node."
-	msgSSHStopped      = "ssh stopped unexpectedly."
-	msgTauMissing      = "Tau isn't installed on the node or isn't on the PATH ssh commands get. Add the node again with --command naming Tau's path."
-	msgCoordinatorDown = "The node's coordinator isn't running. Start tau daemon on the node."
-	msgIncompatible    = "The node's Tau can't link to this one. Update Tau on the node."
+	msgSSHMissing        = "ssh isn't installed on this machine."
+	msgSSHStart          = "ssh couldn't be started on this machine."
+	msgSSHAuth           = "SSH authentication failed. Check that ssh -o BatchMode=yes reaches the node without a prompt."
+	msgSSHHostKey        = "The node's SSH host key isn't trusted. Connect to it once with ssh to verify the key."
+	msgSSHUnreachable    = "SSH couldn't reach the node."
+	msgSSHStopped        = "ssh stopped unexpectedly."
+	msgLinkClosedEarly   = "The node closed the link before answering."
+	msgTauMissing        = "Tau isn't installed on the node or isn't on the PATH ssh commands get. Add the node again with --command naming Tau's path."
+	msgCoordinatorDown   = "The node's coordinator isn't running. Start tau daemon on the node."
+	msgCoordinatorSocket = "The node's coordinator socket couldn't be opened."
+	msgIncompatible      = "The node's Tau can't link to this one. Update Tau on the node."
 )
 
 // sshArgs returns the ssh arguments that run the node's link command. Host
 // key checking and authentication come from the user's OpenSSH
-// configuration; BatchMode makes any prompt fail instead.
+// configuration; BatchMode makes any prompt fail instead. The link never
+// forwards the agent, X11 or ports, even when the user's configuration
+// enables them for the host.
 func sshArgs(destination, command string) []string {
 	return []string{
 		"-T",
@@ -133,13 +220,32 @@ func sshArgs(destination, command string) []string {
 		"-o", "ConnectTimeout=10",
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+		"-o", "ClearAllForwardings=yes",
 		"--", destination, remoteLinkCommand(command),
 	}
 }
 
 // remoteLinkCommand is the command line the node's shell runs.
 func remoteLinkCommand(command string) string {
-	return shellQuotePath(cmp.Or(command, "tau")) + " daemon link"
+	return shellQuotePath(cmp.Or(command, "tau")) + " daemon link --peer"
+}
+
+// sshEnvironment returns ssh's environment: env without the WebSocket
+// bridge's token, and with SSH_ASKPASS_REQUIRE=never so that a child of ssh
+// that doesn't inherit BatchMode, such as a ProxyJump connection, can't open
+// an askpass prompt.
+func sshEnvironment(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "TAU_WEBSOCKET_TOKEN" || name == "SSH_ASKPASS_REQUIRE" {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "SSH_ASKPASS_REQUIRE=never")
 }
 
 // shellQuotePath quotes path for a POSIX shell. A leading ~/ stays unquoted
@@ -155,8 +261,9 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// classifySSHExit maps how ssh ended to a node state and a message that is
-// safe to show any client. A negative code means a signal ended it.
+// classifySSHExit maps how ssh ended, before any byte arrived from the node,
+// to a node state and a message that is safe to show any client. A negative
+// code means a signal ended it.
 func classifySSHExit(code int, stderr string) (state, message string) {
 	switch {
 	case code == sshExitError && strings.Contains(stderr, "Host key verification failed"):
@@ -165,18 +272,71 @@ func classifySSHExit(code int, stderr string) (state, message string) {
 		return coord.NodeAuthFailed, msgSSHAuth
 	case code == sshExitError:
 		return coord.NodeUnreachable, msgSSHUnreachable
+	case code == 0:
+		return coord.NodeUnreachable, msgLinkClosedEarly
 	case code == 126 || code == 127:
 		return coord.NodeCoordinatorUnavailable, msgTauMissing
 	case code == ExitUnavailable:
 		return coord.NodeCoordinatorUnavailable, msgCoordinatorDown
+	case code == ExitSubsystemError:
+		return coord.NodeCoordinatorUnavailable, msgCoordinatorSocket
 	case code < 0:
 		return coord.NodeUnreachable, msgSSHStopped
 	}
 	return coord.NodeIncompatible, msgIncompatible
 }
 
-func nodeLinkError(state, message string) *coord.PeerDialError {
-	return &coord.PeerDialError{State: state, Err: errors.New(message)}
+// nodeLinkError returns a classified link failure. Clients see only message;
+// the coordinator logs diagnostic.
+func nodeLinkError(state, message, diagnostic string) *coord.PeerDialError {
+	return &coord.PeerDialError{State: state, Err: errors.New(message), Diagnostic: clipDiagnostic(diagnostic)}
+}
+
+// sshDiagnostic describes how ssh ended on one line: its exit code and the
+// end of its standard error.
+func sshDiagnostic(code int, stderr string) string {
+	status := fmt.Sprintf("exit %d", code)
+	if code < 0 {
+		status = "stopped by a signal"
+	}
+	text := singleLine(stderr)
+	if text == "" {
+		return status
+	}
+	// The last lines explain the failure, so a long tail loses its start.
+	if room := maxDiagnosticBytes - len(status) - len(": ..."); len(text) > room {
+		start := len(text) - room
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
+		}
+		text = "..." + text[start:]
+	}
+	return status + ": " + text
+}
+
+// clipDiagnostic makes s one line of at most maxDiagnosticBytes.
+func clipDiagnostic(s string) string {
+	s = singleLine(s)
+	if len(s) <= maxDiagnosticBytes {
+		return s
+	}
+	end := maxDiagnosticBytes - len("...")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "..."
+}
+
+// singleLine joins the non-empty lines of s with " | " and replaces invalid
+// UTF-8 and control characters.
+func singleLine(s string) string {
+	var lines []string
+	for _, line := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return terminalSafe(strings.ToValidUTF8(strings.Join(lines, " | "), "?"))
 }
 
 // dialNode runs ssh to peer and returns a connection over its standard input
@@ -188,37 +348,36 @@ func dialNode(ctx context.Context, peer coord.Peer) (net.Conn, error) {
 	}
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
-		slog.Warn("node link: find ssh", "node", peer.Name, "error", err)
-		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHMissing)
+		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHMissing, err.Error())
 	}
 	conn, childEnd, err := socketPair()
 	if err != nil {
-		slog.Warn("node link: create socket pair", "node", peer.Name, "error", err)
-		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart)
+		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart, fmt.Sprintf("create socket pair: %v", err))
 	}
 	stderr := &tailBuffer{}
 	child := exec.Command(sshPath, sshArgs(peer.Destination, peer.Command)...)
 	child.Stdin, child.Stdout, child.Stderr = childEnd, childEnd, stderr
-	child.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "TAU_WEBSOCKET_TOKEN=") })
+	child.Env = sshEnvironment(os.Environ())
 	// Its own session keeps terminal signals sent to the daemon from reaching
-	// ssh, and leaves it no controlling terminal to prompt on.
+	// ssh, leaves it no controlling terminal to prompt on, and puts it and
+	// any ProxyCommand in a process group Close can stop.
 	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	child.WaitDelay = sshWaitDelay
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, conn.Close(), childEnd.Close())
 	}
 	startErr := child.Start()
-	if closeErr := childEnd.Close(); closeErr != nil {
+	closeErr := childEnd.Close()
+	if startErr != nil {
+		failure := errors.Join(fmt.Errorf("start ssh: %w", startErr), closeErr, conn.Close())
+		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart, failure.Error())
+	}
+	if closeErr != nil {
 		slog.Warn("node link: close the child's socket", "node", peer.Name, "error", closeErr)
 	}
-	if startErr != nil {
-		slog.Warn("node link: start ssh", "node", peer.Name, "error", startErr)
-		if closeErr := conn.Close(); closeErr != nil {
-			slog.Warn("node link: close socket", "node", peer.Name, "error", closeErr)
-		}
-		return nil, nodeLinkError(coord.NodeUnreachable, msgSSHStart)
-	}
-	c := newSSHConn(peer.Name, conn, stderr, child.Process.Kill)
+	// As a session leader ssh's process group ID is its PID.
+	group := child.Process.Pid
+	c := newSSHConn(conn, stderr, func(sig syscall.Signal) error { return syscall.Kill(-group, sig) })
 	go func() { c.reaped(childExitCode(child.Wait())) }()
 	return c, nil
 }
@@ -263,11 +422,13 @@ func childExitCode(err error) int {
 // stream ends, Read reports why the child exited as a *coord.PeerDialError.
 type sshConn struct {
 	net.Conn
-	node   string
 	stderr *tailBuffer
-	kill   func() error
-	done   chan struct{}
-	code   int // set before done is closed
+	// signal sends sig to the child's process group.
+	signal func(sig syscall.Signal) error
+	// grace is how long Close waits after SIGTERM before SIGKILL.
+	grace time.Duration
+	done  chan struct{}
+	code  int // set before done is closed
 
 	closed    atomic.Bool
 	received  atomic.Bool
@@ -275,8 +436,8 @@ type sshConn struct {
 	closeErr  error
 }
 
-func newSSHConn(node string, conn net.Conn, stderr *tailBuffer, kill func() error) *sshConn {
-	return &sshConn{Conn: conn, node: node, stderr: stderr, kill: kill, done: make(chan struct{})}
+func newSSHConn(conn net.Conn, stderr *tailBuffer, signal func(syscall.Signal) error) *sshConn {
+	return &sshConn{Conn: conn, stderr: stderr, signal: signal, grace: sshStopGrace, done: make(chan struct{})}
 }
 
 // reaped records the exit code of the reaped child. Call it exactly once.
@@ -306,34 +467,57 @@ func (c *sshConn) ended(err error) error {
 	case <-timer.C:
 		return err
 	}
-	tail := strings.TrimSpace(c.stderr.String())
-	slog.Warn("node link ended", "node", c.node, "exit_code", c.code, "stderr", tail)
 	// The node's link exits 0 when its coordinator closes an established
 	// link, which is a lost connection rather than a classified failure.
 	if c.code == 0 && c.received.Load() {
 		return err
 	}
-	return nodeLinkError(classifySSHExit(c.code, tail))
+	tail := c.stderr.String()
+	state, message := classifySSHExit(c.code, tail)
+	return nodeLinkError(state, message, sshDiagnostic(c.code, tail))
 }
 
-// Close implements net.Conn. It stops the child if it is still running and
-// waits until it is reaped.
+// Close implements net.Conn. If the child is still running it stops the
+// child's whole process group, SIGTERM first and SIGKILL after the grace
+// period, and waits until the child is reaped.
 func (c *sshConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		err := c.Conn.Close()
-		select {
-		case <-c.done:
-		default:
-			if killErr := c.kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-				c.closeErr = errors.Join(err, fmt.Errorf("stop ssh: %w", killErr))
-				return
-			}
-			<-c.done
-		}
-		c.closeErr = err
+		c.closeErr = errors.Join(c.Conn.Close(), c.stop())
 	})
 	return c.closeErr
+}
+
+func (c *sshConn) stop() error {
+	select {
+	case <-c.done:
+		return nil
+	default:
+	}
+	if err := c.signalGroup(syscall.SIGTERM); err != nil {
+		return err
+	}
+	timer := time.NewTimer(c.grace)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return nil
+	case <-timer.C:
+	}
+	if err := c.signalGroup(syscall.SIGKILL); err != nil {
+		return err
+	}
+	<-c.done
+	return nil
+}
+
+// signalGroup sends sig to the child's process group. A group that no longer
+// exists has already stopped.
+func (c *sshConn) signalGroup(sig syscall.Signal) error {
+	if err := c.signal(sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("stop ssh: %w", err)
+	}
+	return nil
 }
 
 // tailBuffer keeps the last sshStderrTail bytes written to it.
