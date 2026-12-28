@@ -312,6 +312,8 @@ type browserFrame struct {
 	Capture    string            `json:"capture"`
 	Run        *coord.CommandRun `json:"run"`
 	Acked      int               `json:"acked"`
+	NoSync     bool              `json:"no_sync"`
+	Trust      string            `json:"trust"`
 }
 
 // parseBrowserFrame turns one browser message into a client operation. On
@@ -321,14 +323,18 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return coord.Frame{}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "message must be one JSON object"}
 	}
-	if len(in.ID) > maxBrowserIDBytes || len(in.InstanceID) > maxBrowserIDBytes || len(in.Node) > maxBrowserIDBytes || len(in.Action) > maxBrowserIDBytes {
+	if len(in.ID) > maxBrowserIDBytes || len(in.InstanceID) > maxBrowserIDBytes || len(in.Node) > maxBrowserIDBytes || len(in.Action) > maxBrowserIDBytes ||
+		len(in.Trust) > maxBrowserIDBytes {
 		return coord.Frame{}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "identifier exceeds limit"}
 	}
 	if in.RequestID != "" && !coord.ValidOperationRequestID(in.Type, in.RequestID) {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "invalid request_id for operation"}
 	}
-	if (in.Type == coord.TypeStartInstance || in.Type == coord.TypeStartUnsafeInstance) && in.Node != "" {
+	if in.Type == coord.TypeStartUnsafeInstance && in.Node != "" {
 		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeUnavailable, Message: "starting an instance on another node isn't available through this bridge"}
+	}
+	if in.Type != coord.TypeStartInstance && (in.NoSync || in.Trust != "") {
+		return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "no_sync and trust apply only to start_instance"}
 	}
 	f := coord.Frame{Type: in.Type, ID: in.ID, RequestID: in.RequestID, InstanceID: in.InstanceID}
 	switch in.Type {
@@ -352,6 +358,9 @@ func parseBrowserFrame(data []byte) (coord.Frame, *coord.Error) {
 			return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeInvalidFrame, Message: "capture must be at most 64 letters, digits or hyphens"}
 		}
 		f.Node, f.Action, f.Capture = in.Node, in.Action, in.Capture
+	}
+	if in.Type == coord.TypeStartInstance {
+		f.Node, f.NoSync, f.Trust = in.Node, in.NoSync, in.Trust
 	}
 	return f, nil
 }

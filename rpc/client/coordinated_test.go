@@ -2183,59 +2183,207 @@ func TestListSessionsRequiresAdvertisedSupport(t *testing.T) {
 	}
 }
 
-func TestStartSavedSessionOnNode(t *testing.T) {
-	c, srv, _ := pipeCoordinator(t, coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes)
-	ctx := testContext(t)
-	id := uuid.NewString()
-	type result struct {
-		inst *coord.Instance
-		err  error
-	}
-	done := make(chan result, 1)
+type nodeStartResult struct {
+	started NodeStarted
+	err     error
+}
+
+func startOnNodeAsync(ctx context.Context, c *CoordinatedClient, start NodeStart) <-chan nodeStartResult {
+	done := make(chan nodeStartResult, 1)
 	go func() {
-		inst, err := c.StartSavedSession(ctx, "/work/a", id, OnNode("n64"))
-		done <- result{inst, err}
+		started, err := c.StartOnNode(ctx, start)
+		done <- nodeStartResult{started, err}
 	}()
-	f := readFrame(t, srv)
-	if f.Type != coord.TypeStartInstance || f.Node != "n64" || f.SessionID != id || f.CWD != "/work/a" || f.RequestID == "" {
-		t.Fatalf("coordinator received %+v", f)
-	}
-	remote := coord.Instance{ID: "remote", SessionID: id, CWD: "/work/a", Node: "n64", LinkState: coord.LinkConnected}
-	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &remote})
+	return done
+}
+
+func waitNodeStart(t *testing.T, done <-chan nodeStartResult) nodeStartResult {
+	t.Helper()
 	select {
 	case r := <-done:
-		if r.err != nil || r.inst == nil || r.inst.ID != "remote" || r.inst.Node != "n64" {
-			t.Fatalf("StartSavedSession(OnNode) = %+v, %v", r.inst, r.err)
+		return r
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartOnNode did not return")
+		return nodeStartResult{}
+	}
+}
+
+func TestStartOnNode(t *testing.T) {
+	c, srv, tap := pipeCoordinator(t, coord.OperationInstanceNodes, coord.OperationNodeStart)
+	if !c.CanStartOnNodes() {
+		t.Fatalf("CanStartOnNodes = false with operations %q", c.welcome.Operations)
+	}
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 1}}, DurationMS: 20}
+	session := uuid.NewString()
+	supplied := NewLaunchRequestID()
+	for name, tc := range map[string]struct {
+		start      NodeStart
+		sync       *coord.SyncReport
+		wantJoined bool
+	}{
+		"synced":            {start: NodeStart{Node: "n64", Directory: "/work/a", Name: "build", RequestID: supplied, Trust: coord.TrustYes}, sync: &report},
+		"joined":            {start: NodeStart{Node: "n64", Directory: "/work/a"}, wantJoined: true},
+		"no sync":           {start: NodeStart{Node: "n64", Directory: "/home/u/work/a", NoSync: true, Trust: coord.TrustNo}},
+		"resume":            {start: NodeStart{Node: "n64", Directory: "/home/u/work/a", SessionID: session, RequestID: supplied}},
+		"resume no sync":    {start: NodeStart{Node: "n64", Directory: "/home/u/work/a", SessionID: session, NoSync: true}},
+		"generated request": {start: NodeStart{Node: "n64", Directory: "/work/a"}, sync: &report},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			s := tc.start
+			done := startOnNodeAsync(ctx, c, s)
+			f := readFrame(t, srv)
+			raw := tap.take()
+			if f.Type != coord.TypeStartInstance || f.ID == "" || f.Node != s.Node || f.CWD != s.Directory || f.SessionID != s.SessionID ||
+				f.Name != s.Name || f.NoSync != s.NoSync || f.Trust != s.Trust {
+				t.Fatalf("coordinator received %+v, want %+v", f, s)
+			}
+			if s.RequestID != "" && f.RequestID != s.RequestID {
+				t.Fatalf("request id = %q, want caller's %q", f.RequestID, s.RequestID)
+			}
+			if s.RequestID == "" && !coord.ValidLaunchRequestID(f.RequestID) {
+				t.Fatalf("generated request id %q is not a UUIDv7", f.RequestID)
+			}
+			if s.NoSync != strings.Contains(raw, `"no_sync":true`) {
+				t.Fatalf("request sent %s, want no_sync %v", raw, s.NoSync)
+			}
+			inst := coord.Instance{ID: "remote", SessionID: cmp.Or(s.SessionID, "fresh"), CWD: s.Directory, Node: "n64", LaunchRequestID: f.RequestID}
+			sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &inst, Sync: tc.sync})
+			r := waitNodeStart(t, done)
+			if r.err != nil || r.started.Instance == nil || r.started.Instance.ID != "remote" || r.started.Instance.Node != "n64" {
+				t.Fatalf("StartOnNode = %+v, %v", r.started, r.err)
+			}
+			if !reflect.DeepEqual(r.started.Sync, tc.sync) || r.started.Joined != tc.wantJoined {
+				t.Fatalf("StartOnNode sync = %+v, joined = %v; want %+v, %v", r.started.Sync, r.started.Joined, tc.sync, tc.wantJoined)
+			}
+		})
+	}
+
+	ctx := testContext(t)
+	done := startOnNodeAsync(ctx, c, NodeStart{Node: "n64", Directory: "/home/u/work/a", SessionID: session})
+	f := readFrame(t, srv)
+	other := coord.Instance{ID: "remote", SessionID: uuid.NewString(), Node: "n64"}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &other})
+	if r := waitNodeStart(t, done); !errors.Is(r.err, coord.ErrInvalidFrame) || r.started.Instance != nil {
+		t.Fatalf("resume answered with another session = %+v, %v; want an invalid reply", r.started, r.err)
+	}
+
+	done = startOnNodeAsync(ctx, c, NodeStart{Node: "n64", Directory: "/work/a"})
+	f = readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID})
+	if r := waitNodeStart(t, done); !errors.Is(r.err, coord.ErrInvalidFrame) {
+		t.Fatalf("reply without an instance = %+v, %v; want an invalid reply", r.started, r.err)
+	}
+}
+
+func TestStartOnNodeResumesOnOlderCoordinator(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.OperationInstanceNodes)
+	if c.CanStartOnNodes() {
+		t.Fatal("CanStartOnNodes = true without start_on_node advertised")
+	}
+	session := uuid.NewString()
+	done := startOnNodeAsync(testContext(t), c, NodeStart{Node: "n64", Directory: "/work/a", SessionID: session})
+	f := readFrame(t, srv)
+	if f.Type != coord.TypeStartInstance || f.Node != "n64" || f.SessionID != session || f.CWD != "/work/a" || f.NoSync || f.Trust != "" {
+		t.Fatalf("coordinator received %+v", f)
+	}
+	remote := coord.Instance{ID: "remote", SessionID: session, CWD: "/work/a", Node: "n64", LinkState: coord.LinkConnected}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &remote})
+	if r := waitNodeStart(t, done); r.err != nil || r.started.Instance == nil || r.started.Instance.ID != "remote" || r.started.Joined {
+		t.Fatalf("StartOnNode resume = %+v, %v", r.started, r.err)
+	}
+}
+
+func TestStartOnNodeErrorKeepsSyncReport(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.OperationInstanceNodes, coord.OperationNodeStart)
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc", Files: 3}}, DurationMS: 40}
+	for _, code := range []string{coord.CodeTrustRequired, coord.CodeUnavailable, coord.CodeOutcomeUnknown} {
+		done := startOnNodeAsync(testContext(t), c, NodeStart{Node: "n64", Directory: "/work/a"})
+		f := readFrame(t, srv)
+		sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: &coord.Error{Code: code, Message: "refused"}, Sync: &report})
+		r := waitNodeStart(t, done)
+		if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != code {
+			t.Fatalf("%s: error = %v, want a *coord.Error with that code", code, r.err)
 		}
-	case <-ctx.Done():
-		t.Fatal("StartSavedSession(OnNode) did not return")
+		if errors.Is(r.err, ErrOutcomeUnknown) != (code == coord.CodeOutcomeUnknown) {
+			t.Fatalf("%s: error = %v; ErrOutcomeUnknown only for %s", code, r.err, coord.CodeOutcomeUnknown)
+		}
+		if r.started.Instance != nil || r.started.Joined || !reflect.DeepEqual(r.started.Sync, &report) {
+			t.Fatalf("%s: StartOnNode = %+v, want only the sync report %+v", code, r.started, report)
+		}
+	}
+}
+
+func TestStartOnNodeResumeRetriesBusy(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.OperationInstanceNodes, coord.OperationNodeStart)
+	ctx := testContext(t)
+	session := uuid.NewString()
+	start := NodeStart{Node: "n64", Directory: "/home/u/work/a", SessionID: session}
+
+	done := startOnNodeAsync(ctx, c, start)
+	first := readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: first.ID, RequestID: first.RequestID, Error: &coord.Error{Code: coord.CodeBusy, Message: "worker starting"}})
+	retry := readFrame(t, srv)
+	if retry.Type != coord.TypeStartInstance || retry.ID == first.ID || retry.RequestID != first.RequestID || retry.SessionID != session || retry.Node != "n64" {
+		t.Fatalf("retry = %+v, want the same start under request id %q", retry, first.RequestID)
+	}
+	inst := coord.Instance{ID: "remote", SessionID: session, Node: "n64"}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: retry.ID, RequestID: retry.RequestID, Instance: &inst})
+	if r := waitNodeStart(t, done); r.err != nil || r.started.Instance == nil || r.started.Instance.ID != "remote" || r.started.Joined {
+		t.Fatalf("resume after busy = %+v, %v", r.started, r.err)
+	}
+
+	done = startOnNodeAsync(ctx, c, start)
+	f := readFrame(t, srv)
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: &coord.Error{Code: coord.CodeOutcomeUnknown, Message: "node link lost"}})
+	if r := waitNodeStart(t, done); !errors.Is(r.err, ErrOutcomeUnknown) {
+		t.Fatalf("resume with an unknown outcome = %+v, %v; want ErrOutcomeUnknown", r.started, r.err)
+	}
+	// An unknown outcome is never sent again, so this is the next frame.
+	listed := make(chan error, 1)
+	go func() {
+		_, err := c.ListInstances(ctx)
+		listed <- err
+	}()
+	if f = readFrame(t, srv); f.Type != coord.TypeListInstances {
+		t.Fatalf("coordinator received %+v after an unknown outcome, want list_instances", f)
+	}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID})
+	if err := <-listed; err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestStartOnNodeRefusesWithoutSending(t *testing.T) {
 	ctx := testContext(t)
-	id := uuid.NewString()
+	session := uuid.NewString()
 	// A nil link panics if a refused start tries to send.
-	nodes := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.TypeStartUnsafeInstance}}}
-	local := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationSavedSessionLaunch, coord.TypeStartUnsafeInstance}}}
+	local := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationSavedSessionLaunch, coord.OperationNodeStart}}}
+	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationInstanceNodes}}}
+	nodes := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationInstanceNodes, coord.OperationNodeStart}}}
 	for name, tc := range map[string]struct {
-		start func() error
+		c     *CoordinatedClient
+		start NodeStart
 		want  string
+		is    error
 	}{
-		"without instance_nodes": {func() error {
-			_, err := local.StartSavedSession(ctx, "/work/a", id, OnNode("n64"))
-			return err
-		}, "on this machine"},
-		"without a session": {func() error {
-			_, err := nodes.StartInstance(ctx, "/work/a", OnNode("n64"))
-			return err
-		}, "StartSavedSession"},
-		"unsafe": {func() error {
-			_, err := nodes.StartSavedSession(ctx, "/work/a", id, OnNode("n64"), Unsafe())
-			return err
-		}, "drop Unsafe"},
+		"without instance_nodes":    {c: local, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session}, want: "start the instance on this machine instead"},
+		"new start without support": {c: old, start: NodeStart{Node: "n64", Directory: "/work/a"}, want: "update the daemon"},
+		"no_sync without support":   {c: old, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, NoSync: true}, want: "update the daemon"},
+		"trust without support":     {c: old, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, Trust: coord.TrustYes}, want: "update the daemon"},
+		"empty node":                {c: nodes, start: NodeStart{Directory: "/work/a"}, want: "node name required"},
+		"long node":                 {c: nodes, start: NodeStart{Node: strings.Repeat("n", maxFrameIDBytes+1), Directory: "/work/a"}, is: coord.ErrInvalidFrame},
+		"invalid trust":             {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", Trust: "maybe"}, want: "trust"},
+		"malformed request id":      {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", RequestID: "not-a-uuid"}, is: ErrInvalidRequestID},
+		"UUIDv4 request id":         {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", RequestID: NewRequestID()}, is: ErrInvalidRequestID},
 	} {
-		if err := tc.start(); err == nil || !strings.Contains(err.Error(), tc.want) {
+		started, err := tc.c.StartOnNode(ctx, tc.start)
+		switch {
+		case started.Instance != nil || started.Sync != nil || started.Joined:
+			t.Errorf("%s: StartOnNode = %+v, want nothing started", name, started)
+		case tc.is != nil && !errors.Is(err, tc.is):
+			t.Errorf("%s: error = %v, want %v", name, err, tc.is)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: error = %v, want one mentioning %q", name, err, tc.want)
 		}
 	}

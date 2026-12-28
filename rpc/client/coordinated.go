@@ -853,19 +853,12 @@ type StartOption func(*startOptions)
 
 type startOptions struct {
 	frameType string
-	node      string
 }
 
 // Unsafe starts the instance outside the sandbox. The coordinator only
 // accepts it from clients, which sandboxed agents can't reach.
 func Unsafe() StartOption {
 	return func(o *startOptions) { o.frameType = coord.TypeStartUnsafeInstance }
-}
-
-// OnNode starts the instance on the named node. Only a saved session can be
-// started on a node.
-func OnNode(name string) StartOption {
-	return func(o *startOptions) { o.node = name }
 }
 
 // StartInstance asks the coordinator to launch an instance rooted at cwd,
@@ -904,18 +897,31 @@ func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, ses
 	}
 	for {
 		inst, err := c.startInstance(ctx, cwd, sessionID, name, "", opts)
-		// Busy guarantees that this request didn't start a worker. Don't
-		// retry a launch whose outcome is unknown.
-		if e, ok := errors.AsType[*coord.Error](err); !ok || e.Code != coord.CodeBusy || errors.Is(err, ErrOutcomeUnknown) {
+		retry, waitErr := retryAfterBusy(ctx, err)
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if !retry {
 			return inst, err
 		}
-		timer := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, fmt.Errorf("waiting for saved session worker: %w", errors.Join(ctx.Err(), err))
-		case <-timer.C:
-		}
+	}
+}
+
+// retryAfterBusy waits before a saved session's start is sent again. Busy
+// guarantees that the refused request didn't start a worker. Any other
+// result, including an unknown outcome, reports false: a launch whose
+// outcome is unknown is never retried.
+func retryAfterBusy(ctx context.Context, err error) (bool, error) {
+	if e, ok := errors.AsType[*coord.Error](err); !ok || e.Code != coord.CodeBusy || errors.Is(err, ErrOutcomeUnknown) {
+		return false, nil
+	}
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, fmt.Errorf("waiting for saved session worker: %w", errors.Join(ctx.Err(), err))
+	case <-timer.C:
+		return true, nil
 	}
 }
 
@@ -923,19 +929,6 @@ func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, n
 	o := startOptions{frameType: coord.TypeStartInstance}
 	for _, opt := range opts {
 		opt(&o)
-	}
-	if o.node != "" {
-		// An older coordinator ignores the node and starts the instance here.
-		switch {
-		case !c.ShowsNodeInstances():
-			return nil, errors.New("this connection does not support instances on other nodes; start the instance on this machine instead")
-		case o.frameType == coord.TypeStartUnsafeInstance:
-			return nil, fmt.Errorf("an unsafe instance can't be started on node %q; start it on that machine, or drop Unsafe", o.node)
-		case sessionID == "":
-			return nil, fmt.Errorf("only a saved session can be started on node %q; pass its session ID to StartSavedSession", o.node)
-		case len(o.node) > maxFrameIDBytes:
-			return nil, fmt.Errorf("start instance: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
-		}
 	}
 	if o.frameType == coord.TypeStartUnsafeInstance && !slices.Contains(c.welcome.Operations, o.frameType) {
 		return nil, errors.New("this connection does not support unsafe instances")
@@ -945,7 +938,7 @@ func (c *CoordinatedClient) startInstance(ctx context.Context, cwd, sessionID, n
 	} else if !coord.ValidLaunchRequestID(requestID) {
 		return nil, ErrInvalidRequestID
 	}
-	reply, err := c.request(ctx, coord.Frame{Type: o.frameType, Node: o.node, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
+	reply, err := c.request(ctx, coord.Frame{Type: o.frameType, CWD: cwd, SessionID: sessionID, Name: name, RequestID: requestID})
 	if err != nil {
 		return nil, err
 	}
@@ -970,6 +963,124 @@ func (c *CoordinatedClient) NewStartRequestID() string {
 	}
 	id[6] = id[6]&0x0f | 0x70
 	return id.String()
+}
+
+// NodeStart describes an instance to start on another node.
+type NodeStart struct {
+	// Node is the node's configured name.
+	Node string
+	// Directory is the project directory: on this machine when the start
+	// syncs it first, on the node with NoSync or SessionID.
+	Directory string
+	// SessionID resumes a saved session of the node. A resume never syncs.
+	SessionID string
+	// Name labels the instance.
+	Name string
+	// RequestID is the launch ID, from NewStartRequestID; empty generates
+	// one. Send the same ID again after an *OutcomeUnknownError or a
+	// trust_required refusal: it never starts a second instance.
+	RequestID string
+	// NoSync starts in the node's directory as it is.
+	NoSync bool
+	// Trust answers a trust_required refusal: coord.TrustYes or
+	// coord.TrustNo.
+	Trust string
+}
+
+// NodeStarted is the outcome of StartOnNode.
+type NodeStarted struct {
+	Instance *coord.Instance
+	// Sync reports the push that preceded the start. It is also set when
+	// the start failed after the push.
+	Sync *coord.SyncReport
+	// Joined reports that a sync was asked for and skipped because an
+	// instance on the node already uses the directory.
+	Joined bool
+}
+
+// CanStartOnNodes reports whether the coordinator starts new instances on
+// other nodes (it advertised start_on_node).
+func (c *CoordinatedClient) CanStartOnNodes() bool {
+	return slices.Contains(c.welcome.Operations, coord.OperationNodeStart)
+}
+
+// StartOnNode starts an instance on another node and waits for it to
+// register there. Unless the start resumes a saved session or sets NoSync,
+// the coordinator first syncs Directory to the node, which can take as long
+// as a sync does. A *coord.Error with Code coord.CodeTrustRequired means the
+// node needs a trust answer.
+func (c *CoordinatedClient) StartOnNode(ctx context.Context, start NodeStart) (NodeStarted, error) {
+	f, err := c.nodeStartFrame(start)
+	if err != nil {
+		return NodeStarted{}, err
+	}
+	for {
+		started, err := c.startOnNode(ctx, f)
+		if start.SessionID == "" {
+			return started, err
+		}
+		retry, waitErr := retryAfterBusy(ctx, err)
+		if waitErr != nil {
+			return NodeStarted{}, waitErr
+		}
+		if !retry {
+			return started, err
+		}
+	}
+}
+
+// nodeStartFrame builds the start_instance request for StartOnNode. An older
+// coordinator would ignore the fields it doesn't know and start something
+// else, and a malformed frame costs the whole connection, so both are
+// refused here.
+func (c *CoordinatedClient) nodeStartFrame(start NodeStart) (coord.Frame, error) {
+	switch {
+	case !c.ShowsNodeInstances():
+		return coord.Frame{}, errors.New("this connection does not support instances on other nodes; start the instance on this machine instead")
+	case (start.SessionID == "" || start.NoSync || start.Trust != "") && !c.CanStartOnNodes():
+		return coord.Frame{}, errors.New("this coordinator can only resume saved sessions on other nodes; update the daemon")
+	case start.Node == "":
+		return coord.Frame{}, errors.New("start on node: node name required; name one of the configured nodes")
+	case len(start.Node) > maxFrameIDBytes:
+		return coord.Frame{}, fmt.Errorf("start on node: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
+	case start.Trust != "" && start.Trust != coord.TrustYes && start.Trust != coord.TrustNo:
+		return coord.Frame{}, fmt.Errorf("start on node: trust %.20q must be empty, %q or %q", start.Trust, coord.TrustYes, coord.TrustNo)
+	}
+	requestID := start.RequestID
+	if requestID == "" {
+		requestID = c.NewStartRequestID()
+	} else if !coord.ValidLaunchRequestID(requestID) {
+		return coord.Frame{}, ErrInvalidRequestID
+	}
+	return coord.Frame{
+		Type:      coord.TypeStartInstance,
+		Node:      start.Node,
+		CWD:       start.Directory,
+		SessionID: start.SessionID,
+		Name:      start.Name,
+		RequestID: requestID,
+		NoSync:    start.NoSync,
+		Trust:     start.Trust,
+	}, nil
+}
+
+// startOnNode sends one attempt of a start on a node. The sync report is
+// returned with any error the coordinator answered with.
+func (c *CoordinatedClient) startOnNode(ctx context.Context, f coord.Frame) (NodeStarted, error) {
+	reply, err := c.exchange(ctx, f)
+	started := NodeStarted{Sync: reply.Sync}
+	if err != nil {
+		return started, err
+	}
+	if reply.Instance == nil {
+		return started, fmt.Errorf("start on node: %w: reply missing instance", coord.ErrInvalidFrame)
+	}
+	if f.SessionID != "" && reply.Instance.SessionID != f.SessionID {
+		return started, fmt.Errorf("start saved session: %w: reply names a different session", coord.ErrInvalidFrame)
+	}
+	started.Instance = reply.Instance
+	started.Joined = f.SessionID == "" && !f.NoSync && reply.Sync == nil
+	return started, nil
 }
 
 // Attach subscribes to events from instanceID.
@@ -1673,6 +1784,17 @@ func (c *CoordinatedClient) targeted(ctx context.Context, f coord.Frame) (coord.
 // Registration and send happen under one lock so a reply can never arrive
 // for an unregistered ID.
 func (c *CoordinatedClient) request(ctx context.Context, f coord.Frame) (coord.Frame, error) {
+	reply, err := c.exchange(ctx, f)
+	if err != nil {
+		return coord.Frame{}, err
+	}
+	return reply, nil
+}
+
+// exchange is request that also returns the reply frame when the
+// coordinator answered with an error, for replies whose other fields still
+// matter then.
+func (c *CoordinatedClient) exchange(ctx context.Context, f coord.Frame) (coord.Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return coord.Frame{}, err
 	}
@@ -1707,11 +1829,11 @@ func (c *CoordinatedClient) request(ctx context.Context, f coord.Frame) (coord.F
 
 	select {
 	case r := <-reply:
-		return replyResult(f, r)
+		return replyFrame(f, r)
 	case <-c.closed:
 		select {
 		case r := <-reply:
-			return replyResult(f, r)
+			return replyFrame(f, r)
 		default:
 		}
 		return coord.Frame{}, outcomeUnknown(f, c.Err())
@@ -1722,6 +1844,12 @@ func (c *CoordinatedClient) request(ctx context.Context, f coord.Frame) (coord.F
 
 func outcomeUnknown(f coord.Frame, cause error) *OutcomeUnknownError {
 	return &OutcomeUnknownError{Op: f.Type, InstanceID: f.InstanceID, RequestID: f.RequestID, Err: cause}
+}
+
+// replyFrame is replyResult keeping r when it carries an error.
+func replyFrame(sent, r coord.Frame) (coord.Frame, error) {
+	_, err := replyResult(sent, r)
+	return r, err
 }
 
 func replyResult(sent, r coord.Frame) (coord.Frame, error) {

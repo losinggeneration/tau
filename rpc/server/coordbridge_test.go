@@ -816,7 +816,7 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 				}
 			})
 			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{
-				coord.TypeListInstances, coord.OperationInstanceNodes, coord.TypeListSessions, coord.OperationSavedSessionLaunch,
+				coord.TypeListInstances, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.TypeListSessions, coord.OperationSavedSessionLaunch,
 			}}
 			return coord.NewLink(local), welcome, nil
 		}
@@ -832,8 +832,10 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 	}
 	welcome, _ := relayRead(t, conn)
 	ops, _ := welcome["operations"].([]any)
-	if !slices.Contains(ops, any(coord.OperationInstanceNodes)) {
-		t.Fatalf("bridged welcome = %v, want %s kept", welcome, coord.OperationInstanceNodes)
+	for _, op := range []string{coord.OperationInstanceNodes, coord.OperationNodeStart} {
+		if !slices.Contains(ops, any(op)) {
+			t.Fatalf("bridged welcome = %v, want %s kept", welcome, op)
+		}
 	}
 	if slices.Contains(ops, any(coord.TypeListSessions)) || slices.Contains(ops, any(coord.OperationSavedSessionLaunch)) {
 		t.Fatalf("bridged welcome = %v, want saved-session operations removed", welcome)
@@ -845,21 +847,48 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 		t.Fatalf("list_sessions = %v, want %s", refused, coord.CodeInvalidFrame)
 	}
 
-	for _, op := range []string{coord.TypeStartInstance, coord.TypeStartUnsafeInstance} {
-		relaySend(t, conn, `{"type":"`+op+`","id":"on-node","cwd":"/work/a","node":"n64"}`)
-		refused = relayResponse(t, conn, "on-node")
-		e, _ := refused["error"].(map[string]any)
-		if e["code"] != coord.CodeUnavailable || e["message"] != "starting an instance on another node isn't available through this bridge" {
-			t.Fatalf("%s on a node = %v, want %s refusal", op, refused, coord.CodeUnavailable)
+	relaySend(t, conn, `{"type":"start_unsafe_instance","id":"unsafe","cwd":"/work/a","node":"n64"}`)
+	refused = relayResponse(t, conn, "unsafe")
+	if e, _ := refused["error"].(map[string]any); e["code"] != coord.CodeUnavailable || e["message"] != "starting an instance on another node isn't available through this bridge" {
+		t.Fatalf("start_unsafe_instance on a node = %v, want %s refusal", refused, coord.CodeUnavailable)
+	}
+
+	for id, frame := range map[string]string{
+		"list-no-sync": `{"type":"list_instances","id":"list-no-sync","no_sync":true}`,
+		"sync-trust":   `{"type":"sync_project","id":"sync-trust","node":"n64","action":"push","cwd":"/work/a","trust":"yes"}`,
+	} {
+		relaySend(t, conn, frame)
+		refused = relayResponse(t, conn, id)
+		if e, _ := refused["error"].(map[string]any); e["code"] != coord.CodeInvalidFrame || e["message"] != "no_sync and trust apply only to start_instance" {
+			t.Fatalf("%s = %v, want %s refusal", id, refused, coord.CodeInvalidFrame)
 		}
 	}
 
+	relaySend(t, conn, `{"type":"start_instance","id":"long-trust","cwd":"/work/a","node":"n64","trust":"`+strings.Repeat("y", maxBrowserIDBytes+1)+`"}`)
+	if obj, _ := relayRead(t, conn); obj["error"] == nil {
+		t.Fatalf("oversized trust = %v, want rejection", obj)
+	}
+
 	// None of the refused frames reached the coordinator, so this is next.
+	relaySend(t, conn, `{"type":"start_instance","id":"on-node","cwd":"/work/a","node":"n64","no_sync":true,"trust":"yes","session_id":"s","token":"t"}`)
+	if resp := relayResponse(t, conn, "on-node"); resp["error"] != nil {
+		t.Fatalf("start_instance on a node = %v", resp)
+	}
+	select {
+	case f := <-requests:
+		if f.Type != coord.TypeStartInstance || f.ID != "on-node" || f.CWD != "/work/a" || f.Node != "n64" || !f.NoSync || f.Trust != coord.TrustYes ||
+			f.SessionID != "" || f.Token != "" {
+			t.Fatalf("coordinator received %+v, want a start on n64 with no_sync and trust", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coordinator did not receive the start on a node")
+	}
+
 	relaySend(t, conn, `{"type":"start_instance","id":"start","cwd":"/work/a","session_id":"s"}`)
 	relayResponse(t, conn, "start")
 	select {
 	case f := <-requests:
-		if f.Type != coord.TypeStartInstance || f.ID != "start" || f.CWD != "/work/a" || f.Node != "" || f.SessionID != "" {
+		if f.Type != coord.TypeStartInstance || f.ID != "start" || f.CWD != "/work/a" || f.Node != "" || f.SessionID != "" || f.NoSync || f.Trust != "" {
 			t.Fatalf("coordinator received %+v, want a start without node or session", f)
 		}
 	case <-time.After(2 * time.Second):
