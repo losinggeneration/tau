@@ -396,6 +396,9 @@ func TestResolveNodeSession(t *testing.T) {
 		{name: "missing", ref: "ffff", err: "no saved session ffff on n64 for this directory"},
 		{name: "ambiguous", ref: "0190a1", err: "session prefix 0190a1 is ambiguous on n64: 2 sessions match"},
 		{name: "empty", ref: " ", err: "session ID required"},
+		{name: "complete ID beyond the listing", ref: " 0190a1b2-0000-7000-8000-00000000000a ", want: "0190a1b2-0000-7000-8000-00000000000a"},
+		{name: "undashed ID is not complete", ref: "0190a1b2000070008000ffffffffffff", err: "no saved session 0190a1b2000070008000ffffffffffff on n64 for this directory"},
+		{name: "braced ID is not complete", ref: "{0190a1b2-0000-7000-8000-00000000000a}", err: "no saved session {0190a1b2-0000-7000-8000-00000000000a} on n64 for this directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id, err := resolveNodeSession(sessions, "n64", tc.ref)
@@ -407,6 +410,19 @@ func TestResolveNodeSession(t *testing.T) {
 			require.Equal(t, tc.want, id)
 		})
 	}
+}
+
+func TestOpenFailureNotice(t *testing.T) {
+	const id = "0190a1b2-0000-7000-8000-00000000000a"
+	unavailable := fmt.Errorf("attach: %w", &coord.Error{Code: coord.CodeUnavailable, Message: "node n64 is unreachable"})
+	require.Equal(t, "n64 is unreachable, so instance 0190a1b2 can't be opened right now. It stays in the picker (F8).",
+		openFailureNotice("n64", id, unavailable))
+
+	gone := &coord.Error{Code: coord.CodeNotFound, Message: "instance not found"}
+	require.Equal(t, "Could not open worker "+id+": "+gone.Error()+". If it is still running, join it with F8.",
+		openFailureNotice("n64", id, gone))
+	require.Equal(t, "Could not open worker "+id+": "+unavailable.Error()+". If it is still running, join it with F8.",
+		openFailureNotice("", id, unavailable), "a local instance keeps the general notice")
 }
 
 func TestRemoteViewUsesLaunchDirectoryLocally(t *testing.T) {

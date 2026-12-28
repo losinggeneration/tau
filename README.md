@@ -263,8 +263,10 @@ there; they come back when the link does.
 
 Inside a node's instance, `/resume` lists the sessions saved on that node and
 resumes the one you pick there. An instance started outside the sandbox on a
-node is listed, but only that machine can control it. Starting a new instance
-on a node isn't available yet.
+node is listed, but only that machine can control it. You can control a node's
+instances only when the node runs Linux with its sandbox; a node started with
+`--unsafe` or on another system only shows them. Starting a new instance on a
+node isn't available yet.
 
 ## Packages
 

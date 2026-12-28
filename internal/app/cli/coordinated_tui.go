@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/losinggeneration/tau/agent/artifacts"
 	"github.com/losinggeneration/tau/agent/packages"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
@@ -233,7 +234,8 @@ func sessionInfoFromSummary(s coord.SessionSummary) sdk.SessionInfo {
 }
 
 // resolveNodeSession finds ref, a session ID or a unique ID prefix, among
-// the sessions node saved for one directory.
+// the sessions node saved for one directory. The listing is capped, so a
+// complete ID missing from it is passed on for the node to decide.
 func resolveNodeSession(sessions []coord.SessionSummary, node, ref string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -250,11 +252,19 @@ func resolveNodeSession(sessions []coord.SessionSummary, node, ref string) (stri
 	}
 	switch len(matches) {
 	case 0:
+		if completeSessionID(ref) {
+			return ref, nil
+		}
 		return "", fmt.Errorf("no saved session %s on %s for this directory", ref, node)
 	case 1:
 		return matches[0], nil
 	}
 	return "", fmt.Errorf("session prefix %s is ambiguous on %s: %d sessions match", ref, node, len(matches))
+}
+
+func completeSessionID(ref string) bool {
+	_, err := uuid.Parse(ref)
+	return err == nil && len(ref) == 36
 }
 
 // newInstanceDir is where new and first-prompt instances start. A node can't
@@ -290,6 +300,17 @@ func coordinatedStartupLine(instanceID, node string) string {
 		line += " on " + node
 	}
 	return line + " · F8 or /instances to switch · /quit to detach"
+}
+
+// openFailureNotice explains why the instance in view couldn't be reopened.
+// A node that is unreachable for now still has the instance, so it isn't
+// reported as possibly gone.
+func openFailureNotice(node, instanceID string, err error) string {
+	var coordErr *coord.Error
+	if node != "" && errors.As(err, &coordErr) && coordErr.Code == coord.CodeUnavailable {
+		return fmt.Sprintf("%s is unreachable, so instance %s can't be opened right now. It stays in the picker (F8).", node, instanceID[:min(8, len(instanceID))])
+	}
+	return fmt.Sprintf("Could not open worker %s: %s. If it is still running, join it with F8.", instanceID, err)
 }
 
 // printRemoteSessionHint replaces the resume instructions for a session saved
@@ -431,7 +452,10 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					action, arg = "new", cwd
 					continue
 				}
-				current = choice.Value
+				current, viewNode = choice.Value, ""
+				if len(choice.Targets) == 1 {
+					viewNode = choice.Targets[0].Node
+				}
 			case tui.InstanceActionRename:
 				name, confirmed, promptErr := tui.PromptInstanceName(ctx, choice.Targets[0])
 				if promptErr != nil {
@@ -562,7 +586,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 		if current != "" {
 			sess, err = tui.OpenCoordinatedSession(ctx, socket, current)
 			if err != nil {
-				notice = fmt.Sprintf("Could not open worker %s: %s. If it is still running, join it with F8.", current, err)
+				notice = openFailureNotice(viewNode, current, err)
 				if prompt != "" {
 					drafts[current] = prompt
 					delete(drafts, "")

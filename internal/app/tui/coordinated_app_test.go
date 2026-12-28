@@ -168,6 +168,24 @@ func TestCoordinatedFooterNamesRemoteNode(t *testing.T) {
 	require.Empty(t, a.footer.data.branch, "a branch read from this machine doesn't describe the node's directory")
 }
 
+func TestCoordinatedLostConnectionNamesRemoteNode(t *testing.T) {
+	s, _ := openCoordTestSession(t, newCoordFake(t))
+	nextCoordEvent(t, s)
+	a := newTestApp(t)
+	a.sess, a.coordinated = s, s
+	a.status = tauui.NewStatusEntriesView(5)
+	lost := sdk.Event{Type: CoordinatedStatusEvent, Payload: map[string]any{"state": CoordinatedReconnecting}}
+
+	a.applyCoordinatedEvent(lost)
+	require.Equal(t, "Connection to worker lost; reconnecting…", a.statusEntries["coordinator"])
+
+	s.mu.Lock()
+	s.node = "n64\x1b[31m"
+	s.mu.Unlock()
+	a.applyCoordinatedEvent(lost)
+	require.Equal(t, "Connection to the instance on n64 lost; reconnecting…", a.statusEntries["coordinator"])
+}
+
 func TestCoordinatedPluginStatusAndNotify(t *testing.T) {
 	s, _ := openCoordTestSession(t, newCoordFake(t))
 	a := newTestApp(t)

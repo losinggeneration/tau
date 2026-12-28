@@ -260,7 +260,15 @@ func (a *App) applyCoordinatedEvent(ev sdk.Event) {
 		case CoordinatedRestarting:
 			a.setStatus("coordinator", "Instance restarting…")
 		default:
-			a.setStatus("coordinator", "Connection to worker lost; reconnecting…")
+			var node string
+			if a.coordinated != nil {
+				node = a.coordinated.Node()
+			}
+			if node != "" {
+				a.setStatus("coordinator", "Connection to the instance on "+sanitizeStatus(node)+" lost; reconnecting…")
+			} else {
+				a.setStatus("coordinator", "Connection to worker lost; reconnecting…")
+			}
 		}
 	case "queue_update":
 		a.syncPendingFromSession(a.loopContext())
