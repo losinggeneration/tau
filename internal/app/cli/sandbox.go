@@ -96,8 +96,12 @@ func nodeCommandMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
 
 // projectMounts starts the mounts every sandbox for a project gets: the
 // project and its git directories read-write, with the entries in them that
-// run code outside the sandbox read-only.
+// run code outside the sandbox read-only. Inside a mirror the mirror is the
+// project, whatever its contents say.
 func projectMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
+	if mirror, ok := syncedRoot(target.stateDir, target.cwd); ok {
+		return mirrorMounts(mirror)
+	}
 	var mounts sandbox.Mounts
 	tree, err := projectRoot(target.cwd, target.home)
 	if err != nil {
@@ -114,6 +118,53 @@ func projectMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
 		}
 	}
 	return mounts, tree, nil
+}
+
+// mirrorMounts is projectMounts for a mirror. Programs confined to the mirror
+// can change everything in it, so nothing in it leads a mount out of it: a
+// .git that isn't a directory names no git directory, and a protected entry
+// is mounted only where it resolves to a path in the mirror.
+func mirrorMounts(mirror string) (sandbox.Mounts, workTree, error) {
+	mounts := sandbox.Mounts{ReadWrite: []string{mirror}}
+	tree := workTree{root: mirror}
+	real, err := filepath.EvalSymlinks(mirror)
+	if err != nil {
+		return mounts, tree, fmt.Errorf("resolve %s: %w", mirror, err)
+	}
+	gitDir := filepath.Join(mirror, ".git")
+	info, err := os.Lstat(gitDir)
+	switch {
+	case err == nil && info.IsDir():
+		tree.gitDirs = []string{gitDir}
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return mounts, tree, fmt.Errorf("inspect %s: %w", mirror, err)
+	}
+	for _, name := range protectedConfigEntries {
+		mounts.ReadOnly = appendConfined(mounts.ReadOnly, real, filepath.Join(mirror, ".tau", name))
+	}
+	for _, dir := range tree.gitDirs {
+		for _, name := range protectedGitEntries {
+			mounts.ReadOnly = appendConfined(mounts.ReadOnly, real, filepath.Join(dir, name))
+		}
+	}
+	return mounts, tree, nil
+}
+
+// syncedRoot returns the mirror under stateDir that dir is or lies in,
+// looking only at dir's own path: the nearest of dir and its parents that
+// is a mirror.
+func syncedRoot(stateDir, dir string) (string, bool) {
+	if stateDir == "" {
+		return "", false
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		if nodesync.IsMirror(stateDir, d) {
+			return d, true
+		}
+		if d == filepath.Dir(d) {
+			return "", false
+		}
+	}
 }
 
 // addAgentMounts adds what an agent process needs besides its project:
@@ -276,6 +327,18 @@ func appendExisting(list []string, path string) []string {
 		return list
 	}
 	return append(list, path)
+}
+
+// appendConfined appends the real path of path to list when it exists and
+// lies in mirror. A symlink that stays in the mirror is followed, so that
+// what it names is protected; one that leaves the mirror is skipped rather
+// than its target mounted.
+func appendConfined(list []string, mirror, path string) []string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || !within(resolved, mirror) {
+		return list
+	}
+	return append(list, resolved)
 }
 
 // workTree is the project an agent works in.

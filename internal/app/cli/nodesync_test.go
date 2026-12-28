@@ -268,6 +268,19 @@ func TestInstanceUsingExtraRoots(t *testing.T) {
 	}
 }
 
+func TestInstanceUsingMirrorUnderGitFile(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, r.stateDir, lib)
+	require.NoError(t, writeGrants(r.policyDir, mirror, []string{lib}))
+	sub := filepath.Join(mirror, "sub")
+	plantGitFile(t, sub, filepath.Join(base, "elsewhere"))
+
+	err := instanceUsing([]coord.Instance{{ID: "i1", Name: "fixer", CWD: sub}}, lib, filepath.Join(base, "home"), r.policyDir, r.stateDir)
+
+	require.ErrorContains(t, err, "instance fixer in "+mirror+" uses "+lib+" as an extra root; stop it before syncing")
+}
+
 func TestMirrorInUseFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	err := mirrorInUse(filepath.Join(dir, "missing.sock"), filepath.Join(dir, "policy"), filepath.Join(dir, "state"))(t.Context(), "/work/app")

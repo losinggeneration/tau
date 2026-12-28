@@ -297,7 +297,7 @@ func mirrorInUse(socket, policyDir, stateDir string) func(ctx context.Context, d
 // instanceUsing returns an error naming the first instance on this machine
 // that hasn't exited whose project, or an extra root granted to its project
 // in policyDir that is still a mirror under stateDir, contains dir or lies
-// inside it.
+// inside it. The project of an instance in a mirror is the mirror.
 func instanceUsing(instances []coord.Instance, dir, home, policyDir, stateDir string) error {
 	for _, inst := range instances {
 		// An instance on another node uses that machine's copy of the path.
@@ -308,24 +308,12 @@ func instanceUsing(instances []coord.Instance, dir, home, policyDir, stateDir st
 		if inst.CWD == "" {
 			return fmt.Errorf("%w: instance %s has no directory", errInstancesUnchecked, name)
 		}
-		tree, err := projectRoot(inst.CWD, home)
+		root, project, err := instanceProject(inst.CWD, home, stateDir)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errInstancesUnchecked, err)
-		}
-		// dir is a real path, so an instance started through a symlink is
-		// only seen once its project is resolved too.
-		root, err := filepath.EvalSymlinks(tree.root)
-		if errors.Is(err, fs.ErrNotExist) {
-			// A deleted directory, such as a removed worktree, is compared as
-			// written, so that it doesn't block every sync until the
-			// instance stops.
-			root, err = filepath.Abs(tree.root)
-		}
-		if err != nil {
-			return fmt.Errorf("%w: resolve the directory of instance %s: %w", errInstancesUnchecked, name, err)
+			return fmt.Errorf("%w: instance %s: %w", errInstancesUnchecked, name, err)
 		}
 		if within(root, dir) || within(dir, root) {
-			return fmt.Errorf("instance %s is running in %s; stop it before syncing", name, tree.root)
+			return fmt.Errorf("instance %s is running in %s; stop it before syncing", name, project)
 		}
 		extras, err := grantedRoots(policyDir, stateDir, root)
 		if err != nil {
@@ -333,11 +321,39 @@ func instanceUsing(instances []coord.Instance, dir, home, policyDir, stateDir st
 		}
 		for _, extra := range extras {
 			if within(extra, dir) || within(dir, extra) {
-				return fmt.Errorf("instance %s in %s uses %s as an extra root; stop it before syncing", name, tree.root, extra)
+				return fmt.Errorf("instance %s in %s uses %s as an extra root; stop it before syncing", name, project, extra)
 			}
 		}
 	}
 	return nil
+}
+
+// instanceProject returns the real path of the project an instance in cwd
+// uses, and the project as the instance names it. The project of a cwd that
+// resolves into a mirror under stateDir is the mirror.
+func instanceProject(cwd, home, stateDir string) (root, project string, err error) {
+	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
+		if mirror, ok := syncedRoot(stateDir, resolved); ok {
+			return mirror, mirror, nil
+		}
+	}
+	tree, err := projectRoot(cwd, home)
+	if err != nil {
+		return "", "", err
+	}
+	// A synced directory is named by its real path, so an instance started
+	// through a symlink is only seen once its project is resolved too.
+	root, err = filepath.EvalSymlinks(tree.root)
+	if errors.Is(err, fs.ErrNotExist) {
+		// A deleted directory, such as a removed worktree, is compared as
+		// written, so that it doesn't block every sync until the instance
+		// stops.
+		root, err = filepath.Abs(tree.root)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("resolve the directory %s: %w", tree.root, err)
+	}
+	return root, tree.root, nil
 }
 
 func runNodeSync(ctx context.Context, cmd *cli.Command) error {

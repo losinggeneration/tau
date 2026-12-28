@@ -110,12 +110,13 @@ func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeComman
 	}, nil
 }
 
-// lease satisfies coord.NodeLeaseFunc. It refuses a directory that sync
-// didn't make, and any command while the sandbox doesn't work here, then
-// keeps the directory and the extra roots sync granted it from being synced
-// until the release it returns is called.
+// lease satisfies coord.NodeLeaseFunc. It refuses a directory outside the
+// mirrors sync made, and any command while the sandbox doesn't work here,
+// then keeps the directory's mirror and the extra roots sync granted it from
+// being synced until the release it returns is called.
 func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), error) {
-	if err := r.checkDirectory(dir); err != nil {
+	mirror, err := r.checkDirectory(dir)
+	if err != nil {
 		return nil, err
 	}
 	if r.sandbox == nil || !r.sandbox.usable() {
@@ -124,13 +125,20 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (func(), erro
 			Message: "the sandbox isn't usable on this node, and commands from other machines run only inside it",
 		}
 	}
-	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots, check: r.checkDirectory}, dir)
+	check := func(string) error {
+		again, err := r.checkDirectory(dir)
+		if err == nil && again != mirror {
+			err = notSynced(dir)
+		}
+		return err
+	}
+	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots, check: check}, mirror)
 	if err != nil {
 		return nil, err
 	}
 	return func() {
 		if err := release(); err != nil {
-			slog.Warn("node command: release the synced directories", "directory", dir, "error", err)
+			slog.Warn("node command: release the synced directories", "directory", mirror, "error", err)
 		}
 	}, nil
 }
@@ -200,19 +208,32 @@ func sameRoots(a, b []string) bool {
 	return slices.Equal(slices.Compact(a), slices.Compact(b))
 }
 
-// checkDirectory refuses dir unless it is its own real path and a mirror
-// sync made on this machine.
-func (r *nodeCommandRunner) checkDirectory(dir string) error {
-	if resolved, err := filepath.EvalSymlinks(dir); err != nil || resolved != dir || !nodesync.IsMirror(r.stateDir, dir) {
-		return &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't a directory Tau synced to this node; sync the project first"}
+// checkDirectory returns the mirror sync made on this machine that dir lies
+// in, and refuses dir unless it is its own real path in one.
+func (r *nodeCommandRunner) checkDirectory(dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", &coord.Error{Code: coord.CodeNotFound, Message: dir + " doesn't exist on this node; sync the project first"}
 	}
-	return nil
+	if err != nil || resolved != dir {
+		return "", notSynced(dir)
+	}
+	mirror, ok := syncedRoot(r.stateDir, dir)
+	if !ok {
+		return "", notSynced(dir)
+	}
+	return mirror, nil
+}
+
+// notSynced refuses a command in dir, which lies in no mirror.
+func notSynced(dir string) error {
+	return &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't in a directory Tau synced to this node; sync the project first"}
 }
 
 // run satisfies coord.NodeCommandFunc.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
-	if err := r.checkDirectory(dir); err != nil {
+	if _, err := r.checkDirectory(dir); err != nil {
 		return -1, err
 	}
 	// "--" keeps a command line that starts with "-" from being read as the

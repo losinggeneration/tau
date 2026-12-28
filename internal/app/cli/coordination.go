@@ -21,7 +21,6 @@ import (
 	"github.com/google/uuid"
 	sessionpkg "github.com/losinggeneration/tau/agent/session"
 	"github.com/losinggeneration/tau/ai"
-	"github.com/losinggeneration/tau/internal/nodesync"
 	"github.com/losinggeneration/tau/internal/sandbox"
 	"github.com/losinggeneration/tau/logging"
 	"github.com/losinggeneration/tau/paths"
@@ -90,7 +89,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		}
 		// launchWorkerProcess returns once the worker registered or failed,
 		// so a push into the mirror waits until the instance is known.
-		return launchHold.launch(ctx, request.CWD, func() error {
+		return launchHold.launch(ctx, request, func() error {
 			return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
 		})
 	}
@@ -211,8 +210,8 @@ func newLaunchHold() *launchHold {
 	return &launchHold{mirrorHold: mirrorHold{stateDir: stateDir, policyDir: policyDir, extraRoots: grantedRoots}, home: home}
 }
 
-// hold holds the project of cwd when it is a mirror, and returns the release.
-// It holds nothing for a directory sync doesn't manage.
+// hold holds the mirror cwd lies in, and returns the release. It holds
+// nothing for a directory sync doesn't manage.
 func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 	nothing := func() {}
 	if h == nil {
@@ -229,7 +228,31 @@ func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 	if !mirror {
 		return nothing, nil
 	}
-	release, err := holdMirror(ctx, h.mirrorHold, dir)
+	return holdProject(ctx, h.mirrorHold, dir)
+}
+
+// holdLinked holds the mirror for a start another machine asked for in cwd,
+// and returns the release. It refuses cwd unless linkedMirror accepts it,
+// both before and once the mirror is held.
+func (h *launchHold) holdLinked(ctx context.Context, cwd string) (func(), error) {
+	mirror, err := h.linkedMirror(cwd)
+	if err != nil {
+		return nil, err
+	}
+	hold := h.mirrorHold
+	hold.check = func(string) error {
+		again, err := h.linkedMirror(cwd)
+		if err == nil && again != mirror {
+			err = outsideMirrors(cwd)
+		}
+		return err
+	}
+	return holdProject(ctx, hold, mirror)
+}
+
+// holdProject holds the mirror dir through hold, and returns the release.
+func holdProject(ctx context.Context, hold mirrorHold, dir string) (func(), error) {
+	release, err := holdMirror(ctx, hold, dir)
 	if busy, ok := errors.AsType[*mirrorBusyError](err); ok {
 		return nil, fmt.Errorf("%s is being synced; try again when the sync finishes: %w", dir, busy.err)
 	}
@@ -244,13 +267,17 @@ func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
 }
 
 // project returns the real path of the project dir belongs to, and whether
-// it is a mirror. dir is resolved before its project is looked for, so a
-// symlink in a mirror that leads elsewhere doesn't count as the mirror. The
-// error for a dir that doesn't exist wraps os.ErrNotExist.
+// it is a mirror. Inside a mirror the project is the mirror. dir is resolved
+// before its project is looked for, so a symlink in a mirror that leads
+// elsewhere doesn't count as the mirror. The error for a dir that doesn't
+// exist wraps os.ErrNotExist.
 func (h *launchHold) project(dir string) (root string, mirror bool, err error) {
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", false, fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	if synced, ok := syncedRoot(h.stateDir, resolved); ok {
+		return synced, true, nil
 	}
 	home, err := resolvePath(h.home)
 	if err != nil {
@@ -264,7 +291,7 @@ func (h *launchHold) project(dir string) (root string, mirror bool, err error) {
 	if err != nil {
 		return "", false, fmt.Errorf("resolve the project directory %s: %w", tree.root, err)
 	}
-	return root, nodesync.IsMirror(h.stateDir, root), nil
+	return root, false, nil
 }
 
 // checkPeerStart satisfies the check of coord.WithPeerStarts. Another
@@ -278,26 +305,62 @@ func (h *launchHold) checkPeerStart(ctx context.Context, start coord.PeerStart) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if h == nil {
-		return &coord.Error{Code: coord.CodeUnauthorized, Message: "this node can't tell which directories Tau synced to it, so it doesn't start or resume instances for another machine"}
-	}
-	dir := start.Directory
-	_, mirror, err := h.project(dir)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return &coord.Error{Code: coord.CodeNotFound, Message: dir + " doesn't exist on this node"}
-	case err != nil:
-		return err
-	case !mirror:
-		return &coord.Error{Code: coord.CodeUnauthorized, Message: dir + " isn't in a directory Tau synced to this node; a node starts and resumes instances for another machine only in one, so sync the project first"}
-	}
-	return nil
+	_, _, err := h.peerMirror(start.Directory)
+	return err
 }
 
-// launch runs start while it holds the project of cwd, and releases the
-// project only once start returns. start isn't called when the hold fails.
-func (h *launchHold) launch(ctx context.Context, cwd string, start func() error) error {
-	release, err := h.hold(ctx, cwd)
+// peerMirror returns the mirror dir lies in and dir's real path, or the
+// refusal of a start another machine asks for in dir.
+func (h *launchHold) peerMirror(dir string) (mirror, resolved string, err error) {
+	if h == nil {
+		return "", "", &coord.Error{Code: coord.CodeUnauthorized, Message: "this node can't tell which directories Tau synced to it, so it doesn't start or resume instances for another machine"}
+	}
+	resolved, err = filepath.EvalSymlinks(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "", "", &coord.Error{Code: coord.CodeNotFound, Message: dir + " doesn't exist on this node"}
+	case err != nil:
+		return "", "", fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	var ok bool
+	if mirror, ok = syncedRoot(h.stateDir, resolved); !ok {
+		return "", "", outsideMirrors(dir)
+	}
+	return mirror, resolved, nil
+}
+
+// linkedMirror is peerMirror for the launcher, which also refuses a dir that
+// isn't its own real path: the launcher uses dir as given.
+func (h *launchHold) linkedMirror(dir string) (string, error) {
+	mirror, resolved, err := h.peerMirror(dir)
+	if err != nil {
+		return "", err
+	}
+	if resolved != dir {
+		return "", outsideMirrors(dir)
+	}
+	return mirror, nil
+}
+
+// outsideMirrors refuses a start another machine asks for in dir, which
+// lies in no mirror.
+func outsideMirrors(dir string) error {
+	return &coord.Error{Code: coord.CodeUnauthorized, Message: dir + " isn't in a directory Tau synced to this node; a node starts and resumes instances for another machine only in one, so sync the project first"}
+}
+
+// launch runs start while it holds the mirror of the request's directory,
+// and releases it only once start returns. start isn't called when the hold
+// fails. A start another machine asked for runs only in a mirror.
+func (h *launchHold) launch(ctx context.Context, request coord.LaunchRequest, start func() error) error {
+	var (
+		release func()
+		err     error
+	)
+	if request.Linked {
+		release, err = h.holdLinked(ctx, request.CWD)
+	} else {
+		release, err = h.hold(ctx, request.CWD)
+	}
 	if err != nil {
 		return err
 	}

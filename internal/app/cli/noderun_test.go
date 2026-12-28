@@ -87,20 +87,41 @@ func killLeftover(t *testing.T, pid int) {
 	})
 }
 
-func TestNodeCommandRunnerRefusesUnsyncedDirectories(t *testing.T) {
-	r, base, mirror, wrapped := testNodeRunner(t)
+// unsyncedDirectories makes directories a node refuses to run commands in,
+// beside and inside the mirror of r, and returns each with the refusal.
+func unsyncedDirectories(t *testing.T, base, mirror string) map[string]string {
+	t.Helper()
 	plain := filepath.Join(base, "plain")
 	require.NoError(t, os.Mkdir(plain, 0o700))
 	link := filepath.Join(base, "link")
 	require.NoError(t, os.Symlink(mirror, link))
+	sub := filepath.Join(mirror, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	linkedSub := filepath.Join(mirror, "linked")
+	require.NoError(t, os.Symlink(sub, linkedSub))
+	outside := func(dir string) string {
+		return dir + " isn't in a directory Tau synced to this node; sync the project first"
+	}
+	missing, missingSub := filepath.Join(base, "missing"), filepath.Join(mirror, "missing")
+	return map[string]string{
+		plain:      outside(plain),
+		link:       outside(link),
+		linkedSub:  outside(linkedSub),
+		missing:    missing + " doesn't exist on this node; sync the project first",
+		missingSub: missingSub + " doesn't exist on this node; sync the project first",
+	}
+}
 
-	for _, dir := range []string{plain, link, filepath.Join(base, "missing")} {
+func TestNodeCommandRunnerRefusesUnsyncedDirectories(t *testing.T) {
+	r, base, mirror, wrapped := testNodeRunner(t)
+
+	for dir, want := range unsyncedDirectories(t, base, mirror) {
 		code, err := r.run(t.Context(), coord.NodeCommand{Directory: dir, Command: "true"}, io.Discard, io.Discard)
 		assert.Equal(t, -1, code)
 		e, ok := errors.AsType[*coord.Error](err)
 		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
 		assert.Equal(t, coord.CodeNotFound, e.Code)
-		assert.Equal(t, dir+" isn't a directory Tau synced to this node; sync the project first", e.Message)
+		assert.Equal(t, want, e.Message)
 	}
 	assert.Zero(t, *wrapped, "a refused directory started a command")
 
@@ -1014,22 +1035,82 @@ func heldMirrorLocks(t *testing.T, stateDir string) map[string]bool {
 
 func TestNodeCommandRunnerLeaseRefusesUnsyncedDirectories(t *testing.T) {
 	r, base, mirror, _ := testNodeRunner(t)
-	plain := filepath.Join(base, "plain")
-	require.NoError(t, os.Mkdir(plain, 0o700))
-	link := filepath.Join(base, "link")
-	require.NoError(t, os.Symlink(mirror, link))
 	before := heldMirrorLocks(t, r.stateDir)
 	require.NotEmpty(t, before)
 
-	for _, dir := range []string{plain, link, filepath.Join(base, "missing")} {
+	for dir, want := range unsyncedDirectories(t, base, mirror) {
 		release, err := r.lease(t.Context(), dir)
 		assert.Nil(t, release)
 		e, ok := errors.AsType[*coord.Error](err)
 		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
 		assert.Equal(t, coord.CodeNotFound, e.Code)
-		assert.Equal(t, dir+" isn't a directory Tau synced to this node; sync the project first", e.Message)
+		assert.Equal(t, want, e.Message)
 		assert.Equal(t, before, heldMirrorLocks(t, r.stateDir), "%s: a refused directory took a lock", dir)
 	}
+}
+
+func TestNodeCommandRunnerRunsInMirrorSubdirectory(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, r.stateDir, lib)
+	require.NoError(t, writeGrants(r.policyDir, mirror, []string{lib}))
+	sub := filepath.Join(mirror, "sub")
+	plantGitFile(t, sub, filepath.Join(base, "elsewhere"))
+	var wrappedDir string
+	r.wrap = func(dir string, argv []string) ([]string, []string, error) {
+		wrappedDir = dir
+		return argv, nil, nil
+	}
+	free := heldMirrorLocks(t, r.stateDir)
+	require.Len(t, free, 2, "the mirror and its extra root each have a lock")
+
+	release, err := r.lease(t.Context(), sub)
+	require.NoError(t, err)
+	for name, held := range heldMirrorLocks(t, r.stateDir) {
+		assert.True(t, held, "%s could be synced during the lease", name)
+	}
+	var stdout bytes.Buffer
+	code, err := r.run(t.Context(), coord.NodeCommand{Directory: sub, Command: "pwd"}, &stdout, io.Discard)
+	release()
+
+	require.NoError(t, err)
+	assert.Equal(t, 0, code)
+	assert.Equal(t, sub+"\n", stdout.String(), "the command didn't run in the subdirectory")
+	assert.Equal(t, sub, wrappedDir)
+	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
+}
+
+func TestNodeCommandRunnerLeaseChecksAgainOnceHeld(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	sub, plain := filepath.Join(mirror, "sub"), filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	free := heldMirrorLocks(t, r.stateDir)
+	var swapped bool
+	// The lease reads the extra roots after its first check and before it
+	// takes the locks.
+	r.extraRoots = func(policyDir, stateDir, project string) ([]string, error) {
+		if !swapped {
+			swapped = true
+			if err := os.Remove(sub); err != nil {
+				return nil, err
+			}
+			if err := os.Symlink(plain, sub); err != nil {
+				return nil, err
+			}
+		}
+		return grantedRoots(policyDir, stateDir, project)
+	}
+
+	release, err := r.lease(t.Context(), sub)
+
+	require.True(t, swapped)
+	assert.Nil(t, release)
+	e, ok := errors.AsType[*coord.Error](err)
+	require.True(t, ok, "error %v isn't a coordinator error", err)
+	assert.Equal(t, coord.CodeNotFound, e.Code)
+	assert.Equal(t, sub+" isn't in a directory Tau synced to this node; sync the project first", e.Message)
+	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the refused command kept the mirror")
 }
 
 func TestNodeCommandRunnerLeaseRefusesWithoutSandbox(t *testing.T) {

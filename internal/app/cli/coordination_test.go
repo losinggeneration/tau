@@ -743,7 +743,7 @@ func TestLaunchHoldKeepsMirrorUntilLaunchReturns(t *testing.T) {
 	release := func() { once.Do(func() { close(finish) }) }
 	t.Cleanup(release)
 	go func() {
-		done <- h.launch(t.Context(), mirror, func() error {
+		done <- h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func() error {
 			close(started)
 			<-finish
 			return nil
@@ -791,7 +791,7 @@ func TestLaunchHoldRefusedSkipsLaunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	var called bool
-	err = h.launch(ctx, mirror, func() error {
+	err = h.launch(ctx, coord.LaunchRequest{CWD: mirror}, func() error {
 		called = true
 		return nil
 	})
@@ -804,7 +804,7 @@ func TestLaunchHoldReleasesAfterFailedLaunch(t *testing.T) {
 	free := heldMirrorLocks(t, h.stateDir)
 	failed := errors.New("worker failed to start")
 
-	err := h.launch(t.Context(), mirror, func() error {
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func() error {
 		for name, held := range heldMirrorLocks(t, h.stateDir) {
 			require.True(t, held, "%s isn't held during the launch", name)
 		}
@@ -813,6 +813,133 @@ func TestLaunchHoldReleasesAfterFailedLaunch(t *testing.T) {
 
 	require.ErrorIs(t, err, failed)
 	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the failed launch kept the mirror")
+}
+
+// outsideMirrorsRefusal is the refusal of a start another machine asks for
+// in dir, a directory outside every mirror.
+func outsideMirrorsRefusal(dir string) string {
+	return dir + " isn't in a directory Tau synced to this node; a node starts and resumes instances for another machine only in one, so sync the project first"
+}
+
+func TestLaunchHoldRefusesLinkedLaunchesOutsideMirrors(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain, missing := filepath.Join(mirror, "sub"), filepath.Join(base, "plain"), filepath.Join(base, "missing")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	intoMirror := filepath.Join(base, "into-mirror")
+	require.NoError(t, os.Symlink(sub, intoMirror))
+	before := heldMirrorLocks(t, h.stateDir)
+
+	for _, tc := range []struct {
+		dir, code, want string
+	}{
+		{dir: intoMirror, code: coord.CodeUnauthorized, want: outsideMirrorsRefusal(intoMirror)},
+		{dir: plain, code: coord.CodeUnauthorized, want: outsideMirrorsRefusal(plain)},
+		{dir: missing, code: coord.CodeNotFound, want: missing + " doesn't exist on this node"},
+	} {
+		var called bool
+		err := h.launch(t.Context(), coord.LaunchRequest{CWD: tc.dir, Linked: true}, func() error {
+			called = true
+			return nil
+		})
+		requireRefusal(t, err, tc.code, tc.want)
+		require.False(t, called, "%s: the worker started", tc.dir)
+		require.Equal(t, before, heldMirrorLocks(t, h.stateDir), "%s took a lock", tc.dir)
+	}
+}
+
+func TestLaunchHoldWithoutMirrorsRefusesLinkedLaunch(t *testing.T) {
+	var none *launchHold
+	plain := t.TempDir()
+	var called bool
+
+	err := none.launch(t.Context(), coord.LaunchRequest{CWD: plain, Linked: true}, func() error {
+		called = true
+		return nil
+	})
+
+	requireRefusal(t, err, coord.CodeUnauthorized, "this node can't tell which directories Tau synced to it, so it doesn't start or resume instances for another machine")
+	require.False(t, called, "the worker started")
+}
+
+func TestLaunchHoldHoldsMirrorForLinkedLaunchUnderGitFile(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub := filepath.Join(mirror, "sub")
+	plantGitFile(t, sub, filepath.Join(base, "elsewhere"))
+	free := heldMirrorLocks(t, h.stateDir)
+	require.Len(t, free, 1)
+	var called bool
+
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func() error {
+		called = true
+		for name, held := range heldMirrorLocks(t, h.stateDir) {
+			require.True(t, held, "%s could be synced during the launch", name)
+		}
+		return nil
+	})
+
+	require.NoError(t, err)
+	require.True(t, called, "the worker didn't start")
+	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the release didn't free the lock")
+}
+
+func TestLaunchHoldChecksLinkedLaunchAgainOnceHeld(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain := filepath.Join(mirror, "sub"), filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	free := heldMirrorLocks(t, h.stateDir)
+	var swapped bool
+	// The launch reads the extra roots after its first check and before it
+	// takes the locks.
+	h.extraRoots = func(policyDir, stateDir, project string) ([]string, error) {
+		if !swapped {
+			swapped = true
+			if err := os.Remove(sub); err != nil {
+				return nil, err
+			}
+			if err := os.Symlink(plain, sub); err != nil {
+				return nil, err
+			}
+		}
+		return grantedRoots(policyDir, stateDir, project)
+	}
+	var called bool
+
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func() error {
+		called = true
+		return nil
+	})
+
+	require.True(t, swapped)
+	requireRefusal(t, err, coord.CodeUnauthorized, outsideMirrorsRefusal(sub))
+	require.False(t, called, "the worker started in a directory that left the mirror")
+	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the refused launch kept the mirror")
+}
+
+func TestLaunchHoldLocalLaunchOutsideMirrorsHoldsNothing(t *testing.T) {
+	h, base, _ := testLaunchHold(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	free := heldMirrorLocks(t, h.stateDir)
+	var called bool
+
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: plain}, func() error {
+		called = true
+		require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "a launch outside mirrors took a lock")
+		return nil
+	})
+
+	require.NoError(t, err)
+	require.True(t, called, "the worker didn't start")
+}
+
+func TestLaunchHoldChecksPeerStartUnderGitFile(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub := filepath.Join(mirror, "sub")
+	plantGitFile(t, sub, filepath.Join(base, "elsewhere"))
+
+	require.NoError(t, h.checkPeerStart(t.Context(), coord.PeerStart{Directory: sub}))
 }
 
 // requireRefusal requires err to be the refusal msg with code.

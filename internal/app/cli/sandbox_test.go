@@ -445,6 +445,162 @@ func TestGrantedRootsThroughSymlink(t *testing.T) {
 	assert.Equal(t, direct, linked, "a project opened through a symlink got other roots")
 }
 
+// plantGitFile replaces the .git of dir with a file that points git at
+// gitDir, as a program confined to dir could.
+func plantGitFile(t *testing.T, dir, gitDir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.MkdirAll(gitDir, 0o700))
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, ".git")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
+}
+
+func TestSyncedRoot(t *testing.T) {
+	requireGit(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	state := filepath.Join(base, "state")
+	mirror := filepath.Join(base, "mirror")
+	syncMirror(t, state, mirror)
+	nested := filepath.Join(mirror, "a", "b")
+	beside := filepath.Join(base, "beside")
+	for _, dir := range []string{nested, beside} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+
+	for _, tc := range []struct {
+		name, stateDir, dir, want string
+	}{
+		{name: "the mirror", stateDir: state, dir: mirror, want: mirror},
+		{name: "a nested subdirectory", stateDir: state, dir: nested, want: mirror},
+		{name: "beside a mirror", stateDir: state, dir: beside},
+		{name: "the mirror's parent", stateDir: state, dir: base},
+		{name: "no state directory", dir: mirror},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := syncedRoot(tc.stateDir, tc.dir)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want != "", ok)
+		})
+	}
+}
+
+// testMirrorMounts makes a mirror under a state directory made for the test,
+// and returns the base directory, the state directory and the mirror.
+func testMirrorMounts(t *testing.T) (base, state, mirror string) {
+	t.Helper()
+	requireGit(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+	state = filepath.Join(base, "state")
+	mirror = filepath.Join(base, "mirror")
+	syncMirror(t, state, mirror)
+	return base, state, mirror
+}
+
+func TestNodeCommandMountsIgnoreGitFileInMirror(t *testing.T) {
+	base, state, mirror := testMirrorMounts(t)
+	other := filepath.Join(base, "other")
+	plantGitFile(t, mirror, other)
+
+	mounts, tree, err := nodeCommandMounts(sandboxTarget{cwd: mirror, home: filepath.Join(base, "home"), stateDir: state})
+	require.NoError(t, err)
+
+	assert.Equal(t, mirror, tree.root)
+	assert.Empty(t, tree.gitDirs, "a .git file in a mirror named a git directory")
+	assert.Equal(t, []string{mirror}, mounts.ReadWrite)
+	assert.NotContains(t, mounts.ReadOnly, other, "a .git file in a mirror chose a mount")
+}
+
+func TestNodeCommandMountsIgnoreGitFileInMirrorSubdirectory(t *testing.T) {
+	base, state, mirror := testMirrorMounts(t)
+	sub := filepath.Join(mirror, "sub")
+	other := filepath.Join(base, "other")
+	plantGitFile(t, sub, other)
+
+	mounts, tree, err := nodeCommandMounts(sandboxTarget{cwd: sub, home: filepath.Join(base, "home"), stateDir: state})
+	require.NoError(t, err)
+
+	assert.Equal(t, mirror, tree.root, "a .git file in a subdirectory made it the project")
+	assert.Equal(t, []string{filepath.Join(mirror, ".git")}, tree.gitDirs)
+	assert.Equal(t, []string{mirror}, mounts.ReadWrite)
+	assert.NotContains(t, mounts.ReadOnly, other, "a .git file in a mirror chose a mount")
+}
+
+func TestNodeCommandMountsSkipLinkedProtectedEntriesInMirror(t *testing.T) {
+	base, state, mirror := testMirrorMounts(t)
+	outside := filepath.Join(base, "outside")
+	configTarget := filepath.Join(outside, "config")
+	extensionsTarget := filepath.Join(outside, "extensions")
+	require.NoError(t, os.MkdirAll(extensionsTarget, 0o700))
+	require.NoError(t, os.WriteFile(configTarget, nil, 0o600))
+	config := filepath.Join(mirror, ".git", "config")
+	require.NoError(t, os.RemoveAll(config))
+	require.NoError(t, os.Symlink(configTarget, config))
+	extensions := filepath.Join(mirror, ".tau", "extensions")
+	require.NoError(t, os.MkdirAll(filepath.Dir(extensions), 0o700))
+	require.NoError(t, os.Symlink(extensionsTarget, extensions))
+	hooks := filepath.Join(mirror, ".git", "hooks")
+	require.NoError(t, os.MkdirAll(hooks, 0o700))
+
+	mounts, _, err := nodeCommandMounts(sandboxTarget{cwd: mirror, home: filepath.Join(base, "home"), stateDir: state})
+	require.NoError(t, err)
+
+	for _, linked := range []string{config, configTarget, extensions, extensionsTarget} {
+		assert.NotContains(t, mounts.ReadOnly, linked, "a protected entry that is a symlink was mounted")
+		assert.NotContains(t, mounts.ReadWrite, linked)
+	}
+	assert.Contains(t, mounts.ReadOnly, hooks, "the mirror's hooks aren't protected")
+	assert.Equal(t, []string{mirror}, mounts.ReadWrite)
+}
+
+func TestNodeCommandMountsProtectLinksThatStayInMirror(t *testing.T) {
+	base, state, mirror := testMirrorMounts(t)
+	shared := filepath.Join(mirror, "shared", "skills")
+	require.NoError(t, os.MkdirAll(shared, 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(mirror, ".tau"), 0o700))
+	skills := filepath.Join(mirror, ".tau", "skills")
+	require.NoError(t, os.Symlink(filepath.Join("..", "shared", "skills"), skills))
+	// A link that only leaves the mirror on its second hop still leaves it.
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o700))
+	hop := filepath.Join(mirror, "hop")
+	require.NoError(t, os.Symlink(outside, hop))
+	prompts := filepath.Join(mirror, ".tau", "prompts")
+	require.NoError(t, os.Symlink(filepath.Join("..", "hop"), prompts))
+
+	mounts, _, err := nodeCommandMounts(sandboxTarget{cwd: mirror, home: filepath.Join(base, "home"), stateDir: state})
+	require.NoError(t, err)
+
+	assert.Contains(t, mounts.ReadOnly, shared, "what a link inside the mirror names isn't protected")
+	for _, leaked := range []string{skills, prompts, hop, outside} {
+		assert.NotContains(t, mounts.ReadOnly, leaked)
+	}
+	assert.Equal(t, []string{mirror}, mounts.ReadWrite)
+}
+
+func TestNodeCommandMountsFollowGitFileOutsideMirrors(t *testing.T) {
+	base, state, _ := testMirrorMounts(t)
+	plain := filepath.Join(base, "plain")
+	other := filepath.Join(base, "other")
+	plantGitFile(t, plain, other)
+	sub := filepath.Join(plain, "sub")
+	subGit := filepath.Join(base, "sub-git")
+	plantGitFile(t, sub, subGit)
+	home := filepath.Join(base, "home")
+
+	mounts, tree, err := nodeCommandMounts(sandboxTarget{cwd: plain, home: home, stateDir: state})
+	require.NoError(t, err)
+	assert.Equal(t, plain, tree.root)
+	assert.ElementsMatch(t, []string{plain, other}, mounts.ReadWrite, "a worktree outside mirrors lost its git directory")
+
+	mounts, tree, err = nodeCommandMounts(sandboxTarget{cwd: sub, home: home, stateDir: state})
+	require.NoError(t, err)
+	assert.Equal(t, sub, tree.root)
+	assert.ElementsMatch(t, []string{sub, subGit}, mounts.ReadWrite)
+}
+
 func TestSandboxMountsWithoutGrants(t *testing.T) {
 	t.Setenv("TAU_PACKAGE_DIR", "")
 	t.Setenv("TAU_SKILLS_DIR", "")
