@@ -2887,6 +2887,100 @@ func TestNodeStartCopyRetryAfterTheRouteWasLostBeforeTheRelay(t *testing.T) {
 	}
 }
 
+func TestNodeStartCopyRetryAfterALostRelayDoesNotPush(t *testing.T) {
+	there := Instance{ID: "there", SessionID: "other", CWD: "/work/a", LinkState: LinkConnected}
+	cr := copyableNode(t, []Instance{there}, nil)
+	session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
+	f := copyStart("start", launchID, session, LocalNodeName)
+	mustSend(t, cr.c, f)
+	nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID, Bytes: 7}, nil)
+	cr.s.expect(t, TypeStartInstance)
+	noCalls(t, cr.syncs)
+	cr.cutN64(t)
+	pull := SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 7}
+	lost := readFrame(t, cr.c)
+	wantError(t, lost, "start", CodeOutcomeUnknown)
+	wantPull(t, lost, pull)
+	// The first start may still be launching on the node, which its listing
+	// doesn't show.
+	s := cr.relinkN64(t)
+
+	f.ID = "retry"
+	mustSend(t, cr.c, f)
+	retry := s.expect(t, TypeStartInstance)
+	if retry.SessionID != copyID || retry.RequestID != launchID || retry.SessionNode != "" || retry.CWD != "/work/a" {
+		t.Fatalf("relayed retry = %+v, want a resume of %s under %s in /work/a", retry, copyID, launchID)
+	}
+	noCalls(t, cr.syncs)
+	noCopies(t, cr.copies)
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, retry, inst)
+	got := readFrame(t, cr.c)
+	wantStarted(t, got, "retry", inst)
+	wantPull(t, got, pull)
+	if got.Sync != nil {
+		t.Fatalf("retry reply carries sync %+v without a push", got.Sync)
+	}
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestNodeStartCopyResumesInTheDirectoryOfTheCopy(t *testing.T) {
+	var moved atomic.Bool
+	dirs := func(_ Peer, dir string) string {
+		if moved.Load() {
+			return filepath.Join("/moved", dir)
+		}
+		return filepath.Join("/mirror", dir)
+	}
+	cr := copyableNode(t, nil, nil, WithNodeDirectory(dirs))
+	session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
+	f := copyStart("start", launchID, session, LocalNodeName)
+	f.NoSync = true
+	mustSend(t, cr.c, f)
+	nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID, Bytes: 5}, nil)
+	start := cr.s.expect(t, TypeStartInstance)
+	if start.CWD != "/mirror/work/a" {
+		t.Fatalf("relayed start = %+v, want /mirror/work/a", start)
+	}
+	refusal := Error{Code: CodeTrustRequired, Message: "/mirror/work/a holds project settings or extensions that this machine hasn't been told to trust"}
+	mustSend(t, cr.s.link, Frame{Type: TypeResponse, ID: start.ID, RequestID: launchID, Error: &refusal})
+	pull := SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 5}
+	got := readFrame(t, cr.c)
+	wantMessage(t, got, "start", refusal.Code, refusal.Message)
+	wantPull(t, got, pull)
+	// The node's directory for the project changes; the copy was saved for
+	// the old one.
+	moved.Store(true)
+
+	resume := nodeStart("resume", launchID, "/work/a")
+	resume.SessionID, resume.Trust = copyID, TrustYes
+	mustSend(t, cr.c, resume)
+	trusted := cr.s.expect(t, TypeStartInstance)
+	if trusted.CWD != "/mirror/work/a" || trusted.SessionID != copyID {
+		t.Fatalf("relayed resume = %+v, want a resume of %s in /mirror/work/a", trusted, copyID)
+	}
+	failed := Error{Code: CodeUnavailable, Message: "the instance failed to start"}
+	mustSend(t, cr.s.link, Frame{Type: TypeResponse, ID: trusted.ID, RequestID: launchID, Error: &failed})
+	got = readFrame(t, cr.c)
+	wantMessage(t, got, "resume", failed.Code, failed.Message)
+	wantPull(t, got, pull)
+
+	f.ID = "retry"
+	mustSend(t, cr.c, f)
+	retry := cr.s.expect(t, TypeStartInstance)
+	if retry.CWD != "/mirror/work/a" || retry.SessionID != copyID {
+		t.Fatalf("relayed retry = %+v, want a resume of %s in /mirror/work/a", retry, copyID)
+	}
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: retry.CWD, LinkState: LinkConnected, LaunchRequestID: launchID}
+	cr.s.answerStart(t, retry, inst)
+	got = readFrame(t, cr.c)
+	wantStarted(t, got, "retry", inst)
+	wantPull(t, got, pull)
+	noCopies(t, cr.copies)
+	noCalls(t, cr.syncs)
+	wantNoCopyHeld(t, cr.origin)
+}
+
 func TestNodeStartCopyRetryOfALaunchedStartWithoutItsCopy(t *testing.T) {
 	session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
 	inst := Instance{ID: "resumed", SessionID: copyID, CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
@@ -2978,6 +3072,38 @@ func TestNodeStartCopyRetryOfALaunchedStartReportsItsCopy(t *testing.T) {
 	}
 	if n := cr.r.count(TypeStartInstance); n != 1 {
 		t.Fatalf("origin relayed %d starts, want only the first", n)
+	}
+	noCopies(t, cr.copies)
+	noCalls(t, cr.syncs)
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestNodeStartCopyResumeAnsweredInAnotherSession(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
+	pull := cr.launchCopy(t, launchID, session, copyID, inst)
+	// The instance switched sessions on the node, but this machine hasn't
+	// heard of it, so the resume is relayed and the node answers with the
+	// instance as it is now.
+	switched := inst
+	switched.SessionID = uuid.NewString()
+
+	resume := nodeStart("resume", launchID, "/work/a")
+	resume.SessionID, resume.Trust = copyID, TrustYes
+	for _, f := range []Frame{resume, copyStart("retry", launchID, session, LocalNodeName)} {
+		mustSend(t, cr.c, f)
+		relayed := cr.s.expect(t, TypeStartInstance)
+		if relayed.SessionID != copyID || relayed.RequestID != launchID {
+			t.Fatalf("relayed start = %+v, want a resume of %s under %s", relayed, copyID, launchID)
+		}
+		cr.s.answerStart(t, relayed, switched)
+		got := readFrame(t, cr.c)
+		wantMessage(t, got, f.ID, CodeOutcomeUnknown, copyReplaced().Message)
+		wantPull(t, got, pull)
+		if got.Instance != nil {
+			t.Fatalf("reply carries instance %+v of another session", got.Instance)
+		}
 	}
 	noCopies(t, cr.copies)
 	noCalls(t, cr.syncs)
@@ -3136,13 +3262,11 @@ func TestNodeStartCopyRetryOfAnotherSessionIsRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cr := copyableNode(t, nil, nil)
 			session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
-			f := copyStart("start", launchID, session, LocalNodeName)
-			f.NoSync = true
-			mustSend(t, cr.c, f)
-			nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID}, nil)
-			cr.s.expect(t, TypeStartInstance)
+			mustSend(t, cr.c, copyStart("start", launchID, session, LocalNodeName))
+			call := nextCopy(t, cr.copies)
 			cr.cutN64(t)
-			wantError(t, readFrame(t, cr.c), "start", CodeOutcomeUnknown)
+			call.finish(SessionCopied{Session: copyID}, nil)
+			wantMessage(t, readFrame(t, cr.c), "start", CodeUnavailable, copyUnsent("n64").Message)
 			s := cr.relinkN64(t, listed...)
 
 			const reused = "this launch request ID was already used for a start of another saved session; start again as a new request"
@@ -3150,13 +3274,13 @@ func TestNodeStartCopyRetryOfAnotherSessionIsRefused(t *testing.T) {
 			wantMessage(t, request(t, cr.c, copyStart("other-node", launchID, session, "pi")), "other-node", CodeInvalidFrame, reused)
 			noCopies(t, cr.copies)
 			noCalls(t, cr.syncs)
-			if n := cr.r.count(TypeStartInstance); n != 1 {
-				t.Fatalf("origin relayed %d starts, want only the first", n)
+			if n := cr.r.count(TypeStartInstance); n != 0 {
+				t.Fatalf("origin relayed %d starts, want none", n)
 			}
 
-			// The first start asked for no_sync, so no push followed the copy:
-			// a retry that asks for sync pushes unless it joins an instance
-			// working in the directory.
+			// No push followed the copy and its start never reached the node,
+			// so a retry pushes unless it joins an instance working in the
+			// directory.
 			mustSend(t, cr.c, copyStart("retry", launchID, session, LocalNodeName))
 			var want *SyncReport
 			if listed == nil {
@@ -3190,17 +3314,16 @@ func TestNodeStartCopyRetryOfAnotherSessionIsRefused(t *testing.T) {
 func TestNodeStartCopyRetryJoiningAReconfiguredNodeIsRefused(t *testing.T) {
 	cr := copyableNode(t, nil, nil)
 	session, launchID, copyID := uuid.NewString(), newLaunchID(), uuid.NewString()
-	f := copyStart("start", launchID, session, LocalNodeName)
-	f.NoSync = true
-	mustSend(t, cr.c, f)
-	nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID, Bytes: 4}, nil)
-	cr.s.expect(t, TypeStartInstance)
+	mustSend(t, cr.c, copyStart("start", launchID, session, LocalNodeName))
+	call := nextCopy(t, cr.copies)
 	cr.cutN64(t)
-	wantError(t, readFrame(t, cr.c), "start", CodeOutcomeUnknown)
+	call.finish(SessionCopied{Session: copyID, Bytes: 4}, nil)
+	wantMessage(t, readFrame(t, cr.c), "start", CodeUnavailable, copyUnsent("n64").Message)
 	there := Instance{ID: "there", SessionID: "other", CWD: "/work/a", LinkState: LinkConnected}
 	cr.relinkN64(t, there)
 
-	// A sync of the directory holds the gate, so the retry, which joins the
+	// The copy's start never reached the node, so the retry goes through the
+	// gate. A sync of the directory holds it, so the retry, which joins the
 	// instance there, waits while the node is reconfigured.
 	other := cr.r.client()
 	mustSend(t, other, syncFrame("sync", "n64", SyncPush, "/work/a"))
@@ -3216,8 +3339,8 @@ func TestNodeStartCopyRetryJoiningAReconfiguredNodeIsRefused(t *testing.T) {
 	got := readFrame(t, cr.c)
 	wantMessage(t, got, "retry", CodeUnavailable, nodeReconfigured("n64", "nothing was synced or started").Message)
 	wantPull(t, got, SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 4})
-	if n := cr.r.count(TypeStartInstance); n != 1 {
-		t.Fatalf("origin relayed %d starts, want only the first", n)
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts, want none", n)
 	}
 	noCopies(t, cr.copies)
 	noCalls(t, cr.syncs)

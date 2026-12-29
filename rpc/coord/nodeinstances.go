@@ -64,8 +64,11 @@ type copyRecord struct {
 	// this machine.
 	node string
 	// cwd is the start's project directory, as this machine names it.
-	cwd  string
-	pull SessionPull
+	cwd string
+	// target is the node's directory the copy was saved for, where every
+	// resume of it runs, or "" for a copy made to this machine.
+	target string
+	pull   SessionPull
 	// peer is the configuration of node the copy went to.
 	peer Peer
 	// pushed reports that the project was pushed to node after the copy,
@@ -1000,9 +1003,13 @@ func (co *coordinator) nodeRouteFor(c *client, name string) (*instanceRoute, *Er
 // startOnNode serves c's start_instance for the node it names. Unless the
 // start resumes a saved session, asks for no_sync, joins an instance
 // already in the directory, or retries a start whose link was lost after
-// the relay, it first pushes the project to the node. A start that pushes
-// keeps its launch request ID in progress until the node answers it; the
-// node reconciles any other retry under the same ID against its receipt.
+// the relay, it first pushes the project to the node. A retry of a start
+// whose relay may have reached the node never pushes: the first start may
+// still be launching there, which the node's listing doesn't show, and a
+// retry may not ask for more than it; this holds for a copying start too.
+// A start that pushes keeps its launch request ID in progress until the
+// node answers it; the node reconciles any other retry under the same ID
+// against its receipt.
 // A retry of a lost start is refused once the node's endpoint changed since
 // the start was relayed, since the start may have reached another machine.
 // A start with session_node continues a copy of a saved session of another
@@ -1110,12 +1117,14 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 // target, that continues a saved session of another machine: syncAndStart
 // copies the session to the node, pushes the project unless the start asks
 // for no_sync or joins an instance there, then resumes the copy. A retry of
-// a start that made a copy resumes it without copying again; see
-// retryCopyOnNode. One of a start whose copy isn't recorded, but whose
-// instance runs on the node, is refused, since its copy is unknown.
+// a start that made a copy resumes it without copying again, in the node's
+// directory the copy was saved for, and pushes only while the first start
+// can't have reached the node; see retryCopyOnNode. One of a start whose
+// copy isn't recorded, but whose instance runs on the node, is refused,
+// since its copy is unknown.
 func (co *coordinator) startCopyOnNode(c *client, f Frame, r *instanceRoute, peer Peer, target string) {
 	if rec, ok := co.copyRecordFor(f.RequestID); ok {
-		co.retryCopyOnNode(c, f, r, peer, target, rec)
+		co.retryCopyOnNode(c, f, r, peer, rec)
 		return
 	}
 	// Without the node's listing, a retry of a start that already launched
@@ -1146,15 +1155,18 @@ func (co *coordinator) startCopyOnNode(c *client, f Frame, r *instanceRoute, pee
 }
 
 // retryCopyOnNode serves c's retry f of the start that made rec, on r's
-// node, configured as peer, in the node's directory target. A retry for
-// another saved session, source, target or project directory than rec's
-// is refused, as is one whose node has another endpoint than the copy went
-// to. Otherwise the retry resumes rec's copy: the instance that already
-// carries the launch ID answers it, through the node, unless it now works
-// in another session; without one, the project is pushed first when no
-// push followed the copy, f doesn't ask for no_sync and no instance on the
-// node works in the directory. Every reply carries rec's pull.
-func (co *coordinator) retryCopyOnNode(c *client, f Frame, r *instanceRoute, peer Peer, target string, rec copyRecord) {
+// node, configured as peer. A retry for another saved session, source,
+// target or project directory than rec's is refused, as is one whose node
+// has another endpoint than the copy went to. Otherwise the retry resumes
+// rec's copy in the node's directory it was saved for: the instance that
+// already carries the launch ID answers it, through the node, unless it
+// now works in another session. Without one, the project is pushed first
+// when no push followed the copy, f doesn't ask for no_sync, the start's
+// relay wasn't lost, and no instance on the node works in the directory. A
+// start whose relay was lost may still be launching on the node, which its
+// listing doesn't show, so its retry may not ask for more than it did.
+// Every reply carries rec's pull.
+func (co *coordinator) retryCopyOnNode(c *client, f Frame, r *instanceRoute, peer Peer, rec copyRecord) {
 	if e := rec.refusal(f, f.Node); e != nil {
 		replyError(c, f, e.Code, e.Message)
 		return
@@ -1170,8 +1182,8 @@ func (co *coordinator) retryCopyOnNode(c *client, f Frame, r *instanceRoute, pee
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: copyReplaced(), Pull: &pull})
 		return
 	}
-	if launched || rec.pushed || f.NoSync {
-		co.resumeCopyOnNode(c, f, r, target, &pull)
+	if launched || rec.pushed || f.NoSync || co.startLost(f.Node, f.RequestID) {
+		co.resumeCopyOnNode(c, f, r, rec.target, &pull)
 		return
 	}
 	if e := admit(c, f.ID); e != nil {
@@ -1183,16 +1195,16 @@ func (co *coordinator) retryCopyOnNode(c *client, f Frame, r *instanceRoute, pee
 	co.startingIDs[f.RequestID] = struct{}{}
 	c.pending[f.ID] = pendingRef{node: f.Node}
 	req := SyncRequest{Peer: peer, Action: SyncPush, Directory: f.CWD}
-	co.wg.Go(func() { co.syncAndStart(c, resume, target, req, nil) })
+	co.wg.Go(func() { co.syncAndStart(c, resume, rec.target, req, nil) })
 }
 
 // continueCopyOnNode serves c's start f without session_node on r's node
 // under the launch ID of the start that made rec. Only a resume of rec's
 // copy on rec's node in rec's project directory, as a client sends after
-// trust_required, may use the ID: it resumes the copy where the copying
-// start would have, without a push, and every reply carries rec's pull.
-// Any other start is refused, so that a retry of the copying start never
-// finds another instance under the ID.
+// trust_required, may use the ID: it resumes the copy in the node's
+// directory it was saved for, without a push, and every reply carries
+// rec's pull. Any other start is refused, so that a retry of the copying
+// start never finds another instance under the ID.
 func (co *coordinator) continueCopyOnNode(c *client, f Frame, r *instanceRoute, rec copyRecord) {
 	if !rec.resumes(f, f.Node) {
 		e := launchIDReused()
@@ -1205,21 +1217,11 @@ func (co *coordinator) continueCopyOnNode(c *client, f Frame, r *instanceRoute, 
 		return
 	}
 	pull := rec.pull
-	target := f.CWD
-	if co.nodeDir != nil {
-		target = co.nodeDir(rec.peer, f.CWD)
-	}
-	if !filepath.IsAbs(target) || filepath.Clean(target) != target || len(target) > maxTextBytes {
-		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Pull: &pull, Error: &Error{
-			Code: CodeInvalidFrame, Message: boundedText(fmt.Sprintf("node %s has no clean absolute directory for this project", f.Node)),
-		}})
-		return
-	}
 	if inst, launched := co.nodeLaunch(f.Node, f.RequestID); launched && leftCopy(inst, pull) {
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: copyReplaced(), Pull: &pull})
 		return
 	}
-	co.resumeCopyOnNode(c, f, r, target, &pull)
+	co.resumeCopyOnNode(c, f, r, rec.target, &pull)
 }
 
 // resumeCopyOnNode relays c's start f to r's node, in the node's directory
@@ -1470,7 +1472,7 @@ func (co *coordinator) afterCopy(c *client, f Frame, target string, req SyncRequ
 	defer co.mu.Unlock()
 	co.copies--
 	if pull != nil {
-		co.rememberCopy(copyRecord{launchID: f.RequestID, node: f.Node, cwd: f.CWD, pull: *pull, peer: req.Peer})
+		co.rememberCopy(copyRecord{launchID: f.RequestID, node: f.Node, cwd: f.CWD, target: target, pull: *pull, peer: req.Peer})
 	}
 	if _, waiting := c.pending[f.ID]; !waiting || e != nil {
 		return false, e
@@ -1497,8 +1499,11 @@ func (co *coordinator) afterCopy(c *client, f Frame, target string, req SyncRequ
 // started answers the start_instance that routeID sent, adding the
 // instance unless the node's update already did. An instance this
 // coordinator can't track is refused: a client attaching by its ID could
-// reach a different worker. The start's gate entry is released only once
-// the instance is added, so the next start in the directory joins it.
+// reach a different worker. A resume of a copy that the node answers with
+// an instance in another session is refused with copyReplaced: this
+// coordinator's view of the instance was stale, and the copy didn't run.
+// The start's gate entry is released only once the instance is added, so
+// the next start in the directory joins it.
 func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest, f Frame) {
 	var ri *remoteInstance
 	reply := Frame{InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error, Sync: rq.sync, Pull: rq.pull}
@@ -1514,6 +1519,16 @@ func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest
 			reply = Frame{Error: &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s started the instance, but this coordinator can't track it", r.name)}, Sync: rq.sync, Pull: rq.pull}
 		}
 	}
+	if f.Error == nil && rq.pull != nil {
+		session := f.SessionID
+		if f.Instance != nil {
+			session = f.Instance.SessionID
+		}
+		if session != "" && session != rq.pull.Copy {
+			reply = Frame{Error: copyReplaced(), Sync: rq.sync, Pull: rq.pull}
+			ri = nil
+		}
+	}
 	for _, w := range rq.waiters {
 		if !takeWaiter(routeID, w) {
 			continue
@@ -1527,7 +1542,9 @@ func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest
 		send(w.client.link, out)
 	}
 	// The node may answer a retry inconclusively; the next retry is then
-	// still relayed without a push.
+	// still relayed without a push. The node's own answer decides: one that
+	// shows another session under the launch ID is conclusive, though the
+	// copyReplaced reply made from it isn't.
 	if f.Error == nil || (f.Error.Code != CodeOutcomeUnknown && f.Error.Code != CodeBusy) {
 		co.forgetLostStart(r.name, rq.launchID)
 	}
