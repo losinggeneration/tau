@@ -58,6 +58,9 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
 		return daemonSessionDirectory(ctx, cfgDir, cwd)
 	}
+	defaultSessionDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonDefaultSessionDirectory(ctx, cfgDir, cwd)
+	}
 	workerSocket := coord.WorkerSocketPath(path)
 	// A daemon that already runs in a sandbox keeps its workers in it.
 	sandboxWorkers := !cmd.Bool("unsafe") && !alreadySandboxed(cmd)
@@ -102,7 +105,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 			return locateDaemonSession(ctx, sessionDirectory, ref, hint)
 		}),
 		coord.WithSessionList(func(ctx context.Context, cwd string) ([]coord.SessionSummary, error) {
-			return listDaemonSessions(ctx, sessionDirectory, cwd)
+			return listDaemonSessions(ctx, sessionDirectory, defaultSessionDirectory, cwd)
 		}),
 		coord.WithWorkerBuild(func() string { return coord.ExecutableBuildID(executable) }),
 		coord.WithLocalNode(localNodeInfo{id: node, executable: executable, unsafe: cmd.Bool("unsafe"), sandbox: sandboxUsable}.node),
@@ -543,28 +546,41 @@ func locateDaemonSession(ctx context.Context, sessionDirectory coord.SessionDire
 }
 
 // listDaemonSessions lists the sessions saved for the project at cwd in the
-// storage the daemon uses for it, newest first.
-func listDaemonSessions(ctx context.Context, sessionDirectory coord.SessionDirectoryFunc, cwd string) ([]coord.SessionSummary, error) {
+// storage the daemon uses for it, newest first. When the daemon's default
+// store is another directory, its sessions of the project are listed too,
+// since resumeSessionDirectory resumes a copy from there; a session in both
+// stores is listed once, as the project's store has it.
+func listDaemonSessions(ctx context.Context, sessionDirectory, defaultDirectory coord.SessionDirectoryFunc, cwd string) ([]coord.SessionSummary, error) {
 	dir, err := sessionDirectory(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	fallback, err := defaultDirectory(ctx, cwd)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Listing never creates a session store that doesn't exist yet.
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("inspect session storage: %w", err)
-	}
-	storage, err := sessionpkg.NewStorageAt(dir)
+	saved, err := listStoreSessions(dir, cwd)
 	if err != nil {
 		return nil, err
 	}
-	saved, err := storage.ListCWD(cwd)
-	if err != nil {
-		return nil, fmt.Errorf("list saved sessions: %w", err)
+	if fallback != dir {
+		copies, err := listStoreSessions(fallback, cwd)
+		if err != nil {
+			return nil, err
+		}
+		listed := make(map[string]bool, len(saved))
+		for _, s := range saved {
+			listed[s.ID] = true
+		}
+		for _, s := range copies {
+			if !listed[s.ID] {
+				listed[s.ID] = true
+				saved = append(saved, s)
+			}
+		}
 	}
 	sessions := make([]coord.SessionSummary, 0, len(saved))
 	for _, s := range saved {
@@ -590,6 +606,26 @@ func listDaemonSessions(ctx context.Context, sessionDirectory coord.SessionDirec
 		})
 	}
 	return coord.BoundSessions(sessions), nil
+}
+
+// listStoreSessions lists the sessions saved for the project at cwd in the
+// store at dir, and nothing when that store doesn't exist.
+func listStoreSessions(dir, cwd string) ([]sessionpkg.SessionSummary, error) {
+	// Listing never creates a session store that doesn't exist yet.
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("inspect session storage: %w", err)
+	}
+	storage, err := sessionpkg.NewStorageAt(dir)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := storage.ListCWD(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("list saved sessions: %w", err)
+	}
+	return saved, nil
 }
 
 var errOtherProjectSession = errors.New("saved session does not belong to the requested project")

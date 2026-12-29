@@ -564,7 +564,7 @@ func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
 		return daemonSessionDirectory(ctx, cfg, cwd)
 	}
 
-	got, err := listDaemonSessions(t.Context(), sessionDirectory, project)
+	got, err := listDaemonSessions(t.Context(), sessionDirectory, sessionDirectory, project)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	byID := make(map[string]coord.SessionSummary, len(got))
@@ -580,11 +580,13 @@ func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = listDaemonSessions(canceled, func(context.Context, string) (string, error) { return sessions, nil }, project)
+	fixed := func(context.Context, string) (string, error) { return sessions, nil }
+	_, err = listDaemonSessions(canceled, fixed, fixed, project)
 	require.ErrorIs(t, err, context.Canceled)
 
 	absent := filepath.Join(t.TempDir(), "absent")
-	got, err = listDaemonSessions(t.Context(), func(context.Context, string) (string, error) { return absent, nil }, project)
+	none := func(context.Context, string) (string, error) { return absent, nil }
+	got, err = listDaemonSessions(t.Context(), none, none, project)
 	require.NoError(t, err)
 	require.Empty(t, got)
 	require.NoDirExists(t, absent, "listing created a session store")
@@ -621,8 +623,12 @@ func TestListDaemonSessionsForMissingProject(t *testing.T) {
 		return daemonSessionDirectory(ctx, cfg, cwd)
 	}
 
+	defaultDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonDefaultSessionDirectory(ctx, cfg, cwd)
+	}
+
 	missing := filepath.Join(t.TempDir(), "x", "app")
-	got, err := listDaemonSessions(t.Context(), sessionDirectory, missing)
+	got, err := listDaemonSessions(t.Context(), sessionDirectory, defaultDirectory, missing)
 	require.NoError(t, err)
 	require.Empty(t, got)
 	require.NoDirExists(t, filepath.Dir(missing), "listing created the project")
@@ -735,6 +741,67 @@ func TestResumeSessionDirectoryKeepsMissingDefaultStore(t *testing.T) {
 	_, err = resumeSessionDirectory(t.Context(), cfg, project, uuid.NewString())
 	require.ErrorIs(t, err, session.ErrSessionNotFound)
 	require.NoDirExists(t, filepath.Join(cfg, "sessions"), "looking created the default store")
+}
+
+func TestListDaemonSessionsIncludesDefaultStore(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	projectStore, defaultStore := filepath.Join(project, "project-sessions"), filepath.Join(cfg, "sessions")
+	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonSessionDirectory(ctx, cfg, cwd)
+	}
+	defaultDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonDefaultSessionDirectory(ctx, cfg, cwd)
+	}
+
+	got, err := listDaemonSessions(t.Context(), sessionDirectory, defaultDirectory, project)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoDirExists(t, defaultStore, "listing created the default store")
+	require.NoDirExists(t, projectStore, "listing created the project's store")
+
+	create := func(dir string, h session.Header) session.Header {
+		t.Helper()
+		storage, err := session.NewStorageAt(dir)
+		require.NoError(t, err)
+		w, err := storage.Create(h)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return h
+	}
+	local := create(projectStore, session.NewHeader(project, nil, nil, "local"))
+	copied := create(defaultStore, session.NewHeader(project, nil, nil, "copied"))
+	create(defaultStore, session.NewHeader(other, nil, nil, "elsewhere"))
+	both := session.NewHeader(project, nil, nil, "in project store")
+	create(projectStore, both)
+	duplicate := both
+	duplicate.Name = "in default store"
+	create(defaultStore, duplicate)
+
+	got, err = listDaemonSessions(t.Context(), sessionDirectory, defaultDirectory, project)
+	require.NoError(t, err)
+	names := make(map[string]string, len(got))
+	for _, s := range got {
+		_, seen := names[s.ID]
+		require.False(t, seen, "session %s listed twice", s.ID)
+		names[s.ID] = s.Name
+	}
+	require.Equal(t, map[string]string{
+		local.ID:  "local",
+		copied.ID: "copied",
+		both.ID:   "in project store",
+	}, names, "the default store's copy is missing, another project's session is listed, or the project store's entry lost")
+	for i := 1; i < len(got); i++ {
+		require.GreaterOrEqual(t, got[i-1].LastModified, got[i].LastModified, "sessions aren't newest first")
+	}
 }
 
 func TestDaemonProjectTrust(t *testing.T) {
