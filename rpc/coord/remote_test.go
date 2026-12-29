@@ -532,6 +532,29 @@ func TestRemoteUnsafeCommands(t *testing.T) {
 	noFakeCalls(t, r.calls)
 }
 
+func TestRemoteUnsafeCommandRefusedBeforeThePush(t *testing.T) {
+	r := newRemoteRig(t)
+	coordinators := make(chan *coordinator, 1)
+	c := r.run(func(co *coordinator) { coordinators <- co })
+	// n64's link carries its instances and doesn't offer unsafe_on_node.
+	awaitNodeListed(t, <-coordinators, "n64")
+	dials := r.nodeDials.Load()
+
+	unsafe := remoteFrame("unsafe", "n64", "/work/a", "make")
+	unsafe.Run.Unsafe = true
+	// The refusal is the first frame: no syncing update came before it.
+	got := request(t, c, unsafe)
+	wantMessage(t, got, "unsafe", CodeUnauthorized, unsafeCommandRefusal("n64").Message)
+	if got.Sync != nil {
+		t.Fatalf("refusal carries sync %+v, want nothing pushed", got.Sync)
+	}
+	noCalls(t, r.syncs)
+	noFakeCalls(t, r.calls)
+	if n := r.nodeDials.Load(); n != dials {
+		t.Fatalf("origin dialed n64 %d more times, want no command link", n-dials)
+	}
+}
+
 func TestRemoteCommandRunsWithSync(t *testing.T) {
 	r := newRemoteRig(t)
 	mapped := make(chan string, 4)

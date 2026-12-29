@@ -321,13 +321,13 @@ func shortenRegisterGrace(t *testing.T, d time.Duration) {
 // current generation and ops, answers list_nodes, and hands every other
 // frame but pongs to the test.
 type scriptNode struct {
-	ops   []string
 	links chan *scriptLink
 	// clock, when set before the first link, is the node's own clock in the
 	// status it reports.
 	clock func() time.Time
 
 	mu         sync.Mutex
+	ops        []string
 	generation string
 }
 
@@ -348,15 +348,22 @@ func (n *scriptNode) restart(generation string) {
 	n.generation = generation
 }
 
+// offer gives later links ops, as the node reached with another key offers.
+func (n *scriptNode) offer(ops ...string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.ops = ops
+}
+
 func (n *scriptNode) serve(_ Peer, link *Link) {
 	hello, err := link.Read()
 	if err != nil || hello.Role != RolePeer {
 		return
 	}
 	n.mu.Lock()
-	generation := n.generation
+	generation, ops := n.generation, n.ops
 	n.mu.Unlock()
-	if link.Send(Frame{Type: TypeWelcome, Version: Version, Role: RolePeer, Generation: generation, Operations: n.ops}) != nil {
+	if link.Send(Frame{Type: TypeWelcome, Version: Version, Role: RolePeer, Generation: generation, Operations: ops}) != nil {
 		return
 	}
 	s := &scriptLink{link: link, frames: make(chan Frame, 64)}
@@ -1903,6 +1910,20 @@ func TestNodeStartDeclinesTrustForAClientThatCantAnswer(t *testing.T) {
 	}
 }
 
+func TestNodeUnsafeStartDeclinesTrustForAClientThatCantAnswer(t *testing.T) {
+	unsafeOnly := []string{TypeListNodes, TypeWatchInstances, OperationNodeUnsafe}
+	r, s, syncs, _ := startableNode(t, newScriptNode("first", unsafeOnly...), nil)
+	c := r.client(OperationInstanceNodes)
+	resume := unsafeNodeStart("resume", newLaunchID(), "/work/a")
+	resume.SessionID = uuid.NewString()
+	mustSend(t, c, resume)
+	start := s.expect(t, TypeStartUnsafeInstance)
+	if start.Trust != TrustNo || start.RequestID != resume.RequestID || start.SessionID != resume.SessionID {
+		t.Fatalf("relayed start = %+v, want trust %q for session %s under %s", start, TrustNo, resume.SessionID, resume.RequestID)
+	}
+	noCalls(t, syncs)
+}
+
 func TestNodeStartBehindAnotherJoinsItsInstance(t *testing.T) {
 	_, s, syncs, c, origin := startableOrigin(t, newScriptNode("first", nodeStartOps...))
 	firstID := newLaunchID()
@@ -2135,6 +2156,29 @@ func TestNodeStartAfterARelinkToTheSameEndpoint(t *testing.T) {
 	got := readFrame(t, c)
 	wantStarted(t, got, "start", inst)
 	wantReport(t, got, report)
+	wantNothingHeld(t, origin)
+}
+
+func TestNodeUnsafeStartRefusedWhenTheNodeIsRelinkedWithoutItDuringThePush(t *testing.T) {
+	n := newScriptNode("first", nodeUnsafeOps...)
+	r, _, syncs, c, origin := startableOrigin(t, n)
+	mustSend(t, c, unsafeNodeStart("start", newLaunchID(), "/work/a"))
+	call := nextCall(t, syncs)
+	// The same endpoint answers the relink as a key limited to node links.
+	n.offer(nodeStartOps...)
+	r.cut()
+	waitNode(t, r.client(), "n64", func(node Node) bool { return node.State != NodeConnected })
+	r.refuse.Store(false)
+	n.next(t).list(t)
+
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 2}
+	call.finish(report, nil)
+	got := readFrame(t, c)
+	wantMessage(t, got, "start", CodeUnauthorized, nodeUnsafeRefusal("n64").Message)
+	wantReport(t, got, report)
+	if relayed := r.count(TypeStartUnsafeInstance) + r.count(TypeStartInstance); relayed != 0 {
+		t.Fatalf("origin relayed %d starts to a link that doesn't offer %s", relayed, OperationNodeUnsafe)
+	}
 	wantNothingHeld(t, origin)
 }
 
