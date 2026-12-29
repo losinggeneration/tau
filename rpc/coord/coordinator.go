@@ -1636,8 +1636,8 @@ func (co *coordinator) startLocal(c *client, f Frame) {
 				return
 			}
 			// A plain start attaches to either kind; only an unsafe request
-			// can't be met by a sandboxed worker.
-			if f.Type == TypeStartUnsafeInstance && !w.instance.Unsafe {
+			// can't be met by a sandboxed worker, judged as c sees it.
+			if f.Type == TypeStartUnsafeInstance && !co.peerView(c, w.instance).Unsafe {
 				replyError(c, f, CodeConflict, "session's worker runs in the sandbox; stop it to restart it unsafe")
 				return
 			}
@@ -2140,8 +2140,8 @@ func (co *coordinator) broadcast(f Frame) {
 	if f.Type == TypeInstanceUpdate {
 		f.Generation = co.generation
 	}
-	var data [16][]byte
-	var errs [16]error
+	var data [32][]byte
+	var errs [32]error
 	for _, c := range co.clients {
 		_, attached := c.subs[f.InstanceID]
 		if (f.Type == TypeInstanceUpdate && !c.watching) || (f.Type != TypeInstanceUpdate && !attached) {
@@ -2162,12 +2162,18 @@ func (co *coordinator) broadcast(f Frame) {
 				key |= 8
 			}
 		}
+		if f.Instance != nil && c.peer && !co.isolated {
+			key |= 16
+		}
 		if data[key] == nil && errs[key] == nil {
 			frame := f
-			if key != 0 {
+			if key&15 != 0 {
 				if w := co.workers[f.InstanceID]; w != nil {
 					frame.Instance = new(co.instanceSummary(c, w))
 				}
+			}
+			if key&16 != 0 {
+				frame.Instance = new(co.peerView(c, *frame.Instance))
 			}
 			data[key], errs[key] = encodeOrLimit(frame)
 		}
@@ -2188,6 +2194,16 @@ func (co *coordinator) instanceSummary(c *client, w *worker) Instance {
 	}
 	if c.instanceBuild {
 		inst.Outdated = buildOutdated(co.launchBuild, w.buildID)
+	}
+	return co.peerView(c, inst)
+}
+
+// peerView is inst as c may see it. Where nothing is isolated, every
+// instance runs outside the sandbox whatever its launch asked for, so a
+// peer sees each one as unsafe, as stopForPeerRestart treats it.
+func (co *coordinator) peerView(c *client, inst Instance) Instance {
+	if c.peer && !co.isolated {
+		inst.Unsafe = true
 	}
 	return inst
 }

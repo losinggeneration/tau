@@ -2595,6 +2595,94 @@ func TestPeerUnsafeOnANodeThatCantIsolate(t *testing.T) {
 	}
 }
 
+func TestPeerSeesInstancesAsUnsafeOnANodeThatCantIsolate(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, allowPeerStarts())
+	c, _ := h.client()
+	session := uuid.NewString()
+	mustSend(t, c, Frame{Type: TypeStartInstance, ID: "local", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	w := h.nextWorker()
+	started := readFrame(t, c)
+	if started.Error != nil || started.Instance == nil || started.Instance.Unsafe {
+		t.Fatalf("local start = %+v (error %v), want it reported as launched", started, started.Error)
+	}
+	inst := *started.Instance
+	<-launches
+
+	link, welcome, err := Dial(t.Context(), h.path, Frame{Role: RolePeer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+	if !slices.Contains(welcome.Operations, OperationNodeUnsafe) {
+		t.Fatalf("peer welcome operations = %q, want %s", welcome.Operations, OperationNodeUnsafe)
+	}
+	p := &peerConn{t: t, link: link, frames: make(chan Frame, 1024)}
+	go p.read()
+
+	unsafeFor := func(list []Instance) (bool, bool) {
+		i := slices.IndexFunc(list, func(in Instance) bool { return in.ID == inst.ID })
+		return i >= 0, i >= 0 && list[i].Unsafe
+	}
+	watch := p.request(Frame{Type: TypeWatchInstances, ID: "watch"})
+	if found, unsafe := unsafeFor(watch.Instances); !found || !unsafe {
+		t.Fatalf("peer listing = %+v, want %s marked unsafe", watch.Instances, inst.ID)
+	}
+	list := request(t, c, Frame{Type: TypeListInstances, ID: "list"})
+	if found, unsafe := unsafeFor(list.Instances); !found || unsafe {
+		t.Fatalf("local listing = %+v, want %s as it was launched", list.Instances, inst.ID)
+	}
+	if got := p.request(Frame{Type: TypeAttach, ID: "attach", InstanceID: inst.ID}); got.Error != nil || got.Instance == nil || !got.Instance.Unsafe {
+		t.Fatalf("peer attach = %+v (error %v), want the instance marked unsafe", got, got.Error)
+	}
+	join := Frame{Type: TypeStartUnsafeInstance, ID: "join", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}
+	if got := p.request(join); got.Error != nil || got.InstanceID != inst.ID {
+		t.Fatalf("peer unsafe start of the running session = %+v (error %v), want it joined to %s", got, got.Error, inst.ID)
+	}
+
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &inst})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want the probe reply", f)
+	}
+	for _, want := range []string{TypeInstanceUpdate, TypeEvent} {
+		if f := p.next(); f.Type != want || f.Instance == nil || !f.Instance.Unsafe {
+			t.Fatalf("peer got %+v, want a %s with the instance marked unsafe", f, want)
+		}
+	}
+
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session})
+	stop := nextCommand(t, w)
+	if target := shutdownTarget(t, stop); target != session {
+		t.Fatalf("restart stopped session %q, want %q", target, session)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if got := p.next(); got.ID != "restart" || got.Error != nil {
+		t.Fatalf("peer restart reply = %+v (error %v)", got, got.Error)
+	}
+	if err := w.link.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if f := p.next(); f.Type == TypeInstanceUpdate && f.Error != nil && f.Error.Code == CodeWorkerLinkLost {
+			break
+		}
+	}
+
+	resume := Frame{Type: TypeStartUnsafeInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}
+	p.send(resume)
+	if req := <-launches; !req.Unsafe || req.SessionID != session {
+		t.Fatalf("launch = %+v, want session %s resumed outside the sandbox", req, session)
+	}
+	h.nextWorker()
+	var got Frame
+	for got.ID != resume.ID {
+		got = p.next()
+	}
+	if got.Error != nil || got.Instance == nil || !got.Instance.Unsafe || got.Instance.SessionID != session {
+		t.Fatalf("peer resume = %+v (error %v), want the session resumed outside the sandbox", got, got.Error)
+	}
+}
+
 func TestPeerStartOnANodeOutsideTheSandbox(t *testing.T) {
 	launches := make(chan LaunchRequest, 4)
 	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithoutSandbox(), WithIsolatedInstances(), allowPeerStarts())
