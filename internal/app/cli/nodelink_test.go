@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -121,7 +122,7 @@ func TestLinkCoordinatorForwardsPeerHello(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- linkCoordinator(t.Context(), path, inR, outW) }()
+	go func() { done <- linkCoordinator(t.Context(), path, linkFull, inR, outW) }()
 
 	// The hello keeps its odd spacing and key order, and the bytes after it
 	// arrive in the same write, so they are buffered with the first line.
@@ -167,7 +168,7 @@ func TestLinkCoordinatorEndsWhenSocketCloses(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, inW.Close()) })
 	var out bytes.Buffer
 	done := make(chan error, 1)
-	go func() { done <- linkCoordinator(t.Context(), path, inR, &out) }()
+	go func() { done <- linkCoordinator(t.Context(), path, linkFull, inR, &out) }()
 	_, err := inW.Write([]byte(peerHello))
 	require.NoError(t, err)
 
@@ -200,7 +201,7 @@ func TestLinkCoordinatorRefusesAnythingButAPeerHello(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, listener := listenSocket(t)
-			err := linkCoordinator(t.Context(), path, strings.NewReader(tc.input), io.Discard)
+			err := linkCoordinator(t.Context(), path, linkFull, strings.NewReader(tc.input), io.Discard)
 			require.ErrorIs(t, err, errNotPeerLink)
 			assert.NotContains(t, err.Error(), "\n", "the refusal must be one line")
 			assertNothingConnected(t, listener)
@@ -214,7 +215,7 @@ func TestLinkCoordinatorRefusesSilentInput(t *testing.T) {
 	inR, inW := io.Pipe()
 	t.Cleanup(func() { require.NoError(t, inW.Close()) })
 	done := make(chan error, 1)
-	go func() { done <- linkCoordinator(t.Context(), path, inR, io.Discard) }()
+	go func() { done <- linkCoordinator(t.Context(), path, linkFull, inR, io.Discard) }()
 	err := waitLink(t, done)
 	require.ErrorIs(t, err, errNotPeerLink)
 	assert.Contains(t, err.Error(), "no peer hello arrived")
@@ -228,7 +229,7 @@ func TestLinkCoordinatorBoundsShutdownWhenOutputBlocks(t *testing.T) {
 	out := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
 	t.Cleanup(func() { close(out.release) })
 	done := make(chan error, 1)
-	go func() { done <- linkCoordinator(t.Context(), path, inR, out) }()
+	go func() { done <- linkCoordinator(t.Context(), path, linkFull, inR, out) }()
 	_, err := inW.Write([]byte(peerHello))
 	require.NoError(t, err)
 
@@ -261,7 +262,7 @@ func TestLinkCoordinatorBoundsHelloForward(t *testing.T) {
 	hello := prefix + strings.Repeat("x", coord.MaxFrameBytes-len(prefix)-len(suffix)-16) + suffix
 	require.LessOrEqual(t, len(hello), coord.MaxFrameBytes)
 	done := make(chan error, 1)
-	go func() { done <- linkCoordinator(t.Context(), path, strings.NewReader(hello), io.Discard) }()
+	go func() { done <- linkCoordinator(t.Context(), path, linkFull, strings.NewReader(hello), io.Discard) }()
 
 	// The coordinator never reads. If the socket buffers can hold the whole
 	// hello, the write doesn't block and the link ends normally when the
@@ -289,7 +290,7 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 
 func TestLinkCoordinatorReportsUnavailableCoordinator(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.sock")
-	err := linkCoordinator(t.Context(), missing, strings.NewReader(peerHello), io.Discard)
+	err := linkCoordinator(t.Context(), missing, linkFull, strings.NewReader(peerHello), io.Discard)
 	require.ErrorIs(t, err, errCoordinatorUnavailable)
 	_, statErr := os.Lstat(missing)
 	assert.ErrorIs(t, statErr, os.ErrNotExist, "the link must never start a coordinator")
@@ -299,7 +300,7 @@ func TestLinkCoordinatorReportsUnavailableCoordinator(t *testing.T) {
 	require.NoError(t, err)
 	listener.SetUnlinkOnClose(false)
 	require.NoError(t, listener.Close())
-	err = linkCoordinator(t.Context(), refusing, strings.NewReader(peerHello), io.Discard)
+	err = linkCoordinator(t.Context(), refusing, linkFull, strings.NewReader(peerHello), io.Discard)
 	require.ErrorIs(t, err, errCoordinatorUnavailable)
 
 	for _, path := range []string{missing, refusing} {
@@ -334,6 +335,92 @@ func TestDaemonLinkRefusesClientHello(t *testing.T) {
 	assert.Equal(t, ExitUserError, nodeExitCode(t, err))
 	assert.NotContains(t, err.Error(), "\n")
 	assert.Empty(t, out)
+	assertNothingConnected(t, listener)
+}
+
+// linkedHello runs tau daemon link with args and hello as its input against
+// a stand-in coordinator, and returns what the coordinator received.
+func linkedHello(t *testing.T, hello string, args ...string) string {
+	t.Helper()
+	path, accepted := listenCoordinator(t)
+	withStdin(t, hello)
+	out, err := runDaemonLinkCommand(t, append(args, "--socket", path)...)
+	require.NoError(t, err)
+	assert.Empty(t, out)
+	server, ok := <-accepted
+	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
+	got, err := io.ReadAll(server)
+	require.NoError(t, err)
+	return string(got)
+}
+
+// forwardedHello decodes the one line the coordinator received as a frame.
+func forwardedHello(t *testing.T, got string) coord.Frame {
+	t.Helper()
+	line, ok := strings.CutSuffix(got, "\n")
+	require.True(t, ok, "the hello doesn't end its line: %q", got)
+	require.NotContains(t, line, "\n", "more than the hello arrived")
+	dec := json.NewDecoder(strings.NewReader(line))
+	dec.DisallowUnknownFields()
+	var f coord.Frame
+	require.NoError(t, dec.Decode(&f))
+	return f
+}
+
+func TestDaemonLinkMarksRestrictedLinks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args            []string
+		originalCommand string
+		hello           string
+	}{
+		"with --restricted": {args: []string{"--peer", "--restricted"}, hello: peerHello},
+		"with --restricted and an origin that clears it": {
+			args:  []string{"--peer", "--restricted"},
+			hello: `{"type":"hello","version":1,"role":"peer","restricted":false}` + "\n",
+		},
+		"with --restricted and an origin that clears it in another case": {
+			args:  []string{"--peer", "--restricted"},
+			hello: `{"type":"hello","version":1,"role":"peer","Restricted":false}` + "\n",
+		},
+		"through a forced command": {
+			args: []string{"--peer"}, originalCommand: "tau daemon link --peer", hello: peerHello,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SSH_ORIGINAL_COMMAND", tc.originalCommand)
+			f := forwardedHello(t, linkedHello(t, tc.hello, tc.args...))
+			assert.Equal(t, coord.Frame{Type: coord.TypeHello, Version: 1, Role: coord.RolePeer, Restricted: true}, f)
+		})
+	}
+}
+
+func TestDaemonLinkClearsAnOriginsRestriction(t *testing.T) {
+	t.Setenv("SSH_ORIGINAL_COMMAND", "")
+	for _, hello := range []string{
+		`{"type":"hello","version":1,"role":"peer","restricted":true}` + "\n",
+		`{"type":"hello","version":1,"role":"peer","RESTRICTED":true}` + "\n",
+	} {
+		got := linkedHello(t, hello, "--peer")
+		assert.Equal(t, peerHello, got, "the link didn't clear the origin's restriction in %s", hello)
+	}
+}
+
+func TestDaemonLinkForwardsUnrestrictedHelloUnchanged(t *testing.T) {
+	t.Setenv("SSH_ORIGINAL_COMMAND", "")
+	hello := `{ "role" : "peer", "type":"hello",  "version":1 }` + "\n"
+	assert.Equal(t, hello, linkedHello(t, hello, "--peer"))
+}
+
+func TestLinkCoordinatorRefusesUnknownFieldsItMustRewrite(t *testing.T) {
+	path, listener := listenSocket(t)
+	hello := `{"type":"hello","version":1,"role":"peer","future":1}` + "\n"
+
+	err := linkCoordinator(t.Context(), path, linkRestricted, strings.NewReader(hello), io.Discard)
+
+	require.ErrorIs(t, err, errNotPeerLink)
+	assert.NotContains(t, err.Error(), "\n")
 	assertNothingConnected(t, listener)
 }
 

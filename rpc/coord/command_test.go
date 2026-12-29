@@ -64,14 +64,14 @@ func fakeCommands(calls chan<- *fakeCall) NodeCommandFunc {
 }
 
 // grantLease grants every lease at once.
-func grantLease(context.Context, string) (NodeLease, error) {
+func grantLease(context.Context, NodeCommand) (NodeLease, error) {
 	return NodeLease{}, nil
 }
 
 // leaseUnder grants every lease at once with root as its Root, recording
 // each lease and release in events.
 func leaseUnder(root string, events *leaseLog) NodeLeaseFunc {
-	return func(context.Context, string) (NodeLease, error) {
+	return func(context.Context, NodeCommand) (NodeLease, error) {
 		events.add("lease")
 		return NodeLease{Root: root, Release: func() { events.add("release") }}, nil
 	}
@@ -108,7 +108,7 @@ func (l *leaseLog) all() []string {
 // when it is set, and then refuses with refuse or grants a release that
 // records itself.
 func (l *leaseLog) lease(gate <-chan struct{}, refuse error) NodeLeaseFunc {
-	return func(ctx context.Context, _ string) (NodeLease, error) {
+	return func(ctx context.Context, _ NodeCommand) (NodeLease, error) {
 		l.add("lease")
 		if gate != nil {
 			select {
@@ -398,6 +398,55 @@ func TestNodeCommandsWelcome(t *testing.T) {
 	}
 	wantMessage(t, dialPeer(t, unleased).request(commandFrame("r", unleased.cwd, "make")), "r", CodeUnavailable, "this node doesn't run remote commands")
 	noFakeCalls(t, calls)
+}
+
+func TestPeerUnsafeCommands(t *testing.T) {
+	leases := make(chan NodeCommand, 4)
+	calls := make(chan *fakeCall, 4)
+	lease := func(_ context.Context, cmd NodeCommand) (NodeLease, error) {
+		leases <- cmd
+		return NodeLease{}, nil
+	}
+	h := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node"}), WithNodeCommands(lease, fakeCommands(calls)), WithIsolatedInstances(), allowPeerStarts())
+	const refused = "this node doesn't run commands outside the sandbox for this machine"
+	unsafe := commandFrame("unsafe", h.cwd, "make")
+	unsafe.Run.Unsafe = true
+
+	restricted := dialPeerHello(t, h, Frame{Role: RolePeer, Restricted: true})
+	wantMessage(t, restricted.request(unsafe), "unsafe", CodeUnauthorized, refused)
+	noneWithin(t, leases, "lease")
+	noFakeCalls(t, calls)
+
+	p := dialPeer(t, h)
+	for _, tc := range []struct {
+		f    Frame
+		want NodeCommand
+	}{
+		{unsafe, NodeCommand{Directory: h.cwd, Command: "make", Unsafe: true}},
+		{commandFrame("sandboxed", h.cwd, "make"), NodeCommand{Directory: h.cwd, Command: "make"}},
+	} {
+		call := p.start(calls, tc.f)
+		select {
+		case got := <-leases:
+			if got != tc.want {
+				t.Fatalf("%s: lease got %+v, want %+v", tc.f.ID, got, tc.want)
+			}
+		case <-time.After(testTimeout):
+			t.Fatalf("%s: no lease", tc.f.ID)
+		}
+		if call.cmd != tc.want {
+			t.Fatalf("%s: node ran %+v, want %+v", tc.f.ID, call.cmd, tc.want)
+		}
+		call.finish(0, nil)
+		_, reply := p.collect(tc.f.ID)
+		wantOutcome(t, reply, tc.f.ID)
+	}
+
+	plain, plainCalls := startNode(t)
+	plainUnsafe := commandFrame("unsafe", plain.cwd, "make")
+	plainUnsafe.Run.Unsafe = true
+	wantMessage(t, dialPeer(t, plain).request(plainUnsafe), "unsafe", CodeUnauthorized, refused)
+	noFakeCalls(t, plainCalls)
 }
 
 func TestNodeCommandsLeavePeersLimited(t *testing.T) {
@@ -1001,7 +1050,7 @@ func TestNodeCommandWaitsForLease(t *testing.T) {
 func TestNodeCommandLeaseGrantedAfterTimeout(t *testing.T) {
 	var events leaseLog
 	// The lease ignores its context's end and is granted only afterwards.
-	lease := func(ctx context.Context, _ string) (NodeLease, error) {
+	lease := func(ctx context.Context, _ NodeCommand) (NodeLease, error) {
 		events.add("lease")
 		<-ctx.Done()
 		return NodeLease{Release: func() { events.add("release") }}, nil

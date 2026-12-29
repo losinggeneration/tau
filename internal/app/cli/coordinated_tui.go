@@ -108,12 +108,24 @@ func nodeStartFlags(cmd *cli.Command, mode string) error {
 		return errors.New("--node applies to the interactive terminal UI")
 	case cmd.Bool("standalone"):
 		return errNodeNeedsDaemon
-	case cmd.Bool("unsafe"):
-		return errors.New("a node never starts an instance outside its sandbox; drop --unsafe or --node")
 	case cmd.Bool("continue"):
 		return errors.New("--continue reads this machine's sessions; use --resume with --node")
 	}
 	return validateNodeName(node)
+}
+
+// nodeStartSupport refuses --node, and --unsafe with it, when the daemon c
+// is connected to can't start such instances on other nodes.
+func nodeStartSupport(cmd *cli.Command, c *client.CoordinatedClient) error {
+	switch {
+	case cmd.String("node") == "":
+		return nil
+	case !c.CanStartOnNodes():
+		return errors.New("this daemon can't start instances on other nodes; restart it on the current build")
+	case cmd.Bool("unsafe") && !c.CanStartUnsafeOnNodes():
+		return errors.New("this daemon can't start instances outside the sandbox on other nodes; restart it on the current build")
+	}
+	return nil
 }
 
 // errFromNodeNeedsDaemon refuses --from-node when no daemon will copy the
@@ -478,6 +490,9 @@ type startPlacement struct {
 	// isn't node: coord.LocalNodeName or another node. The session is
 	// copied to node, and the copy resumed.
 	from string
+	// unsafe starts the instance outside node's sandbox, as --unsafe asks.
+	// It applies only to a start on another node.
+	unsafe bool
 }
 
 // placeStart decides where source starts an instance; arg is the directory
@@ -540,7 +555,10 @@ type nodeTrustAsker func(ctx context.Context, node, dir string) (tui.ProjectTrus
 // w and, once the start succeeds, the lines describing it. A failure
 // returns the lines its notice must keep.
 func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.CoordinatedClient, place startPlacement, sessionID, launchCWD string, ask nodeTrustAsker) (*coord.Instance, []string, error) {
-	start := client.NodeStart{Node: place.node, SessionNode: place.from, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID()}
+	start := client.NodeStart{
+		Node: place.node, SessionNode: place.from, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID(),
+		Unsafe: place.unsafe && place.node != "",
+	}
 	timeout := 20 * time.Second
 	switch {
 	case place.from != "":
@@ -818,8 +836,8 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	}
 	// startNode is --node: where instances start that no view asked for.
 	startNode, noSync := cmd.String("node"), cmd.Bool("no-sync")
-	if startNode != "" && !c.CanStartOnNodes() {
-		return cli.Exit("this daemon can't start instances on other nodes; restart it on the current build", ExitUserError)
+	if err := nodeStartSupport(cmd, c); err != nil {
+		return cli.Exit(err.Error(), ExitUserError)
 	}
 	fromNode := cmd.String("from-node")
 	if fromNode != "" && !c.CanListAllSessions() {
@@ -1021,6 +1039,7 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					place.sync = place.node != "" && !noSync
 				}
 			}
+			place.unsafe = cmd.Bool("unsafe")
 			var instance *coord.Instance
 			var startErr error
 			var lines []string
@@ -1373,8 +1392,8 @@ func instanceStartOptions(cmd *cli.Command) []client.StartOption {
 }
 
 func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target coord.Instance) (*coord.Instance, bool, error) {
-	if target.Node != "" && target.Unsafe {
-		return nil, false, fmt.Errorf("instance runs outside the sandbox on %s; restart it on that machine", target.Node)
+	if target.Node != "" && target.Unsafe && !c.CanStartUnsafeOnNodes() {
+		return nil, false, fmt.Errorf("instance runs outside the sandbox on %s, and this daemon can't start it there again; restart the daemon on the current build", target.Node)
 	}
 	// Check that the daemon can resume sessions before shutting anything down.
 	if !slices.Contains(c.Welcome().Operations, coord.OperationSavedSessionLaunch) || target.SessionID == "" || !filepath.IsAbs(target.CWD) ||
@@ -1392,7 +1411,7 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	var instance *coord.Instance
 	var err error
 	if target.Node != "" {
-		start := client.NodeStart{Node: target.Node, Directory: target.CWD, SessionID: target.SessionID, Name: target.Name, RequestID: c.NewStartRequestID()}
+		start := client.NodeStart{Node: target.Node, Directory: target.CWD, SessionID: target.SessionID, Name: target.Name, RequestID: c.NewStartRequestID(), Unsafe: target.Unsafe}
 		var started client.NodeStarted
 		started, err = c.StartOnNode(startCtx, start)
 		if e, ok := errors.AsType[*coord.Error](err); ok && e.Code == coord.CodeTrustRequired {

@@ -817,7 +817,7 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 			})
 			welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, ClientID: "bridged", Operations: []string{
 				coord.TypeListInstances, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.TypeListSessions, coord.OperationSavedSessionLaunch,
-				coord.OperationNodeSessions,
+				coord.OperationNodeSessions, coord.OperationNodeUnsafe,
 			}}
 			return coord.NewLink(local), welcome, nil
 		}
@@ -827,6 +827,9 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 	case hello := <-hellos:
 		if hello.Role != coord.RoleClient || !slices.Contains(hello.Operations, coord.OperationInstanceNodes) || !slices.Contains(hello.Operations, coord.OperationNodeStart) {
 			t.Fatalf("bridge hello = %+v, want a client asking for %s and %s", hello, coord.OperationInstanceNodes, coord.OperationNodeStart)
+		}
+		if slices.Contains(hello.Operations, coord.OperationNodeUnsafe) {
+			t.Fatalf("bridge hello = %+v, want no %s", hello, coord.OperationNodeUnsafe)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not dial the coordinator")
@@ -842,6 +845,9 @@ func TestCoordinatedBridgeShowsNodeInstances(t *testing.T) {
 		if slices.Contains(ops, any(op)) {
 			t.Fatalf("bridged welcome = %v, want saved-session operations removed", welcome)
 		}
+	}
+	if slices.Contains(ops, any(coord.OperationNodeUnsafe)) {
+		t.Fatalf("bridged welcome = %v, want %s removed", welcome, coord.OperationNodeUnsafe)
 	}
 
 	relaySend(t, conn, `{"type":"list_sessions","id":"sessions","cwd":"/work/a","node":"n64"}`)
@@ -967,6 +973,10 @@ func TestParseBrowserFrameCommands(t *testing.T) {
 	run := func(fields map[string]any) map[string]any {
 		return map[string]any{"type": coord.TypeRunCommand, "id": "r", "node": "n64", "cwd": "/work/a", "run": fields}
 	}
+	f, rejection := parseBrowserFrame(encode(run(map[string]any{"command": "make test", "unsafe": true})))
+	if rejection == nil || rejection.Code != coord.CodeUnavailable || rejection.Message != "running a command outside the sandbox isn't available through this bridge" || f.ID != "r" || f.Run != nil {
+		t.Fatalf("unsafe run_command = %+v, %v; want a %s refusal echoing only the id", f, rejection, coord.CodeUnavailable)
+	}
 	for name, tc := range map[string]struct {
 		in   map[string]any
 		want string
@@ -1074,6 +1084,11 @@ func TestCoordinatedBridgeRelaysRunCommand(t *testing.T) {
 	}
 	if f := received(); f.Type != coord.TypeCommandAck || f.ID != "run" || f.Acked != 1 {
 		t.Fatalf("coordinator received %+v, want one acknowledgment", f)
+	}
+
+	relaySend(t, conn, `{"type":"run_command","id":"unsafe","node":"n64","cwd":"/work/a","run":{"command":"make test","unsafe":true}}`)
+	if refused, _ := relayResponse(t, conn, "unsafe")["error"].(map[string]any); refused["code"] != coord.CodeUnavailable {
+		t.Fatalf("unsafe run_command = %v, want %s", refused, coord.CodeUnavailable)
 	}
 
 	relaySend(t, conn, `{"type":"command_ack","id":"bad","acked":99}`)

@@ -162,6 +162,9 @@ func (co *coordinator) startRemoteLocked(f Frame, c *client, w *worker) *Error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return invalid("clean absolute project directory required")
 	}
+	if w != nil && f.Run.Unsafe {
+		return &Error{Code: CodeUnauthorized, Message: "an agent's commands always run in the sandbox"}
+	}
 	if co.peers == nil {
 		return &Error{Code: CodeUnavailable, Message: "remote commands are unavailable"}
 	}
@@ -179,6 +182,10 @@ func (co *coordinator) startRemoteLocked(f Frame, c *client, w *worker) *Error {
 	}
 	if e := co.remoteNodeReady(f.Node, node, f.Run); e != nil {
 		return e
+	}
+	// The command's own link decides; a known route only spares a push.
+	if r := co.nodeRoutes[f.Node]; f.Run.Unsafe && r != nil && !r.nodeUnsafe {
+		return unsafeCommandRefusal(f.Node)
 	}
 
 	run := *f.Run
@@ -535,12 +542,19 @@ func (co *coordinator) dialRemote(cmd *remoteCommand, peer Peer) (*Link, *backgr
 	case !slices.Contains(welcome.Operations, TypeRunCommand):
 		e = &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf(
 			"Tau on node %s doesn't run remote commands; update it, and run its daemon with the sandbox", cmd.node))}
+	case cmd.run.Unsafe && !slices.Contains(welcome.Operations, OperationNodeUnsafe):
+		e = unsafeCommandRefusal(cmd.node)
 	}
 	if e != nil {
 		closeRemoteLink(cmd.node, link, transport)
 		return nil, nil, e
 	}
 	return link, transport, nil
+}
+
+func unsafeCommandRefusal(name string) *Error {
+	return &Error{Code: CodeUnauthorized, Message: boundedText(fmt.Sprintf(
+		"node %s doesn't run commands outside the sandbox for this machine: its Tau is older, or it was reached with a key limited to node links", name))}
 }
 
 // nodeLinkError reports a failed connection to a node with the detail
@@ -575,7 +589,7 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, transport *ba
 	start := time.Now()
 	co.mu.Lock()
 	cmd.nodeLink, cmd.nodeID = link, nodeID
-	send(link, Frame{Type: TypeRunCommand, ID: nodeID, CWD: dir, Run: &CommandRun{Command: cmd.run.Command, TimeoutMS: cmd.run.TimeoutMS, Results: cmd.run.Results, Merge: cmd.run.Merge}})
+	send(link, Frame{Type: TypeRunCommand, ID: nodeID, CWD: dir, Run: &CommandRun{Command: cmd.run.Command, TimeoutMS: cmd.run.TimeoutMS, Results: cmd.run.Results, Merge: cmd.run.Merge, Unsafe: cmd.run.Unsafe}})
 	co.mu.Unlock()
 	ended := make(chan nodeEnd, 1)
 	active := make(chan struct{}, 1)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -597,7 +598,9 @@ func TestNodeStartFlags(t *testing.T) {
 		{name: "print mode", args: []string{"--node", "n64"}, mode: "text", want: "--node applies to the interactive terminal UI"},
 		{name: "json mode", args: []string{"--node", "n64"}, mode: "json", want: "--node applies to the interactive terminal UI"},
 		{name: "standalone", args: []string{"--node", "n64", "--standalone"}, mode: "interactive", want: "--node starts the instance through the daemon; start one with: tau daemon"},
-		{name: "unsafe", args: []string{"--node", "n64", "--unsafe"}, mode: "interactive", want: "a node never starts an instance outside its sandbox; drop --unsafe or --node"},
+		{name: "unsafe", args: []string{"--node", "n64", "--unsafe"}, mode: "interactive"},
+		{name: "unsafe without sync", args: []string{"--node", "n64", "--unsafe", "--no-sync"}, mode: "interactive"},
+		{name: "unsafe resume", args: []string{"--node", "n64", "--unsafe", "--resume", "s-1"}, mode: "interactive"},
 		{name: "continue", args: []string{"--node", "n64", "--continue"}, mode: "interactive", want: "--continue reads this machine's sessions; use --resume with --node"},
 		{name: "invalid node name", args: []string{"--node", "N 64"}, mode: "interactive", want: "node name"},
 		{name: "from a node", args: []string{"--resume", "s-1", "--from-node", "n64"}, mode: "interactive"},
@@ -689,7 +692,8 @@ func startRefusal(f coord.Frame, code string) coord.Frame {
 
 // serveRestartCoordinator answers one client connection with operations in
 // its welcome. It acknowledges stops, lists no instances, answers starts
-// with startReply, and reports every request on frames.
+// with startReply, reports every command as exiting 0 at once, and reports
+// every request on frames.
 func serveRestartCoordinator(t *testing.T, operations []string, startReply restartStartReply) (path string, frames <-chan coord.Frame) {
 	t.Helper()
 	dir := t.TempDir()
@@ -726,8 +730,11 @@ func serveRestartCoordinator(t *testing.T, operations []string, startReply resta
 			}
 			seen <- f
 			reply := coord.Frame{Type: coord.TypeResponse, ID: f.ID, InstanceID: f.InstanceID}
-			if f.Type == coord.TypeStartInstance || f.Type == coord.TypeStartUnsafeInstance {
+			switch f.Type {
+			case coord.TypeStartInstance, coord.TypeStartUnsafeInstance:
 				reply = startReply(f)
+			case coord.TypeRunCommand:
+				reply.Outcome = &coord.CommandOutcome{}
 			}
 			if link.Send(reply) != nil {
 				return
@@ -846,8 +853,35 @@ func TestRestartTUIInstanceResumesUntrustedOnNode(t *testing.T) {
 	})
 }
 
+func TestRestartTUIInstanceResumesUnsafeOnNode(t *testing.T) {
+	operations := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.OperationNodeUnsafe}
+	path, frames := serveRestartCoordinator(t, operations, startReplacement)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	c, err := client.NewCoordinatedClient(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	target := coord.Instance{ID: "remote-x", Name: "Builds", CWD: "/srv/build", SessionID: "s-1", Node: "n64", Unsafe: true}
+	replacement, stopped, err := restartTUIInstance(ctx, c, target)
+	require.NoError(t, err)
+	require.True(t, stopped)
+	require.Equal(t, "replacement", replacement.ID)
+
+	stop := <-frames
+	require.Equal(t, coord.TypeStopInstance, stop.Type)
+	require.Equal(t, "remote-x", stop.InstanceID)
+	require.Equal(t, coord.TypeListInstances, (<-frames).Type)
+	start := <-frames
+	require.Equal(t, coord.TypeStartUnsafeInstance, start.Type, "the restart didn't keep the instance outside the sandbox")
+	require.Equal(t, "n64", start.Node)
+	require.Equal(t, "/srv/build", start.CWD)
+	require.Equal(t, "s-1", start.SessionID)
+	require.Equal(t, "Builds", start.Name)
+}
+
 func TestRestartTUIInstanceRefusesRemoteUnsafeBeforeStopping(t *testing.T) {
-	path, frames := serveRestartCoordinator(t, []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.TypeStartUnsafeInstance}, startReplacement)
+	path, frames := serveRestartCoordinator(t, []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.TypeStartUnsafeInstance}, startReplacement)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	c, err := client.NewCoordinatedClient(ctx, path)
@@ -863,6 +897,81 @@ func TestRestartTUIInstanceRefusesRemoteUnsafeBeforeStopping(t *testing.T) {
 	_, err = c.ListInstances(ctx)
 	require.NoError(t, err)
 	require.Equal(t, coord.TypeListInstances, (<-frames).Type, "nothing was sent before the listing")
+}
+
+func TestStartTUIInstanceOnNodeUnsafe(t *testing.T) {
+	const dir = "/home/me/app"
+	operations := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.OperationNodeUnsafe}
+	for name, place := range map[string]startPlacement{
+		"sandboxed": {node: "n64", dir: dir},
+		"unsafe":    {node: "n64", dir: dir, unsafe: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, frames := serveRestartCoordinator(t, operations, startReplacement)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			c, err := client.NewCoordinatedClient(ctx, path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			ask := func(context.Context, string, string) (tui.ProjectTrustAnswer, error) {
+				t.Error("the start asked for trust")
+				return tui.TrustDontStart, nil
+			}
+
+			instance, _, err := startTUIInstanceOnNode(ctx, io.Discard, c, place, "", dir, ask)
+
+			require.NoError(t, err)
+			require.Equal(t, "replacement", instance.ID)
+			start := <-frames
+			want := coord.TypeStartInstance
+			if place.unsafe {
+				want = coord.TypeStartUnsafeInstance
+			}
+			require.Equal(t, want, start.Type)
+			require.Equal(t, "n64", start.Node)
+			require.Equal(t, dir, start.CWD)
+		})
+	}
+}
+
+func TestNodeStartSupport(t *testing.T) {
+	nodes := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart}
+	unsafe := append(slices.Clone(nodes), coord.OperationNodeUnsafe)
+	for _, tc := range []struct {
+		name       string
+		operations []string
+		args       []string
+		want       string
+	}{
+		{name: "no node", operations: []string{coord.OperationSavedSessionLaunch}},
+		{name: "unsafe without a node", operations: []string{coord.OperationSavedSessionLaunch}, args: []string{"--unsafe"}},
+		{name: "node", operations: nodes, args: []string{"--node", "n64"}},
+		{name: "node on an old daemon", operations: []string{coord.OperationSavedSessionLaunch}, args: []string{"--node", "n64"}, want: "can't start instances on other nodes"},
+		{name: "unsafe on a node", operations: unsafe, args: []string{"--node", "n64", "--unsafe"}},
+		{
+			name: "unsafe on a node through an old daemon", operations: nodes, args: []string{"--node", "n64", "--unsafe"},
+			want: "this daemon can't start instances outside the sandbox on other nodes; restart it on the current build",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := serveRestartCoordinator(t, tc.operations, startReplacement)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			c, err := client.NewCoordinatedClient(ctx, path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			cmd := newRootCommand()
+			cmd.Action = func(_ context.Context, run *cli.Command) error { return nodeStartSupport(run, c) }
+
+			err = cmd.Run(t.Context(), append([]string{"tau"}, tc.args...))
+
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestPrintStartLines(t *testing.T) {

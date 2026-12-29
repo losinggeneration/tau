@@ -124,9 +124,14 @@ func TestInstancePickerListsRemoteUnsafeInstance(t *testing.T) {
 	items := instancePickerItems(instances, "/l", "", "", "")
 	require.Len(t, items, 3)
 	require.Equal(t, "worker-l | awaiting user", items[0].Description)
-	require.Equal(t, "worker-x | awaiting user · control it on n64", items[1].Description)
-	require.True(t, pickerCanOpen(instances, "worker-l"), "a local unsafe instance belongs to this machine")
-	require.False(t, pickerCanOpen(instances, "worker-x"))
+	require.Equal(t, "worker-x | awaiting user", items[1].Description, "an unsafe instance on a node is listed as a local one")
+	require.True(t, pickerCanOpen(instances, "worker-l"))
+	require.True(t, pickerCanOpen(instances, "worker-x"), "an unsafe instance on a node opens as a local one")
+	for _, act := range []tauui.Action{instancePickerRestart, instancePickerStop, instancePickerRename} {
+		got, handled := instancePickerAction(act, instances, "worker-x")
+		require.True(t, handled)
+		require.Equal(t, []coord.Instance{instances[1]}, got.Targets, "%v on an unsafe instance on a node", act)
+	}
 }
 
 func TestInstancePickerFollowsRemoteReachability(t *testing.T) {
@@ -152,16 +157,14 @@ func TestInstancePickerActionsIgnoreUncontrollableInstances(t *testing.T) {
 		{ID: "worker-u", CWD: "/u", Node: "n64", State: coord.StateAwaitingUser, LinkState: coord.LinkUnreachable, Outdated: true},
 		{ID: "worker-x", CWD: "/x", Node: "n64", State: coord.StateAwaitingUser, Unsafe: true, Outdated: true},
 	}
-	for _, focused := range []string{"worker-u", "worker-x"} {
-		for _, act := range []tauui.Action{instancePickerRestart, instancePickerStop, instancePickerRename} {
-			got, handled := instancePickerAction(act, instances, focused)
-			require.True(t, handled)
-			require.Zero(t, got, "%v on %s", act, focused)
-		}
+	for _, act := range []tauui.Action{instancePickerRestart, instancePickerStop, instancePickerRename} {
+		got, handled := instancePickerAction(act, instances, "worker-u")
+		require.True(t, handled)
+		require.Zero(t, got, "%v on an unreachable instance", act)
 	}
 	got, handled := instancePickerAction(instancePickerRestartOutdated, instances, "worker-a")
 	require.True(t, handled)
-	require.Equal(t, InstanceSelection{Action: InstanceActionRestartOutdated, Targets: instances[:1]}, got)
+	require.Equal(t, InstanceSelection{Action: InstanceActionRestartOutdated, Targets: []coord.Instance{instances[0], instances[2]}}, got)
 }
 
 func TestInstancePromptsNameRemoteNode(t *testing.T) {

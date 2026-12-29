@@ -293,6 +293,7 @@ func TestNodeRunRequestFrame(t *testing.T) {
 			map[string]any{"node": "n64", "command": "make", "result_files": []any{"a.txt", "a.txt", "b.txt"}},
 			coord.CommandRun{Command: "make", TimeoutMS: 600000, Results: []string{"a.txt", "b.txt"}, Merge: true},
 		},
+		{"unsafe ignored", map[string]any{"node": "n64", "command": "make", "unsafe": true}, coord.CommandRun{Command: "make", TimeoutMS: 600000, Merge: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := h.call(t.Context(), tc.args)

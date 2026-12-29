@@ -2039,7 +2039,7 @@ func TestClientWelcomeWithoutOptInKeepsOldOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = link.Close() })
-	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, OperationNodeStart, TypeListSessions)
+	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, OperationNodeStart, TypeListSessions, OperationNodeUnsafe)
 	if !slices.Equal(optedIn.Operations, want) {
 		t.Fatalf("welcome with the opt-in = %q, want %q", optedIn.Operations, want)
 	}
@@ -2266,17 +2266,20 @@ func TestPeerStartsInstancesInTheSandbox(t *testing.T) {
 	record := recordLaunches(launches)
 	h := startCoordinator(t, record, launchTimeout, WithIsolatedInstances(), allowPeerStarts())
 	p := dialPeer(t, h)
+	restricted := dialPeerHello(t, h, Frame{Role: RolePeer, Restricted: true})
 	session := uuid.NewString()
 	for _, tc := range []struct {
+		p    *peerConn
 		f    Frame
 		code string
 		msg  string
 	}{
-		{Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}, CodeUnauthorized, "a node link can't start an instance outside the sandbox"},
-		{Frame{Type: TypeStartInstance, ID: "elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node starts instances only for itself"},
-		{Frame{Type: TypeStartInstance, ID: "no-sync", RequestID: newLaunchID(), CWD: h.cwd, NoSync: true}, CodeInvalidFrame, "a node link never sends no_sync"},
+		{restricted, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session}, CodeUnauthorized, "a node link can't start an instance outside the sandbox"},
+		{p, Frame{Type: TypeStartInstance, ID: "elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node starts instances only for itself"},
+		{p, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe-elsewhere", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Node: "n64"}, CodeInvalidFrame, "a node starts instances only for itself"},
+		{p, Frame{Type: TypeStartInstance, ID: "no-sync", RequestID: newLaunchID(), CWD: h.cwd, NoSync: true}, CodeInvalidFrame, "a node link never sends no_sync"},
 	} {
-		wantMessage(t, p.request(tc.f), tc.f.ID, tc.code, tc.msg)
+		wantMessage(t, tc.p.request(tc.f), tc.f.ID, tc.code, tc.msg)
 	}
 	noneWithin(t, launches, "launch")
 
@@ -2389,10 +2392,224 @@ func (f *fakeTrust) calls() (checked, granted []string) {
 // trust_required.
 func dialTrustingPeer(t *testing.T, h *harness) *peerConn {
 	t.Helper()
-	link := dialWith(t, h, Frame{Role: RolePeer, Operations: []string{OperationNodeStart}})
-	p := &peerConn{t: t, link: link, frames: make(chan Frame, 1024)}
+	return dialPeerHello(t, h, Frame{Role: RolePeer, Operations: []string{OperationNodeStart}})
+}
+
+// dialPeerHello connects a peer that sends hello.
+func dialPeerHello(t *testing.T, h *harness, hello Frame) *peerConn {
+	t.Helper()
+	p := &peerConn{t: t, link: dialWith(t, h, hello), frames: make(chan Frame, 1024)}
 	go p.read()
 	return p
+}
+
+func TestNodeUnsafeAdvertising(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts       []RecoverableOption
+		restricted bool
+		want       bool
+	}{
+		"isolated with a check":            {opts: []RecoverableOption{WithIsolatedInstances(), allowPeerStarts()}, want: true},
+		"not isolated with a check":        {opts: []RecoverableOption{allowPeerStarts()}, want: true},
+		"outside the sandbox with a check": {opts: []RecoverableOption{WithoutSandbox(), WithIsolatedInstances(), allowPeerStarts()}, want: true},
+		"without a check":                  {opts: []RecoverableOption{WithIsolatedInstances()}},
+		"restricted link":                  {opts: []RecoverableOption{WithIsolatedInstances(), allowPeerStarts()}, restricted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
+			h.client()
+			link, welcome, err := Dial(t.Context(), h.path, Frame{Role: RolePeer, Restricted: tc.restricted})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = link.Close() })
+			if slices.Contains(welcome.Operations, OperationNodeUnsafe) != tc.want {
+				t.Fatalf("peer welcome operations = %q, want %s: %t", welcome.Operations, OperationNodeUnsafe, tc.want)
+			}
+			if len(welcome.Operations) > 16 {
+				t.Fatalf("peer welcome has %d operations: %q", len(welcome.Operations), welcome.Operations)
+			}
+		})
+	}
+
+	nodes := WithPeers(staticPeers(), unixDialer(filepath.Join(t.TempDir(), "none")))
+	for name, tc := range map[string]struct {
+		opts []RecoverableOption
+		ops  []string
+		want bool
+	}{
+		"opted in with nodes":    {opts: []RecoverableOption{nodes}, ops: []string{OperationInstanceNodes}, want: true},
+		"without the opt-in":     {opts: []RecoverableOption{nodes}},
+		"asking for it directly": {opts: []RecoverableOption{nodes}, ops: []string{OperationNodeUnsafe}},
+		"without nodes":          {ops: []string{OperationInstanceNodes}},
+	} {
+		t.Run("client "+name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
+			h.client()
+			link, welcome, err := Dial(t.Context(), h.path, Frame{Role: RoleClient, Operations: tc.ops})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = link.Close() })
+			if slices.Contains(welcome.Operations, OperationNodeUnsafe) != tc.want {
+				t.Fatalf("client welcome operations = %q, want %s: %t", welcome.Operations, OperationNodeUnsafe, tc.want)
+			}
+		})
+	}
+}
+
+// startUnsafeHere starts an unsafe instance in session through local client
+// c and returns it with its worker.
+func (h *harness) startUnsafeHere(c *Link, session string) (Instance, *fakeWorker) {
+	h.t.Helper()
+	mustSend(h.t, c, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe-here", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session})
+	w := h.nextWorker()
+	started := readFrame(h.t, c)
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe {
+		h.t.Fatalf("unsafe start = %+v (error %v)", started, started.Error)
+	}
+	return *started.Instance, w
+}
+
+// wantWorkerUntouched fails unless w's next frame is the reply to a probe,
+// so nothing reached w before it.
+func wantWorkerUntouched(t *testing.T, w *fakeWorker, inst Instance) {
+	t.Helper()
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "probe", Instance: &inst})
+	if f := nextCommand(t, w); f.Type != TypeResponse || f.ID != "probe" {
+		t.Fatalf("worker got %+v, want only the probe reply", f)
+	}
+}
+
+func TestRestrictedPeerKeepsUnsafeRefused(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), allowPeerStarts())
+	c, _ := h.client()
+	session := uuid.NewString()
+	inst, w := h.startUnsafeHere(c, session)
+	<-launches
+
+	// The flag is taken from the hello as the link delivered it.
+	p := dialPeerHello(t, h, Frame{Role: RolePeer, Restricted: true})
+	wantMessage(t, p.request(Frame{Type: TypeStartUnsafeInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd}), "start", CodeUnauthorized,
+		"a node link can't start an instance outside the sandbox")
+	for _, f := range []Frame{
+		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
+		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
+		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
+		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session},
+		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session},
+	} {
+		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, unsafeInstanceRefusal().Message)
+	}
+	noneWithin(t, launches, "launch")
+	wantWorkerUntouched(t, w, inst)
+}
+
+func TestPeerStartsAndControlsUnsafeInstances(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	sc := &startCheck{}
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithIsolatedInstances(), WithPeerStarts(sc.check))
+	p := dialPeer(t, h)
+	session := uuid.NewString()
+	start := Frame{Type: TypeStartUnsafeInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session, Name: "remote"}
+	p.send(start)
+	if req := <-launches; !req.Unsafe || !req.Linked || req.SessionID != session || req.Name != "remote" {
+		t.Fatalf("launch = %+v, want the session outside the sandbox for a node link", req)
+	}
+	w := h.nextWorker()
+	started := p.next()
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe || started.RequestID != start.RequestID {
+		t.Fatalf("peer unsafe start = %+v (error %v)", started, started.Error)
+	}
+	inst := *started.Instance
+	dir := resolvedDir(t, h.cwd)
+	if seen := sc.seen(); !slices.Equal(seen, []PeerStart{{Directory: dir, SessionID: session, Trust: TrustNo, Unsafe: true}}) {
+		t.Fatalf("check saw %+v, want the unsafe start", seen)
+	}
+
+	if got := p.request(Frame{Type: TypeAttach, ID: "attach", InstanceID: inst.ID}); got.Error != nil || got.Instance == nil || got.Instance.ID != inst.ID {
+		t.Fatalf("peer attach = %+v (error %v)", got, got.Error)
+	}
+	requestID := uuid.NewString()
+	p.send(Frame{Type: TypeCommand, ID: "command", RequestID: requestID, InstanceID: inst.ID, Command: json.RawMessage(`{"type":"get_state"}`)})
+	routedCommand := nextCommand(t, w)
+	if routedCommand.RequestID != requestID || string(routedCommand.Command) != `{"type":"get_state"}` {
+		t.Fatalf("routed command = %+v", routedCommand)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: routedCommand.ID, Result: json.RawMessage(`{}`)})
+	if got := p.next(); got.ID != "command" || got.Error != nil {
+		t.Fatalf("peer command reply = %+v (error %v)", got, got.Error)
+	}
+
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session})
+	stop := nextCommand(t, w)
+	if target := shutdownTarget(t, stop); target != session {
+		t.Fatalf("restart stopped session %q, want %q", target, session)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if got := p.next(); got.ID != "restart" || got.Error != nil {
+		t.Fatalf("peer restart reply = %+v (error %v)", got, got.Error)
+	}
+	if seen := sc.seen(); len(seen) != 2 || seen[1] != (PeerStart{Directory: inst.CWD, SessionID: session, Unsafe: true}) {
+		t.Fatalf("check saw %+v, want the restart asked as an unsafe resume", seen)
+	}
+}
+
+func TestPeerUnsafeOnANodeThatCantIsolate(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, allowPeerStarts())
+	c, _ := h.client()
+	inst, w := h.start(c, "local")
+	<-launches
+	const isolation = "this node can't isolate its instances; control them on that machine"
+
+	restricted := dialPeerHello(t, h, Frame{Role: RolePeer, Restricted: true})
+	for _, f := range []Frame{
+		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
+		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"get_state"}`)},
+		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
+		{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd},
+	} {
+		wantMessage(t, restricted.request(f), f.ID, CodeUnauthorized, isolation)
+	}
+	wantMessage(t, restricted.request(Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd}), "unsafe", CodeUnauthorized,
+		"a node link can't start an instance outside the sandbox")
+	noneWithin(t, launches, "launch")
+	wantWorkerUntouched(t, w, inst)
+
+	// Nothing here is isolated, so a start is only allowed as unsafe and
+	// every instance may be controlled.
+	p := dialPeer(t, h)
+	wantMessage(t, p.request(Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}), "new", CodeUnauthorized, isolation)
+	noneWithin(t, launches, "launch")
+	if got := p.request(Frame{Type: TypeAttach, ID: "attach", InstanceID: inst.ID}); got.Error != nil || got.Instance == nil {
+		t.Fatalf("peer attach = %+v (error %v)", got, got.Error)
+	}
+	got := p.request(Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: h.cwd})
+	if got.Error != nil || got.Instance == nil || !got.Instance.Unsafe {
+		t.Fatalf("peer unsafe start = %+v (error %v)", got, got.Error)
+	}
+	if req := <-launches; !req.Unsafe {
+		t.Fatalf("launch = %+v, want it outside the sandbox", req)
+	}
+}
+
+func TestPeerStartOnANodeOutsideTheSandbox(t *testing.T) {
+	launches := make(chan LaunchRequest, 4)
+	h := startCoordinator(t, recordLaunches(launches), launchTimeout, WithoutSandbox(), WithIsolatedInstances(), allowPeerStarts())
+	restricted := dialPeerHello(t, h, Frame{Role: RolePeer, Restricted: true})
+	wantMessage(t, restricted.request(Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd}), "new", CodeUnauthorized,
+		"this node runs its instances outside the sandbox")
+	noneWithin(t, launches, "launch")
+
+	got := dialPeer(t, h).request(Frame{Type: TypeStartInstance, ID: "new", RequestID: newLaunchID(), CWD: h.cwd})
+	if got.Error != nil || got.Instance == nil || !got.Instance.Unsafe {
+		t.Fatalf("peer start = %+v (error %v), want an instance marked unsafe", got, got.Error)
+	}
+	if req := <-launches; !req.Unsafe || !req.Linked {
+		t.Fatalf("launch = %+v, want it outside the sandbox for a node link", req)
+	}
 }
 
 func resolvedDir(t *testing.T, dir string) string {
@@ -2950,7 +3167,7 @@ func TestPeerStopForRestartIsAuthorizedAgainAfterTheCheck(t *testing.T) {
 	co.mu.Unlock()
 	close(release)
 
-	wantMessage(t, p.next(), "restart", CodeUnauthorized, "instance runs outside the sandbox; control it from its own machine")
+	wantMessage(t, p.next(), "restart", CodeUnavailable, "the instance changed while its restart was checked; try again")
 	wantNoCommand(t, w, inst)
 }
 

@@ -52,7 +52,7 @@ const (
 )
 
 // nodeCommandRunner runs the commands other machines' coordinators send this
-// node, always inside the sandbox.
+// node: inside the sandbox, or without it for a command marked unsafe.
 type nodeCommandRunner struct {
 	// stateDir holds the state of the mirrors sync made on this machine.
 	// Only those directories run commands.
@@ -115,12 +115,16 @@ func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeComman
 	}, nil
 }
 
-// lease satisfies coord.NodeLeaseFunc. It refuses a directory outside the
-// mirrors sync made, and any command while the sandbox doesn't work here,
-// then keeps the directory's mirror and the extra roots sync granted it from
-// being synced until the lease's Release is called. The lease's Root is that
-// mirror.
-func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (coord.NodeLease, error) {
+// lease satisfies coord.NodeLeaseFunc. For a sandboxed command it refuses a
+// directory outside the mirrors sync made, and any command while the sandbox
+// doesn't work here, then keeps the directory's mirror and the extra roots
+// sync granted it from being synced until the lease's Release is called. The
+// lease's Root is that mirror. An unsafe command is leased by leaseUnsafe.
+func (r *nodeCommandRunner) lease(ctx context.Context, cmd coord.NodeCommand) (coord.NodeLease, error) {
+	dir := cmd.Directory
+	if cmd.Unsafe {
+		return r.leaseUnsafe(ctx, dir)
+	}
 	mirror, err := r.checkDirectory(dir)
 	if err != nil {
 		return coord.NodeLease{}, err
@@ -142,14 +146,43 @@ func (r *nodeCommandRunner) lease(ctx context.Context, dir string) (coord.NodeLe
 	if err != nil {
 		return coord.NodeLease{}, err
 	}
-	return coord.NodeLease{
-		Root: mirror,
-		Release: func() {
-			if err := release(); err != nil {
-				slog.Warn("node command: release the synced directories", "directory", mirror, "error", err)
-			}
-		},
-	}, nil
+	return coord.NodeLease{Root: mirror, Release: leaseRelease(mirror, release)}, nil
+}
+
+// leaseUnsafe leases an unsafe command in dir, which only has to be an
+// existing directory: the command isn't confined, so it may run anywhere.
+// When dir's real path lies in a mirror, the mirror and the extra roots sync
+// granted it are held as for a sandboxed command, so a sync can't rewrite
+// files under the command. The lease's Root is that mirror when dir's own
+// path lies in it, and empty otherwise, so result files are read from dir.
+func (r *nodeCommandRunner) leaseUnsafe(ctx context.Context, dir string) (coord.NodeLease, error) {
+	resolved, err := existingDirectory(dir)
+	if err != nil {
+		return coord.NodeLease{}, err
+	}
+	mirror, ok := syncedRoot(r.stateDir, resolved)
+	if !ok {
+		return coord.NodeLease{}, nil
+	}
+	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots}, mirror)
+	if err != nil {
+		return coord.NodeLease{}, err
+	}
+	lease := coord.NodeLease{Release: leaseRelease(mirror, release)}
+	if resolved == dir {
+		lease.Root = mirror
+	}
+	return lease, nil
+}
+
+// leaseRelease returns a lease's Release, which logs a failure of release,
+// the release of the hold on mirror.
+func leaseRelease(mirror string, release func() error) func() {
+	return func() {
+		if err := release(); err != nil {
+			slog.Warn("node command: release the synced directories", "directory", mirror, "error", err)
+		}
+	}
 }
 
 // mirrorHold says where holdMirror finds a mirror's lock and the extra roots
@@ -239,25 +272,17 @@ func notSynced(dir string) error {
 	return &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't in a directory Tau synced to this node; sync the project first"}
 }
 
-// run satisfies coord.NodeCommandFunc. When cmd.Root is set, it runs the
-// command only while its directory still lies in that mirror, the one its
-// lease holds, so that it never mounts a mirror nobody holds. The sandbox is
-// planned for that mirror, not for whatever the directory's path leads to
-// later.
+// run satisfies coord.NodeCommandFunc. When cmd.Root is set, it runs a
+// sandboxed command only while its directory still lies in that mirror, the
+// one its lease holds, so that it never mounts a mirror nobody holds. The
+// sandbox is planned for that mirror, not for whatever the directory's path
+// leads to later. An unsafe command runs without the sandbox, in any
+// existing directory, with the same environment.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
-	mirror, err := r.checkDirectory(dir)
+	argv, env, err := r.commandLine(cmd)
 	if err != nil {
 		return -1, err
-	}
-	if cmd.Root != "" && mirror != cmd.Root {
-		return -1, notSynced(dir)
-	}
-	// "--" keeps a command line that starts with "-" from being read as the
-	// shell's own options.
-	argv, extra, err := r.wrap(cmp.Or(cmd.Root, mirror), dir, []string{r.shell, "-c", "--", cmd.Command})
-	if err != nil {
-		return -1, fmt.Errorf("sandbox the command: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return -1, fmt.Errorf("command not started: %w", context.Cause(ctx))
@@ -280,7 +305,7 @@ func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdo
 	}
 	child := exec.Command(argv[0], argv[1:]...)
 	child.Dir = dir
-	child.Env = nodeLauncherEnvironment(os.Environ(), extra)
+	child.Env = env
 	child.Stdout, child.Stderr = outWrite, errWrite
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	startErr := child.Start()
@@ -331,6 +356,33 @@ func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdo
 		return -1, fmt.Errorf("command stopped, but its cleanup failed: %w", err)
 	}
 	return -1, nil
+}
+
+// commandLine returns the argv and environment that run cmd: the shell inside
+// the sandbox, or for an unsafe command, the shell itself.
+func (r *nodeCommandRunner) commandLine(cmd coord.NodeCommand) (argv, env []string, err error) {
+	dir := cmd.Directory
+	// "--" keeps a command line that starts with "-" from being read as the
+	// shell's own options.
+	shell := []string{r.shell, "-c", "--", cmd.Command}
+	if cmd.Unsafe {
+		if _, err := existingDirectory(dir); err != nil {
+			return nil, nil, err
+		}
+		return shell, nodeCommandEnvironment(os.Environ()), nil
+	}
+	mirror, err := r.checkDirectory(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cmd.Root != "" && mirror != cmd.Root {
+		return nil, nil, notSynced(dir)
+	}
+	argv, extra, err := r.wrap(cmp.Or(cmd.Root, mirror), dir, shell)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sandbox the command: %w", err)
+	}
+	return argv, nodeLauncherEnvironment(os.Environ(), extra), nil
 }
 
 // waitForBoth waits until a and b are both closed, and reports false if ctx
@@ -508,7 +560,7 @@ func rootValueFlags() map[string]struct{} {
 	return valued
 }
 
-const nodeRunUsage = "usage: tau node run [flags] <node> [flags] [--] <command> [args...]; flags: [--project DIR] [--no-sync] [--timeout DURATION] [--result PATH]... [--socket PATH]"
+const nodeRunUsage = "usage: tau node run [flags] <node> [flags] [--] <command> [args...]; flags: [--project DIR] [--no-sync] [--timeout DURATION] [--result PATH]... [--unsafe] [--socket PATH]"
 
 // errNodeRunHelp reports that `tau node run` was asked for its help.
 var errNodeRunHelp = errors.New("help requested")
@@ -828,6 +880,11 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 	if !c.CanRunCommands() {
 		return cli.Exit("The running daemon doesn't offer remote commands. Restart tau daemon; if that doesn't help, see its log.", ExitSubsystemError)
 	}
+	// --unsafe may come after `node run`, or before it as the root's flag.
+	unsafe := cmd.Bool("unsafe") || cmd.Root().Bool("unsafe")
+	if unsafe && !c.CanStartUnsafeOnNodes() {
+		return cli.Exit("The running daemon doesn't run commands outside the sandbox on nodes. Restart tau daemon on the current build.", ExitSubsystemError)
+	}
 	out := &nodeRunOutput{stdout: cmd.Root().Writer, stderr: stderr}
 	h := nodeRunHandler(node, out)
 	var files *coord.ResultFiles
@@ -857,6 +914,7 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 		Timeout:   timeout,
 		Results:   results,
 		NoSync:    cmd.Bool("no-sync"),
+		Unsafe:    unsafe,
 	}, h)
 	out.endLine()
 	currentProject := fetchHintProject(cmd.String("project"), tree.root)

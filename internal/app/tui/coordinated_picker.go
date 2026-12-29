@@ -274,14 +274,11 @@ func pickerInstanceListed(instance coord.Instance) bool {
 }
 
 // pickerInstanceControllable reports whether this client can open, stop,
-// restart or rename instance. A node refuses every request for an instance
-// it runs outside the sandbox.
+// restart or rename instance. An instance outside the sandbox on a node is
+// controlled as a local one; a coordinator or node that doesn't allow it
+// refuses the request itself.
 func pickerInstanceControllable(instance coord.Instance) bool {
-	return pickerInstanceConnected(instance) && !remoteUnsafe(instance)
-}
-
-func remoteUnsafe(instance coord.Instance) bool {
-	return instance.Unsafe && instance.Node != ""
+	return pickerInstanceConnected(instance)
 }
 
 // onNode prefixes text with the node an instance runs on. An empty node is
@@ -376,9 +373,6 @@ func instancePickerItems(instances []coord.Instance, cwd, startNode, current, fi
 		}
 		if instance.Outdated {
 			state += " ⟳"
-		}
-		if remoteUnsafe(instance) {
-			state += " · control it on " + node
 		}
 		if instance.ID == current {
 			state += " · current"

@@ -752,6 +752,63 @@ func TestNodeRunAfterRootNodeFlag(t *testing.T) {
 	assert.Equal(t, "make", command)
 }
 
+// runNodeRunAgainst runs tau with rootArgs, then `node run` against the
+// coordinator at path in the project dir, then runArgs.
+func runNodeRunAgainst(t *testing.T, path, dir string, rootArgs, runArgs []string) error {
+	t.Helper()
+	root := newRootCommand()
+	root.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	root.Writer, root.ErrWriter = io.Discard, io.Discard
+	args := slices.Concat([]string{"tau"}, rootArgs, []string{"node", "run", "--socket", path, "--project", dir}, runArgs)
+	return root.Run(t.Context(), args)
+}
+
+func TestNodeRunSendsUnsafe(t *testing.T) {
+	operations := []string{coord.TypeRunCommand, coord.OperationNodeUnsafe}
+	for _, tc := range []struct {
+		name     string
+		rootArgs []string
+		runArgs  []string
+		unsafe   bool
+	}{
+		{name: "sandboxed", runArgs: []string{"n64", "--", "make"}},
+		{name: "--unsafe before the node", runArgs: []string{"--unsafe", "n64", "--", "make"}, unsafe: true},
+		{name: "--unsafe after the node", runArgs: []string{"n64", "--unsafe", "make"}, unsafe: true},
+		{name: "the root's --unsafe", rootArgs: []string{"--unsafe"}, runArgs: []string{"n64", "--", "make"}, unsafe: true},
+		{name: "the command's own --unsafe", runArgs: []string{"n64", "make", "--unsafe"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, frames := serveRestartCoordinator(t, operations, startReplacement)
+			dir := t.TempDir()
+
+			require.NoError(t, runNodeRunAgainst(t, path, dir, tc.rootArgs, tc.runArgs))
+
+			var f coord.Frame
+			select {
+			case f = <-frames:
+			case <-time.After(time.Second):
+				t.Fatal("no command reached the coordinator")
+			}
+			require.Equal(t, coord.TypeRunCommand, f.Type)
+			require.NotNil(t, f.Run)
+			assert.Equal(t, "n64", f.Node)
+			assert.Equal(t, tc.unsafe, f.Run.Unsafe)
+		})
+	}
+}
+
+func TestNodeRunRefusesUnsafeWithoutSupport(t *testing.T) {
+	path, frames := serveRestartCoordinator(t, []string{coord.TypeRunCommand}, startReplacement)
+
+	err := runNodeRunAgainst(t, path, t.TempDir(), nil, []string{"--unsafe", "n64", "--", "make"})
+
+	coder, ok := errors.AsType[cli.ExitCoder](err)
+	require.True(t, ok, "error %v has no exit status", err)
+	assert.Equal(t, ExitSubsystemError, coder.ExitCode())
+	assert.Equal(t, "The running daemon doesn't run commands outside the sandbox on nodes. Restart tau daemon on the current build.", err.Error())
+	assert.Empty(t, frames, "the refused command reached the coordinator")
+}
+
 func TestNodeRunRefusesUnknownFlags(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "absent.sock")
 	for _, tc := range []struct {
@@ -1114,7 +1171,7 @@ func TestNodeCommandRunnerLeaseRefusesUnsyncedDirectories(t *testing.T) {
 	require.NotEmpty(t, before)
 
 	for dir, want := range unsyncedDirectories(t, base, mirror) {
-		lease, err := r.lease(t.Context(), dir)
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir})
 		assert.Zero(t, lease)
 		e, ok := errors.AsType[*coord.Error](err)
 		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
@@ -1139,7 +1196,7 @@ func TestNodeCommandRunnerRunsInMirrorSubdirectory(t *testing.T) {
 	free := heldMirrorLocks(t, r.stateDir)
 	require.Len(t, free, 2, "the mirror and its extra root each have a lock")
 
-	lease, err := r.lease(t.Context(), sub)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: sub})
 	require.NoError(t, err)
 	assert.Equal(t, mirror, lease.Root)
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
@@ -1167,7 +1224,7 @@ func TestNodeCommandRunnerSandboxesLeasedMirror(t *testing.T) {
 	}
 
 	for _, dir := range []string{mirror, sub} {
-		lease, err := r.lease(t.Context(), dir)
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir})
 		require.NoError(t, err, dir)
 		gotRoot, gotDir = "", ""
 		code, err := r.run(t.Context(), coord.NodeCommand{Directory: dir, Root: lease.Root, Command: "true"}, io.Discard, io.Discard)
@@ -1217,7 +1274,7 @@ func TestNodeCommandRunnerLeaseReturnsMirror(t *testing.T) {
 	require.NoError(t, os.MkdirAll(sub, 0o700))
 
 	for _, dir := range []string{mirror, sub} {
-		lease, err := r.lease(t.Context(), dir)
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir})
 		require.NoError(t, err, dir)
 		assert.Equal(t, mirror, lease.Root, "the lease of %s", dir)
 		require.NotNil(t, lease.Release)
@@ -1247,7 +1304,7 @@ func TestNodeCommandRunnerLeaseChecksAgainOnceHeld(t *testing.T) {
 		return grantedRoots(policyDir, stateDir, project)
 	}
 
-	lease, err := r.lease(t.Context(), sub)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: sub})
 
 	require.True(t, swapped)
 	assert.Zero(t, lease)
@@ -1263,7 +1320,7 @@ func TestNodeCommandRunnerLeaseRefusesWithoutSandbox(t *testing.T) {
 	r.sandbox = &sandboxCheck{probe: func(context.Context) bool { return false }, now: time.Now}
 	before := heldMirrorLocks(t, r.stateDir)
 
-	lease, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: mirror})
 
 	assert.Zero(t, lease)
 	e, ok := errors.AsType[*coord.Error](err)
@@ -1273,7 +1330,7 @@ func TestNodeCommandRunnerLeaseRefusesWithoutSandbox(t *testing.T) {
 	assert.Equal(t, before, heldMirrorLocks(t, r.stateDir), "a refused command took a lock")
 
 	r.sandbox = nil
-	_, err = r.lease(t.Context(), mirror)
+	_, err = r.lease(t.Context(), coord.NodeCommand{Directory: mirror})
 	e, ok = errors.AsType[*coord.Error](err)
 	require.True(t, ok, "error %v isn't a coordinator error", err)
 	assert.Equal(t, coord.CodeUnavailable, e.Code, "a runner without a sandbox check accepted a command")
@@ -1290,7 +1347,7 @@ func TestNodeCommandRunnerLeaseHoldsProjectAndGrantedRoots(t *testing.T) {
 		require.False(t, held, "%s is held before the lease", name)
 	}
 
-	lease, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: mirror})
 	require.NoError(t, err)
 
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
@@ -1331,7 +1388,7 @@ func TestNodeCommandRunnerLeaseHoldsRootsGrantedWhileLocking(t *testing.T) {
 		return roots, err
 	}
 
-	lease, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: mirror})
 	require.NoError(t, err)
 
 	for name, held := range heldMirrorLocks(t, r.stateDir) {
@@ -1359,10 +1416,137 @@ func TestNodeCommandRunnerLeaseGivesUpWhileRootsKeepChanging(t *testing.T) {
 		return roots, writeGrants(policyDir, project, next)
 	}
 
-	lease, err := r.lease(t.Context(), mirror)
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: mirror})
 
 	assert.Zero(t, lease)
 	require.ErrorContains(t, err, "the extra roots synced with "+mirror+" kept changing")
 	assert.Equal(t, 2*nodeLeaseAttempts, reads)
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "a lease that gave up still holds a lock")
+}
+
+func TestNodeCommandRunnerLeasesUnsafeCommandAnywhere(t *testing.T) {
+	r, base, _, _ := testNodeRunner(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(plain, link))
+	// An unsafe command doesn't use the sandbox, so it runs where the
+	// sandbox doesn't work.
+	r.sandbox = &sandboxCheck{probe: func(context.Context) bool { return false }, now: time.Now}
+	free := heldMirrorLocks(t, r.stateDir)
+
+	for _, dir := range []string{plain, link} {
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir, Unsafe: true})
+		require.NoError(t, err, dir)
+		assert.Empty(t, lease.Root, "%s lies in no mirror", dir)
+		assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "%s took a lock", dir)
+		if lease.Release != nil {
+			lease.Release()
+		}
+	}
+
+	missing := filepath.Join(base, "missing")
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for dir, want := range map[string]string{
+		missing: missing + " doesn't exist on this node",
+		file:    file + " isn't a directory on this node",
+	} {
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir, Unsafe: true})
+		assert.Zero(t, lease)
+		e, ok := errors.AsType[*coord.Error](err)
+		require.True(t, ok, "%s: error %v isn't a coordinator error", dir, err)
+		assert.Equal(t, coord.CodeNotFound, e.Code)
+		assert.Equal(t, want, e.Message)
+	}
+
+	_, err := r.lease(t.Context(), coord.NodeCommand{Directory: plain})
+	e, ok := errors.AsType[*coord.Error](err)
+	require.True(t, ok, "error %v isn't a coordinator error", err)
+	assert.Equal(t, coord.CodeNotFound, e.Code, "a sandboxed command ran outside every mirror")
+}
+
+func TestNodeCommandRunnerLeaseHoldsMirrorOfUnsafeCommand(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, r.stateDir, lib)
+	require.NoError(t, writeGrants(r.policyDir, mirror, []string{lib}))
+	sub := filepath.Join(mirror, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(sub, link))
+	free := heldMirrorLocks(t, r.stateDir)
+	require.Len(t, free, 2)
+
+	for dir, root := range map[string]string{mirror: mirror, sub: mirror, link: ""} {
+		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir, Unsafe: true})
+		require.NoError(t, err, dir)
+		assert.Equal(t, root, lease.Root, "the lease of %s", dir)
+		for name, held := range heldMirrorLocks(t, r.stateDir) {
+			assert.True(t, held, "%s could be synced during the unsafe command in %s", name, dir)
+		}
+		require.NotNil(t, lease.Release, dir)
+		lease.Release()
+		assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "%s: the release didn't free every lock", dir)
+	}
+}
+
+func TestNodeCommandRunnerRunsUnsafeCommandWithoutSandbox(t *testing.T) {
+	r, base, _, wrapped := testNodeRunner(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	t.Setenv("ANTHROPIC_API_KEY", "secret")
+	t.Setenv("SSH_AUTH_SOCK", "/run/agent.sock")
+	t.Setenv("LC_TIME", "C")
+
+	var stdout, stderr bytes.Buffer
+	code, err := r.run(t.Context(), coord.NodeCommand{Directory: plain, Command: "echo err >&2; pwd; env; exit 5", Unsafe: true}, &stdout, &stderr)
+
+	require.NoError(t, err)
+	assert.Equal(t, 5, code)
+	assert.Zero(t, *wrapped, "an unsafe command went through the sandbox")
+	assert.Equal(t, "err\n", stderr.String())
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	require.NotEmpty(t, lines)
+	assert.Equal(t, plain, lines[0], "the command didn't run in its directory")
+	assert.Contains(t, lines, "LC_TIME=C")
+	assert.NotContains(t, lines, "ANTHROPIC_API_KEY=secret", "the command got the daemon's API key")
+	assert.NotContains(t, lines, "SSH_AUTH_SOCK=/run/agent.sock", "the command got the daemon's SSH agent")
+	assert.NotContains(t, lines, sandbox.QuietEnv+"=1", "an unsafe command was set up for the sandbox launcher")
+
+	missing := filepath.Join(base, "missing")
+	code, err = r.run(t.Context(), coord.NodeCommand{Directory: missing, Command: "true", Unsafe: true}, io.Discard, io.Discard)
+	assert.Equal(t, -1, code)
+	e, ok := errors.AsType[*coord.Error](err)
+	require.True(t, ok, "error %v isn't a coordinator error", err)
+	assert.Equal(t, coord.CodeNotFound, e.Code)
+	assert.Equal(t, missing+" doesn't exist on this node", e.Message)
+
+	code, err = r.run(t.Context(), coord.NodeCommand{Directory: plain, Command: "true"}, io.Discard, io.Discard)
+	assert.Equal(t, -1, code)
+	require.Error(t, err, "a sandboxed command ran outside every mirror")
+	assert.Zero(t, *wrapped)
+}
+
+func TestNodeCommandRunnerStopsUnsafeProcessGroup(t *testing.T) {
+	r, base, _, _ := testNodeRunner(t)
+	plain := filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	r.grace = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout lockedBuffer
+	done := make(chan runResult, 1)
+	go func() {
+		code, err := r.run(ctx, coord.NodeCommand{Directory: plain, Command: "trap '' TERM; sleep 30 & echo $!; wait", Unsafe: true}, &stdout, io.Discard)
+		done <- runResult{code, err}
+	}()
+	child := readPID(t, &stdout)
+	killLeftover(t, child)
+
+	cancel()
+	got := awaitRun(t, done, r.grace+time.Second)
+	assert.Equal(t, -1, got.code)
+	require.NoError(t, got.err)
+	assert.Eventually(t, func() bool { return processGone(child) }, time.Second, 5*time.Millisecond, "the background child outlived the unsafe command")
 }

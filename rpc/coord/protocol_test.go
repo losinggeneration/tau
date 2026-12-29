@@ -72,10 +72,9 @@ func TestDecodeFrameRejects(t *testing.T) {
 
 func TestNodeStartFieldRules(t *testing.T) {
 	for name, line := range map[string]string{
-		"unknown trust answer":     `{"type":"start_instance","id":"1","node":"n","trust":"maybe"}`,
-		"no_sync on another type":  `{"type":"sync_project","id":"1","node":"n","no_sync":true}`,
-		"trust on another type":    `{"type":"attach","id":"1","trust":"yes"}`,
-		"trust on an unsafe start": `{"type":"start_unsafe_instance","id":"1","node":"n","trust":"no"}`,
+		"unknown trust answer":    `{"type":"start_instance","id":"1","node":"n","trust":"maybe"}`,
+		"no_sync on another type": `{"type":"sync_project","id":"1","node":"n","no_sync":true}`,
+		"trust on another type":   `{"type":"attach","id":"1","trust":"yes"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
@@ -92,6 +91,10 @@ func TestNodeStartFieldRules(t *testing.T) {
 		"no_sync with a session": {
 			`{"type":"start_instance","id":"1","node":"n","no_sync":true,"session_id":"s"}`,
 			Frame{Type: TypeStartInstance, ID: "1", Node: "n", NoSync: true, SessionID: "s"},
+		},
+		"trust and no_sync on an unsafe start": {
+			`{"type":"start_unsafe_instance","id":"1","node":"n","trust":"no","no_sync":true}`,
+			Frame{Type: TypeStartUnsafeInstance, ID: "1", Node: "n", Trust: TrustNo, NoSync: true},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -119,7 +122,7 @@ func TestSavedSessionFieldRules(t *testing.T) {
 		"all_nodes on another type":       `{"type":"list_instances","id":"1","all_nodes":true}`,
 		"all_nodes with a node":           `{"type":"list_sessions","id":"1","cwd":"/w","node":"n","all_nodes":true}`,
 		"session_node without session_id": `{"type":"start_instance","id":"1","node":"n","session_node":"pi"}`,
-		"session_node on another type":    `{"type":"start_unsafe_instance","id":"1","session_id":"s","session_node":"pi"}`,
+		"session_node on another type":    `{"type":"attach","id":"1","session_id":"s","session_node":"pi"}`,
 		"long session_node":               `{"type":"start_instance","id":"1","session_id":"s","session_node":"` + long + `"}`,
 		"pull on a request":               `{"type":"start_instance","id":"1","pull":{"from":"pi","session":"s","copy":"c"}}`,
 		"long pull copy":                  `{"type":"response","id":"1","pull":{"from":"pi","session":"s","copy":"` + long + `"}}`,
@@ -145,6 +148,10 @@ func TestSavedSessionFieldRules(t *testing.T) {
 		"session_node": {
 			`{"type":"start_instance","id":"1","session_id":"s","session_node":"local","node":"n"}`,
 			Frame{Type: TypeStartInstance, ID: "1", SessionID: "s", SessionNode: LocalNodeName, Node: "n"},
+		},
+		"session_node on an unsafe start": {
+			`{"type":"start_unsafe_instance","id":"1","session_id":"s","session_node":"local","node":"n"}`,
+			Frame{Type: TypeStartUnsafeInstance, ID: "1", SessionID: "s", SessionNode: LocalNodeName, Node: "n"},
 		},
 		"reply": {
 			`{"type":"response","id":"1","sessions":[{"id":"s","node":"pi","parent_node":"local"}],"session_sources":[{"node":"local"},{"node":"pi","error":{"code":"unavailable"}}],"pull":{"from":"pi","session":"s","copy":"c","running":true,"bytes":9}}`,
@@ -173,6 +180,49 @@ func TestSavedSessionFieldRules(t *testing.T) {
 		if strings.Contains(string(data), field) {
 			t.Fatalf("encoded frame %s includes empty field %s", data, field)
 		}
+	}
+}
+
+func TestUnsafeOnNodeFieldRules(t *testing.T) {
+	for name, line := range map[string]string{
+		"restricted on a client hello": `{"type":"hello","version":1,"role":"client","restricted":true}`,
+		"restricted on a worker hello": `{"type":"hello","version":1,"role":"worker","restricted":true}`,
+		"restricted on a welcome":      `{"type":"welcome","version":1,"role":"peer","restricted":true}`,
+		"restricted on a start":        `{"type":"start_unsafe_instance","id":"1","restricted":true}`,
+		"restricted on a command":      `{"type":"run_command","id":"1","run":{"command":"make"},"restricted":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		line string
+		want Frame
+	}{
+		"restricted peer hello": {`{"type":"hello","version":1,"role":"peer","restricted":true}`, Frame{Type: TypeHello, Version: Version, Role: RolePeer, Restricted: true}},
+		"unsafe command": {
+			`{"type":"run_command","id":"1","node":"n","cwd":"/w","run":{"command":"make","unsafe":true}}`,
+			Frame{Type: TypeRunCommand, ID: "1", Node: "n", CWD: "/w", Run: &CommandRun{Command: "make", Unsafe: true}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := decodeFrame([]byte(tc.line))
+			if err != nil {
+				t.Fatalf("decodeFrame(%s): %v", tc.line, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("decoded %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	data, err := json.Marshal(Frame{Type: TypeRunCommand, ID: "1", Role: RolePeer, Run: &CommandRun{Command: "make"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "restricted") || strings.Contains(string(data), "unsafe") {
+		t.Fatalf("encoded frame %s includes empty unsafe fields", data)
 	}
 }
 

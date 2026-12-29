@@ -242,10 +242,11 @@ func (b *CoordinatedBridge) relay(conn *websocket.Conn, link *coord.Link, welcom
 			return
 		}
 		// Saved sessions don't cross the bridge, so neither does listing or
-		// copying them across nodes.
+		// copying them across nodes. Nothing runs outside the sandbox through
+		// it either, here or on a node.
 		welcome.Operations = slices.DeleteFunc(welcome.Operations, func(op string) bool {
 			return op == coord.TypeSessionDirectory || op == coord.TypeLocateSession || op == coord.OperationSavedSessionLaunch ||
-				op == coord.TypeListSessions || op == coord.OperationNodeSessions || op == coord.TypeStartUnsafeInstance
+				op == coord.TypeListSessions || op == coord.OperationNodeSessions || op == coord.TypeStartUnsafeInstance || op == coord.OperationNodeUnsafe
 		})
 		if err := sock.send(welcome); err != nil {
 			return
@@ -383,6 +384,9 @@ func parseCommandFrame(in browserFrame) (coord.Frame, *coord.Error) {
 	case coord.TypeRunCommand:
 		if msg := commandRunProblem(in.Run); msg != "" {
 			return refuse(msg)
+		}
+		if in.Run.Unsafe {
+			return coord.Frame{ID: in.ID, InstanceID: in.InstanceID}, &coord.Error{Code: coord.CodeUnavailable, Message: "running a command outside the sandbox isn't available through this bridge"}
 		}
 		f.RequestID, f.Node, f.CWD, f.Run = in.RequestID, in.Node, in.CWD, in.Run
 	case coord.TypeCommandAck:

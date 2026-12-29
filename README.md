@@ -108,10 +108,11 @@ shells, because the link carries tau's protocol over the same stream.
 
 On the node, you can limit the origin's key to node links with a forced
 command in `~/.ssh/authorized_keys`, such as
-`command="~/.local/bin/tau daemon link --peer",restrict ssh-ed25519 AAAA...`.
+`command="~/.local/bin/tau daemon link --peer --restricted",restrict ssh-ed25519 AAAA...`.
 That key can then only open node links, with no forwarding and no login
-shell. Over a link the origin sees this node's status, instances and saved
-sessions. It controls the instances that run in the sandbox, which includes
+shell, and such a key keeps the node sandboxed-only: `--unsafe` with
+`tau --node` or `tau node run` is refused over it. Over a link the origin
+sees this node's status, instances and saved sessions. It controls the instances that run in the sandbox, which includes
 sending them messages and shell commands that run inside their sandbox. It
 runs commands in the sandbox in synced directories, and starts and resumes
 instances only in synced directories. So the key reaches whatever
@@ -230,11 +231,16 @@ tau node run --result out/report.html build -- go test -run 'A|B' ./...
 ```
 
 The sync is the same as `tau node sync`; `--no-sync` skips it and runs
-against what the node already has. The command always runs inside the
-node's sandbox, which gets the project, its git directories, and the extra
-roots synced with it, but none of Tau's own configuration. A node takes
-commands from other machines only on Linux with a working bubblewrap, and
-while a command runs there, no sync changes its directory or extra roots.
+against what the node already has. The command runs inside the node's
+sandbox, which gets the project, its git directories, and the extra roots
+synced with it, but none of Tau's own configuration. A node takes commands
+from other machines only on Linux with a working bubblewrap, and while a
+command runs there, no sync changes its directory or extra roots.
+
+`tau node run --unsafe build -- make install` runs the command outside the
+node's sandbox instead, in that directory on the node, which must exist but
+needn't be synced. It reaches everything the node's user can. A node reached
+with a key limited to node links refuses it.
 
 The command gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
 `LANGUAGE`, `TERM`, `TZ`, and the `LC_*` variables from the node's daemon,
@@ -279,9 +285,10 @@ there; they come back when the link does.
 
 Inside a node's instance, `/resume` lists the sessions saved on that node and
 resumes the one you pick there. An instance started outside the sandbox on a
-node is listed, but only that machine can control it. You can control a node's
-instances only when the node runs Linux with its sandbox; a node started with
-`--unsafe` or on another system only shows them.
+node is listed and controlled like the others, unless the node was reached
+with a key limited to node links or runs an older Tau; then only that machine
+can control it. The same goes for every instance of a node started with
+`--unsafe` or on another system than Linux.
 
 ### Starting an instance on a node
 
@@ -311,8 +318,8 @@ uses the node's directory as it is. Resuming a saved session, with `--resume` or
 sessions saved on the node for this directory. `--continue` reads this
 machine's sessions, so it doesn't combine with `--node`.
 
-A node starts and resumes instances for another machine only in a directory
-Tau synced to it. `tau --node` syncs first, so it always qualifies.
+A node starts and resumes instances in its sandbox for another machine only
+in a directory Tau synced to it. `tau --node` syncs first, so it always qualifies.
 `--no-sync`, and `/new`, `/instance-new` and `/resume` typed in a node's
 instance, work only in a directory that was synced before. You can still
 watch and control an instance someone started on the node itself in another
@@ -320,10 +327,15 @@ directory, but you can't restart or resume it from here; restart it on the
 node.
 
 The instance runs with the node's settings, credentials, plugins, sandbox,
-and project trust, not this machine's. A node never starts an instance
-outside its sandbox for another machine, so `--node` refuses `--unsafe`, and
-a node started with `--unsafe` or on another system than Linux refuses new
-instances from here.
+and project trust, not this machine's. `tau --node build --unsafe` starts
+the instance outside the node's sandbox, as `--unsafe` does here. It syncs
+first like any start, but with `--no-sync` the directory only has to exist
+on the node, synced or not. Restarting it from the picker keeps it outside
+the sandbox. A node started with `--unsafe` or on another system than Linux
+starts only such instances. A node reached with a key limited to node links,
+or running an older Tau, never starts an instance outside its sandbox for
+another machine: it refuses `--unsafe`, and if it can't sandbox, it refuses
+new instances from here.
 
 When the project holds its own settings or extensions and the node hasn't
 been told whether to trust it, Tau asks:

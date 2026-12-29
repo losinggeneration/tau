@@ -379,6 +379,7 @@ var daemonCmd = &cli.Command{
 			Flags: []cli.Flag{
 				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
 				&cli.BoolFlag{Name: "peer", Usage: "Required: carry a peer link from another node's daemon"},
+				&cli.BoolFlag{Name: "restricted", Usage: "Keep this machine sandboxed-only for the link, as for a key limited to node links", Hidden: true},
 			},
 			Action: runDaemonLink,
 		},
@@ -536,7 +537,11 @@ var nodeCmd = &cli.Command{
 				  tau node run build --no-sync go test -v ./...
 
 				--result names a file, relative to the project, to copy back when the
-				command ends; it is written to the same path here.`,
+				command ends; it is written to the same path here.
+
+				--unsafe runs the command outside the node's sandbox, in the project's
+				directory there, which must exist. A node reached with a key limited
+				to node links refuses it.`,
 			// runNodeRun reads the flags itself: urfave/cli can't stop at the
 			// command's first word without dropping a "--" that follows it.
 			SkipFlagParsing:           true,
@@ -547,6 +552,7 @@ var nodeCmd = &cli.Command{
 				&cli.StringFlag{Name: "timeout", Usage: "Stop the command after `DURATION`, such as 90s or 10m (default: none)"},
 				&cli.StringSliceFlag{Name: "result", Usage: "Copy back the file at `PATH`, relative to the project, when the command ends; repeatable"},
 				&cli.StringFlag{Name: "socket", Usage: "Coordinator socket path"},
+				&cli.BoolFlag{Name: "unsafe", Usage: "Run the command outside the node's sandbox"},
 			},
 			Action: runNodeRun,
 		},

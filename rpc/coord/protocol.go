@@ -52,7 +52,8 @@ const (
 	TypeInstanceReplacement = OperationInstanceReplacement
 	TypeStartInstance       = "start_instance"
 	// TypeStartUnsafeInstance starts an instance outside the sandbox. Only
-	// the client socket accepts it, which sandboxed agents can't reach.
+	// the client socket accepts it, which sandboxed agents can't reach, and
+	// a node from a peer it offers unsafe_on_node.
 	TypeStartUnsafeInstance = "start_unsafe_instance"
 	TypeAttach              = "attach"
 	TypeDetach              = "detach"
@@ -122,6 +123,16 @@ const OperationNodeStart = "start_on_node"
 // adding parent_node to each summary.
 const OperationNodeSessions = "node_sessions"
 
+// OperationNodeUnsafe advertises instances and commands outside the
+// sandbox on another node. A node sends it to a peer whose link isn't
+// restricted when it checks peer starts: it starts instances outside the
+// sandbox for the peer, lets it control them, and runs its commands outside
+// the sandbox. A coordinator sends it to a client that opted into
+// instance_nodes when nodes are configured: it relays unsafe starts,
+// control of unsafe instances and unsafe commands to the nodes that offer
+// them. No hello carries it.
+const OperationNodeUnsafe = "unsafe_on_node"
+
 // LocalNodeName names, wherever a node name is accepted, the machine of the
 // coordinator that reads it. No configured node may use it.
 const LocalNodeName = "local"
@@ -146,7 +157,8 @@ const (
 	// its own instances. It may list nodes, run commands, list, watch,
 	// attach to, command and stop instances that run in the sandbox, start
 	// instances in the sandbox, and list and resume saved sessions; anything
-	// else is refused as unauthorized.
+	// else is refused as unauthorized. A peer offered unsafe_on_node may also
+	// start, control and run commands outside the sandbox.
 	RolePeer = "peer"
 )
 
@@ -323,7 +335,7 @@ func ValidCapture(name string) bool {
 
 // ValidOperationRequestID checks the correlation ID for a client operation.
 func ValidOperationRequestID(operation, id string) bool {
-	if operation == TypeStartInstance || operation == TypeStartUnsafeInstance {
+	if isStartType(operation) {
 		return ValidLaunchRequestID(id)
 	}
 	return ValidRequestID(id)
@@ -401,6 +413,11 @@ type Frame struct {
 	// Pull reports the copy a start with session_node made, on every reply
 	// once the copy exists, also when the start then failed.
 	Pull *SessionPull `json:"pull,omitempty"`
+	// Restricted marks a peer hello that arrived through a key limited to
+	// node links. The link sets it, whatever the origin sent; the node then
+	// keeps everything this link asks for inside the sandbox. Only on a hello
+	// with role peer.
+	Restricted bool `json:"restricted,omitempty"`
 }
 
 // SessionSource is one machine an all_nodes list_sessions asked. Error says
@@ -526,6 +543,9 @@ type CommandRun struct {
 	// Merge sends standard error with standard output, in the order the
 	// command wrote them.
 	Merge bool `json:"merge,omitempty"`
+	// Unsafe runs the command outside the sandbox. Only a client may ask for
+	// it, and only of a node that offers unsafe_on_node.
+	Unsafe bool `json:"unsafe,omitempty"`
 }
 
 // CommandUpdate is one step of a running command.
@@ -900,6 +920,12 @@ func isFrameType(t string) bool {
 	return false
 }
 
+// isStartType reports whether t starts an instance, inside the sandbox or
+// outside it.
+func isStartType(t string) bool {
+	return t == TypeStartInstance || t == TypeStartUnsafeInstance
+}
+
 func (f *Frame) validate() error {
 	if !isFrameType(f.Type) {
 		return fmt.Errorf("%w: unknown type %.32q", ErrInvalidFrame, f.Type)
@@ -915,13 +941,16 @@ func (f *Frame) validate() error {
 	if f.Trust != "" && f.Trust != TrustYes && f.Trust != TrustNo {
 		return fmt.Errorf("%w: trust must be %s or %s", ErrInvalidFrame, TrustYes, TrustNo)
 	}
-	if (f.NoSync || f.Trust != "") && f.Type != TypeStartInstance {
+	if (f.NoSync || f.Trust != "") && !isStartType(f.Type) {
 		return fmt.Errorf("%w: no_sync and trust are only for start_instance", ErrInvalidFrame)
+	}
+	if f.Restricted && (f.Type != TypeHello || f.Role != RolePeer) {
+		return fmt.Errorf("%w: restricted is only for a peer's hello", ErrInvalidFrame)
 	}
 	if f.AllNodes && (f.Type != TypeListSessions || f.Node != "") {
 		return fmt.Errorf("%w: all_nodes is only for list_sessions without node", ErrInvalidFrame)
 	}
-	if f.SessionNode != "" && (f.Type != TypeStartInstance || f.SessionID == "") {
+	if f.SessionNode != "" && (!isStartType(f.Type) || f.SessionID == "") {
 		return fmt.Errorf("%w: session_node is only for start_instance with session_id", ErrInvalidFrame)
 	}
 	if (f.Pull != nil || len(f.SessionSources) > 0) && f.Type != TypeResponse {

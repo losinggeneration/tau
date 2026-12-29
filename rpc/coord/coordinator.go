@@ -67,9 +67,9 @@ type LaunchRequest struct {
 	Lifetime *os.File
 	// Unsafe asks the launcher to run the worker outside the sandbox.
 	Unsafe bool
-	// Linked says another machine's coordinator asked for the launch, so the
-	// launcher must start it only inside a directory project sync manages on
-	// this machine.
+	// Linked says another machine's coordinator asked for the launch, so,
+	// unless Unsafe is set, the launcher must start it only inside a
+	// directory project sync manages on this machine.
 	Linked bool
 }
 
@@ -199,7 +199,10 @@ type client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	// peer marks another node's coordinator.
-	peer            bool
+	peer bool
+	// restricted marks a peer whose hello says its link came in through a
+	// key limited to node links.
+	restricted      bool
 	pending         map[string]pendingRef
 	subs            map[string]struct{}
 	watching        bool
@@ -335,7 +338,8 @@ func WithoutSandbox() RecoverableOption {
 // WithIsolatedInstances says the launcher isolates every instance it
 // doesn't start as unsafe. Without it a peer may list and watch this
 // machine's instances and saved sessions, but not start, attach to, command,
-// stop or resume them.
+// stop or resume them, unless this node offers it unsafe_on_node: then
+// every instance counts as one outside the sandbox.
 func WithIsolatedInstances() RecoverableOption {
 	return func(co *coordinator) { co.isolated = true }
 }
@@ -365,6 +369,9 @@ type PeerStart struct {
 	SessionID string
 	// Trust is the peer's answer to a trust_required refusal, or empty.
 	Trust string
+	// Unsafe says the instance would run outside the sandbox, so it can
+	// reach more than its directory anyway.
+	Unsafe bool
 }
 
 // WithPeerStarts makes the coordinator ask check before it launches an
@@ -378,7 +385,10 @@ type PeerStart struct {
 // stops an instance for a restart is checked too, as the resume of that
 // session in the instance's directory, and refused when check refuses.
 // Without this option a peer can't start or resume instances here, nor stop
-// one for a restart, and this node doesn't offer start_on_node to peers.
+// one for a restart, and this node offers neither start_on_node nor
+// unsafe_on_node to peers. With it, a peer whose link isn't restricted is
+// offered unsafe_on_node, and its starts outside the sandbox reach check
+// with PeerStart.Unsafe set.
 func WithPeerStarts(check func(ctx context.Context, start PeerStart) error) RecoverableOption {
 	return func(co *coordinator) { co.peerStarts = check }
 }
@@ -583,6 +593,7 @@ func (co *coordinator) serveClient(link *Link, hello Frame) {
 		ctx:             ctx,
 		cancel:          cancel,
 		peer:            peer,
+		restricted:      peer && hello.Restricted,
 		pending:         make(map[string]pendingRef),
 		subs:            make(map[string]struct{}),
 		instancePrompts: slices.Contains(hello.Operations, OperationInstancePrompts),
@@ -683,6 +694,9 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		if co.isolated && !co.unsandboxed && co.peerStarts != nil {
 			ops = append(ops, OperationNodeStart)
 		}
+		if co.offersUnsafe(c) {
+			ops = append(ops, OperationNodeUnsafe)
+		}
 		return ops
 	}
 	ops := []string{
@@ -714,8 +728,18 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		if co.peers != nil && co.sessionList != nil && co.sessionCopy != nil {
 			ops = append(ops, OperationNodeSessions)
 		}
+		if co.peers != nil {
+			ops = append(ops, OperationNodeUnsafe)
+		}
 	}
 	return ops
+}
+
+// offersUnsafe reports whether this node starts and controls instances and
+// runs commands outside the sandbox for c: a peer whose link isn't
+// restricted, when the daemon checks peer starts.
+func (co *coordinator) offersUnsafe(c *client) bool {
+	return c.peer && !c.restricted && co.peerStarts != nil
 }
 
 // serveInstances serves an instance request from a local client or a peer.
@@ -1298,7 +1322,7 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 		return
 	}
 	if c.peer {
-		if e := co.authorizePeer(f); e != nil {
+		if e := co.authorizePeer(c, f); e != nil {
 			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: e})
 			return
 		}
@@ -1408,7 +1432,9 @@ func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
 	}
 	ref := pendingRef{instanceID: f.InstanceID}
 	c.pending[f.ID] = ref
-	start := PeerStart{Directory: w.instance.CWD, SessionID: f.SessionID}
+	// Where nothing is isolated, the instance runs outside the sandbox
+	// whatever its launch asked for.
+	start := PeerStart{Directory: w.instance.CWD, SessionID: f.SessionID, Unsafe: w.instance.Unsafe || !co.isolated}
 	co.wg.Go(func() {
 		refusal := co.checkPeerStart(c.ctx, start)
 		co.mu.Lock()
@@ -1422,14 +1448,21 @@ func (co *coordinator) stopForPeerRestart(c *client, f Frame) {
 		case co.ctx.Err() != nil:
 			refusal = &Error{Code: CodeUnavailable, Message: "coordinator is shutting down"}
 		case refusal == nil:
-			refusal = co.authorizePeer(f)
+			refusal = co.authorizePeer(c, f)
 		}
 		if refusal != nil {
 			replyError(c, f, refusal.Code, refusal.Message)
 			return
 		}
-		if now := co.workers[f.InstanceID]; now == nil || now.instance.CWD != start.Directory {
+		now := co.workers[f.InstanceID]
+		if now == nil || now.instance.CWD != start.Directory {
 			replyError(c, f, CodeNotFound, "instance not found")
+			return
+		}
+		// The check was for a resume in or outside the sandbox, as the
+		// instance ran when it began.
+		if (now.instance.Unsafe || !co.isolated) != start.Unsafe {
+			replyError(c, f, CodeUnavailable, "the instance changed while its restart was checked; try again")
 			return
 		}
 		co.stopInstance(c, f)
@@ -1450,36 +1483,54 @@ func commandRefusal(cmd json.RawMessage) string {
 	return ""
 }
 
-// authorizePeer decides what a peer's request may do here. It requires
+// authorizePeer decides what peer c's request may do here. It requires
 // co.mu, held until the request is served, so the worker it checks is the
-// one the request acts on. A type it doesn't name is refused.
-func (co *coordinator) authorizePeer(f Frame) *Error {
+// one the request acts on. A type it doesn't name is refused. A peer this
+// node offers unsafe_on_node may also start instances outside the sandbox
+// and control them; where nothing is isolated, every instance runs outside
+// the sandbox, so such a peer may control any of them but start only
+// unsafe ones.
+func (co *coordinator) authorizePeer(c *client, f Frame) *Error {
 	if f.NoSync {
 		return &Error{Code: CodeInvalidFrame, Message: "a node link never sends no_sync"}
 	}
 	if f.SessionNode != "" {
 		return &Error{Code: CodeInvalidFrame, Message: "a node link never sends session_node"}
 	}
+	offered := co.offersUnsafe(c)
+	isolation := &Error{Code: CodeUnauthorized, Message: "this node can't isolate its instances; control them on that machine"}
 	controls := f.Type == TypeAttach || f.Type == TypeCommand || f.Type == TypeStopInstance || f.Type == TypeStartInstance
-	if controls && !co.isolated {
-		return &Error{Code: CodeUnauthorized, Message: "this node can't isolate its instances; control them on that machine"}
+	if controls && !co.isolated && !offered {
+		return isolation
 	}
 	switch f.Type {
 	case TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeDetach:
 		return nil
 	case TypeAttach, TypeCommand, TypeStopInstance:
-		if w := co.workers[f.InstanceID]; w != nil && w.instance.Unsafe {
+		if w := co.workers[f.InstanceID]; !offered && w != nil && w.instance.Unsafe {
 			return unsafeInstanceRefusal()
 		}
 		return nil
 	case TypeStartUnsafeInstance:
-		return &Error{Code: CodeUnauthorized, Message: "a node link can't start an instance outside the sandbox"}
+		switch {
+		case !offered:
+			return &Error{Code: CodeUnauthorized, Message: "a node link can't start an instance outside the sandbox"}
+		case f.Node != "":
+			return &Error{Code: CodeInvalidFrame, Message: "a node starts instances only for itself"}
+		}
+		return nil
 	case TypeStartInstance:
 		switch {
 		case f.Node != "":
 			return &Error{Code: CodeInvalidFrame, Message: "a node starts instances only for itself"}
-		case co.unsandboxed:
+		case co.unsandboxed && !offered:
 			return &Error{Code: CodeUnauthorized, Message: "this node runs its instances outside the sandbox"}
+		case !co.isolated && !co.unsandboxed:
+			// Only reached with unsafe_on_node: the instance would run
+			// outside the sandbox though the start asked for it inside.
+			return isolation
+		case offered:
+			return nil
 		}
 		// startInstance answers with a live worker for the session or the
 		// launch request ID instead of launching.
@@ -1677,7 +1728,8 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 		if answer == "" && !c.answersTrust {
 			answer = TrustNo
 		}
-		refusal = co.checkPeerStart(c.ctx, PeerStart{Directory: cwd, SessionID: f.SessionID, Trust: answer})
+		outside := co.unsandboxed || f.Type == TypeStartUnsafeInstance
+		refusal = co.checkPeerStart(c.ctx, PeerStart{Directory: cwd, SessionID: f.SessionID, Trust: answer, Unsafe: outside})
 		if refusal == nil {
 			refusal = co.settleTrust(cwd, answer)
 		}

@@ -495,6 +495,43 @@ func TestRemoteCommandWorkerChecks(t *testing.T) {
 	nextFakeCall(t, r.calls)
 }
 
+func TestRemoteUnsafeCommands(t *testing.T) {
+	r := newRemoteRig(t)
+	// This n64 runs commands outside the sandbox for the origin.
+	r.node = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "node", Git: true, Sandbox: true}), WithNodeCommands(grantLease, fakeCommands(r.calls)),
+		WithIsolatedInstances(), allowPeerStarts())
+	r.config.edit("n64", func(p *Peer) { p.AgentCommands = true })
+	c := r.run()
+	rq := asClient(t, c)
+
+	unsafe := noSyncFrame("unsafe", "n64", "/work/a", "make")
+	unsafe.Run.Unsafe = true
+	call := r.started(rq, unsafe)
+	if want := (NodeCommand{Directory: "/work/a", Command: "make", Unsafe: true}); call.cmd != want {
+		t.Fatalf("node ran %+v, want %+v", call.cmd, want)
+	}
+	call.finish(0, nil)
+	_, reply := rq.collect("unsafe")
+	wantOutcome(t, reply, "unsafe")
+
+	scripted := noSyncFrame("scripted", "script", "/work/a", "make")
+	scripted.Run.Unsafe = true
+	wantMessage(t, request(t, c, scripted), "scripted", CodeUnauthorized,
+		"node script doesn't run commands outside the sandbox for this machine: its Tau is older, or it was reached with a key limited to node links")
+	select {
+	case s := <-r.sessions:
+		t.Fatalf("scripted node received %+v", s.run)
+	default:
+	}
+
+	inst, fw := r.origin.start(c, "start")
+	w := asWorker(t, fw)
+	agent := noSyncFrame("agent", "n64", inst.CWD, "make")
+	agent.Run.Unsafe = true
+	wantMessage(t, w.request(agent), "agent", CodeUnauthorized, "an agent's commands always run in the sandbox")
+	noFakeCalls(t, r.calls)
+}
+
 func TestRemoteCommandRunsWithSync(t *testing.T) {
 	r := newRemoteRig(t)
 	mapped := make(chan string, 4)

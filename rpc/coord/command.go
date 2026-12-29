@@ -54,10 +54,12 @@ type NodeCommand struct {
 	Merge bool
 	// Root is the NodeLease.Root the command's lease returned.
 	Root string
+	// Unsafe runs the command outside the sandbox.
+	Unsafe bool
 }
 
-// NodeCommandFunc runs cmd for another machine, inside the sandbox, with
-// Directory as its working directory. It writes the command's output to
+// NodeCommandFunc runs cmd for another machine, inside the sandbox unless
+// cmd.Unsafe is set, with Directory as its working directory. It writes the command's output to
 // stdout and stderr as it is produced; a write blocks while the requester is
 // behind and fails once ctx is done. It returns the command's exit code, or
 // -1 when a signal ended it. When ctx ends it terminates the command's whole
@@ -80,13 +82,15 @@ type NodeLease struct {
 	Release func()
 }
 
-// NodeLeaseFunc checks that dir may run commands for other machines and
-// keeps it from being synced until the lease's Release is called; a nil
-// Release has nothing to release. It waits while a sync of dir is in
-// progress, until ctx, which carries the command's timeout, ends. To refuse
-// with a specific code it returns an *Error; any other error is reported as
-// command_failed.
-type NodeLeaseFunc func(ctx context.Context, dir string) (NodeLease, error)
+// NodeLeaseFunc checks that cmd.Directory may run cmd for other machines
+// and keeps it from being synced until the lease's Release is called; a
+// nil Release has nothing to release. cmd.Root is empty. It waits while a
+// sync of the directory is in progress, until ctx, which carries the
+// command's timeout, ends. For a cmd.Unsafe command any existing directory
+// will do; the lease holds it only when it lies in a synced directory, and
+// otherwise returns an empty Root. To refuse with a specific code it
+// returns an *Error; any other error is reported as command_failed.
+type NodeLeaseFunc func(ctx context.Context, cmd NodeCommand) (NodeLease, error)
 
 // WithNodeCommands lets other machines' coordinators run commands here.
 // lease runs first, within the command's timeout, and is held until the
@@ -167,6 +171,9 @@ func (co *coordinator) runPeerCommand(c *client, f Frame) {
 	case !co.runsNodeCommands():
 		replyError(c, f, CodeUnavailable, "this node doesn't run remote commands")
 		return
+	case f.Run.Unsafe && !co.offersUnsafe(c):
+		replyError(c, f, CodeUnauthorized, "this node doesn't run commands outside the sandbox for this machine")
+		return
 	}
 	life, cancel := context.WithCancelCause(c.ctx)
 	cmd := &peerCommand{stream: newCommandStream(c.link, f.ID), cancel: cancel}
@@ -246,7 +253,7 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	}
 	defer stop()
 
-	lease, err := co.nodeLease(run, f.CWD)
+	lease, err := co.nodeLease(run, NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Unsafe: f.Run.Unsafe})
 	if err == nil && lease.Release == nil {
 		lease.Release = func() {}
 	}
@@ -283,7 +290,7 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	res := nodeResult{err: s.update(life, CommandUpdate{Stage: CommandRunning})}
 	if res.err == nil {
 		start := time.Now()
-		cmd := NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Root: lease.Root}
+		cmd := NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Root: lease.Root, Unsafe: f.Run.Unsafe}
 		res.code, res.err = co.nodeCommand(run, cmd, s.writer(run, stdoutStream), s.writer(run, stderrStream))
 		res.elapsed = time.Since(start)
 		if res.err != nil && run.Err() != nil {

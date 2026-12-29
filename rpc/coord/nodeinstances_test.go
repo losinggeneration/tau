@@ -587,7 +587,8 @@ func TestNodeInstanceCommandsCrossUnchanged(t *testing.T) {
 }
 
 func TestNodeUnsafeInstanceIsRefusedAtTheOrigin(t *testing.T) {
-	node := startN64(t)
+	// Without a peer start check the node doesn't offer unsafe_on_node.
+	node := startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "n64", Sandbox: true}), WithIsolatedInstances())
 	nc, _ := node.client()
 	mustSend(t, nc, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: node.cwd})
 	node.nextWorker()
@@ -608,6 +609,65 @@ func TestNodeUnsafeInstanceIsRefusedAtTheOrigin(t *testing.T) {
 		if n := r.count(kind); n != 0 {
 			t.Fatalf("origin sent the node %d %s frames", n, kind)
 		}
+	}
+}
+
+func TestNodeUnsafeInstanceIsControlledThroughTheOrigin(t *testing.T) {
+	node := startN64(t)
+	nc, _ := node.client()
+	mustSend(t, nc, Frame{Type: TypeStartUnsafeInstance, ID: "unsafe", RequestID: newLaunchID(), CWD: node.cwd})
+	w := node.nextWorker()
+	started := readFrame(t, nc)
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe {
+		t.Fatalf("unsafe start = %+v (error %v)", started, started.Error)
+	}
+	id := started.Instance.ID
+	r := newNodeRig(t, unixDialer(node.path))
+	c := r.client(OperationInstanceNodes)
+	waitInstance(t, c, id, isLinked)
+
+	if got := request(t, c, Frame{Type: TypeAttach, ID: "attach", InstanceID: id}); got.Error != nil || got.Instance == nil || !got.Instance.Unsafe || got.Instance.Node != "n64" {
+		t.Fatalf("attach = %+v (error %v)", got, got.Error)
+	}
+	requestID := uuid.NewString()
+	mustSend(t, c, Frame{Type: TypeCommand, ID: "command", RequestID: requestID, InstanceID: id, Command: json.RawMessage(`{"type":"get_state"}`)})
+	routed := nextCommand(t, w)
+	if routed.RequestID != requestID || string(routed.Command) != `{"type":"get_state"}` {
+		t.Fatalf("worker got %+v, want the command", routed)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: routed.ID, Result: json.RawMessage(`{}`)})
+	if got := readFrame(t, c); got.ID != "command" || got.Error != nil || got.RequestID != requestID {
+		t.Fatalf("command reply = %+v (error %v)", got, got.Error)
+	}
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: id})
+	stop := nextCommand(t, w)
+	if string(stop.Command) != `{"type":"shutdown"}` {
+		t.Fatalf("stop reached the worker as %+v", stop)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if got := readFrame(t, c); got.ID != "stop" || got.Error != nil {
+		t.Fatalf("stop reply = %+v (error %v)", got, got.Error)
+	}
+}
+
+func TestNodeUnsafeResumeOnARealNode(t *testing.T) {
+	node := startN64(t)
+	r := newNodeRig(t, unixDialer(node.path))
+	r.waitSent(TypeWatchInstances, 1)
+	c := r.client(OperationInstanceNodes)
+	session := uuid.NewString()
+	resume := Frame{Type: TypeStartUnsafeInstance, ID: "resume", RequestID: newLaunchID(), CWD: node.cwd, SessionID: session, Node: "n64"}
+	mustSend(t, c, resume)
+	launched := node.nextWorker()
+	if !launched.req.Unsafe || !launched.req.Linked || launched.req.SessionID != session || launched.req.LaunchRequestID != resume.RequestID {
+		t.Fatalf("node launched %+v, want session %s outside the sandbox", launched.req, session)
+	}
+	started := readFrame(t, c)
+	if started.Error != nil || started.Instance == nil || !started.Instance.Unsafe || started.Instance.Node != "n64" || started.RequestID != resume.RequestID {
+		t.Fatalf("start = %+v (error %v)", started, started.Error)
+	}
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d sandboxed starts", n)
 	}
 }
 
@@ -846,7 +906,6 @@ func TestSavedSessionRefusalsOnNode(t *testing.T) {
 		code string
 		msg  string
 	}{
-		{c, resume("unsafe", func(f *Frame) { f.Type = TypeStartUnsafeInstance }), CodeUnauthorized, "an instance outside the sandbox can't be started on another node"},
 		{c, resume("new", func(f *Frame) { f.SessionID = "" }), CodeUnavailable, "project sync is unavailable here; start with no_sync to use the node's own copy"},
 		{c, resume("elsewhere", func(f *Frame) { f.Node = "elsewhere" }), CodeNotFound, "node not found"},
 		{plain, resume("plain", same), CodeNotFound, "node not found"},
@@ -1242,8 +1301,92 @@ func TestAttachReplyAfterWaitersLeftDetaches(t *testing.T) {
 }
 
 // nodeStartOps are the operations of a node that starts new instances for
-// other machines.
-var nodeStartOps = []string{TypeListNodes, TypeWatchInstances, OperationNodeStart}
+// other machines, and nodeUnsafeOps those of one that also starts them
+// outside the sandbox.
+var (
+	nodeStartOps  = []string{TypeListNodes, TypeWatchInstances, OperationNodeStart}
+	nodeUnsafeOps = []string{TypeListNodes, TypeWatchInstances, OperationNodeStart, OperationNodeUnsafe}
+)
+
+// unsafeNodeStart is nodeStart outside the sandbox.
+func unsafeNodeStart(id, requestID, dir string) Frame {
+	f := nodeStart(id, requestID, dir)
+	f.Type = TypeStartUnsafeInstance
+	return f
+}
+
+func TestNodeUnsafeStartNeedsTheNodesOffer(t *testing.T) {
+	r, _, syncs, c := startableNode(t, newScriptNode("first", nodeStartOps...), nil)
+	plain := r.client()
+	const refusal = "node n64 doesn't start instances outside the sandbox for this machine: its Tau is older, or it was reached with a key limited to node links"
+	resume := unsafeNodeStart("resume", newLaunchID(), "/work/a")
+	resume.SessionID = uuid.NewString()
+	copies := copyStart("copy", newLaunchID(), uuid.NewString(), LocalNodeName)
+	copies.Type = TypeStartUnsafeInstance
+	for _, tc := range []struct {
+		link *Link
+		f    Frame
+		code string
+		msg  string
+	}{
+		{c, unsafeNodeStart("new", newLaunchID(), "/work/a"), CodeUnauthorized, refusal},
+		{c, resume, CodeUnauthorized, refusal},
+		{c, copies, CodeUnauthorized, refusal},
+		{plain, unsafeNodeStart("plain", newLaunchID(), "/work/a"), CodeNotFound, "node not found"},
+	} {
+		wantMessage(t, request(t, tc.link, tc.f), tc.f.ID, tc.code, tc.msg)
+	}
+	noCalls(t, syncs)
+	if n := r.count(TypeStartInstance) + r.count(TypeStartUnsafeInstance); n != 0 {
+		t.Fatalf("origin relayed %d refused starts", n)
+	}
+}
+
+func TestNodeUnsafeStartSyncsThenRelays(t *testing.T) {
+	mirror := func(_ Peer, dir string) string { return filepath.Join("/mirror", dir) }
+	coordinators := make(chan *coordinator, 1)
+	r, s, syncs, c := startableNode(t, newScriptNode("first", nodeUnsafeOps...), nil, WithNodeDirectory(mirror), func(co *coordinator) { coordinators <- co })
+	origin := <-coordinators
+	launchID := newLaunchID()
+	mustSend(t, c, unsafeNodeStart("start", launchID, "/work/a"))
+	call := nextCall(t, syncs)
+	if call.req.Directory != "/work/a" || call.req.Peer.Name != "n64" {
+		t.Fatalf("sync request = %+v, want /work/a on n64", call.req)
+	}
+	if n := r.count(TypeStartUnsafeInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts before the sync ended", n)
+	}
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/mirror/work/a"}}, DurationMS: 4}
+	call.finish(report, nil)
+	start := s.expect(t, TypeStartUnsafeInstance)
+	if start.CWD != "/mirror/work/a" || start.RequestID != launchID || start.SessionID != "" || start.Node != "" || start.Trust != "" || start.NoSync {
+		t.Fatalf("relayed start = %+v", start)
+	}
+	inst := Instance{ID: "fresh", SessionID: "fresh-session", CWD: start.CWD, LinkState: LinkConnected, LaunchRequestID: launchID, Unsafe: true}
+	s.answerStart(t, start, inst)
+	got := readFrame(t, c)
+	wantStarted(t, got, "start", inst)
+	wantReport(t, got, report)
+	if !got.Instance.Unsafe {
+		t.Fatalf("started %+v, want it marked unsafe", got.Instance)
+	}
+
+	resume := unsafeNodeStart("resume", newLaunchID(), "/node/b")
+	resume.SessionID, resume.NoSync = uuid.NewString(), true
+	mustSend(t, c, resume)
+	relayed := s.expect(t, TypeStartUnsafeInstance)
+	if relayed.CWD != "/node/b" || relayed.SessionID != resume.SessionID || relayed.RequestID != resume.RequestID || relayed.NoSync {
+		t.Fatalf("relayed resume = %+v", relayed)
+	}
+	noCalls(t, syncs)
+	resumed := Instance{ID: "resumed", SessionID: resume.SessionID, CWD: "/node/b", LinkState: LinkConnected, Unsafe: true}
+	s.answerStart(t, relayed, resumed)
+	wantStarted(t, readFrame(t, c), "resume", resumed)
+	if n := r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d sandboxed starts", n)
+	}
+	wantNothingHeld(t, origin)
+}
 
 // startableNode links an origin that has the fake sync function to n, which
 // lists listed, and returns a client that sees other nodes and answers
@@ -2464,7 +2607,13 @@ var (
 
 func copyableNode(t *testing.T, n64Listed, piListed []Instance, opts ...RecoverableOption) *copyRig {
 	t.Helper()
-	n64 := newScriptNode("first", nodeStartOps...)
+	return copyableNodeWith(t, nodeStartOps, n64Listed, piListed, opts...)
+}
+
+// copyableNodeWith is copyableNode with n64 welcoming the origin with ops.
+func copyableNodeWith(t *testing.T, ops []string, n64Listed, piListed []Instance, opts ...RecoverableOption) *copyRig {
+	t.Helper()
+	n64 := newScriptNode("first", ops...)
 	pi := newScriptNode("pi", TypeListNodes, TypeWatchInstances)
 	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
 		switch p.Name {
@@ -2551,6 +2700,41 @@ func TestNodeStartCopiesThenSyncsThenResumes(t *testing.T) {
 	wantReport(t, got, report)
 	wantPull(t, got, SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 42})
 	noCopies(t, cr.copies)
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestNodeUnsafeStartCopiesThenResumes(t *testing.T) {
+	cr := copyableNodeWith(t, nodeUnsafeOps, nil, nil)
+	session, launchID := uuid.NewString(), newLaunchID()
+	f := copyStart("start", launchID, session, LocalNodeName)
+	f.Type = TypeStartUnsafeInstance
+	mustSend(t, cr.c, f)
+	call := nextCopy(t, cr.copies)
+	if call.req.To == nil || *call.req.To != n64Peer || call.req.SessionID != session {
+		t.Fatalf("copy request = %+v (to %+v), want %s to n64", call.req, call.req.To, session)
+	}
+	copyID := uuid.NewString()
+	call.finish(SessionCopied{Session: copyID, Bytes: 7}, nil)
+	push := nextCall(t, cr.syncs)
+	if want := (SyncRequest{Peer: n64Peer, Action: SyncPush, Directory: "/work/a"}); push.req != want {
+		t.Fatalf("sync request = %+v, want %+v", push.req, want)
+	}
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 2}
+	push.finish(report, nil)
+
+	start := cr.s.expect(t, TypeStartUnsafeInstance)
+	if start.SessionID != copyID || start.SessionNode != "" || start.CWD != "/work/a" || start.RequestID != launchID {
+		t.Fatalf("relayed start = %+v, want an unsafe resume of %s", start, copyID)
+	}
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: start.CWD, LinkState: LinkConnected, LaunchRequestID: launchID, Unsafe: true}
+	cr.s.answerStart(t, start, inst)
+	got := readFrame(t, cr.c)
+	wantStarted(t, got, "start", inst)
+	wantReport(t, got, report)
+	wantPull(t, got, SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 7})
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d sandboxed starts", n)
+	}
 	wantNoCopyHeld(t, cr.origin)
 }
 

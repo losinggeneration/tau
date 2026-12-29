@@ -309,18 +309,45 @@ func (h *launchHold) project(dir string) (root string, mirror bool, err error) {
 }
 
 // checkPeerStart satisfies the check of coord.WithPeerStarts. Another
-// machine starts and resumes instances, and saves project trust, only in
-// mirrors. A saved session doesn't vouch for its directory, since sandboxed
-// instances can write session files. A directory that doesn't exist is
-// refused rather than left to the launch, because it could reappear as a
-// symlink before the launcher looks. A nil hold can't tell where the
-// mirrors are, so it refuses every start.
+// machine starts and resumes sandboxed instances, and saves project trust
+// for them, only in mirrors: a sandboxed instance writes its project and
+// nothing else, so that keeps the link confined to synced directories. A
+// saved session doesn't vouch for its directory, since sandboxed instances
+// can write session files. A directory that doesn't exist is refused rather
+// than left to the launch, because it could reappear as a symlink before the
+// launcher looks. A nil hold can't tell where the mirrors are, so it refuses
+// every sandboxed start. An unsafe instance reaches everything anyway, so an
+// unsafe start, and its trust, only needs an existing directory.
 func (h *launchHold) checkPeerStart(ctx context.Context, start coord.PeerStart) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if start.Unsafe {
+		_, err := existingDirectory(start.Directory)
+		return err
+	}
 	_, _, err := h.peerMirror(start.Directory)
 	return err
+}
+
+// existingDirectory returns the real path of dir, or a not_found refusal
+// when dir doesn't exist on this machine or isn't a directory.
+func existingDirectory(dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		return "", &coord.Error{Code: coord.CodeNotFound, Message: dir + " doesn't exist on this node"}
+	case err != nil:
+		return "", fmt.Errorf("resolve %s: %w", dir, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("inspect %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return "", &coord.Error{Code: coord.CodeNotFound, Message: dir + " isn't a directory on this node"}
+	}
+	return resolved, nil
 }
 
 // peerMirror returns the mirror dir lies in and dir's real path, or the
@@ -366,15 +393,16 @@ func outsideMirrors(dir string) error {
 // and releases it only once start returns. start gets the held mirror, or
 // empty when nothing is held, so the worker's sandbox is planned for it
 // rather than for a mirror looked up again from the directory's path. start
-// isn't called when the hold fails. A start another machine asked for runs
-// only in a mirror.
+// isn't called when the hold fails. A sandboxed start another machine asked
+// for runs only in a mirror; an unsafe one runs anywhere, as a local start
+// does.
 func (h *launchHold) launch(ctx context.Context, request coord.LaunchRequest, start func(mirror string) error) error {
 	var (
 		mirror  string
 		release func()
 		err     error
 	)
-	if request.Linked {
+	if request.Linked && !request.Unsafe {
 		mirror, release, err = h.holdLinked(ctx, request.CWD)
 	} else {
 		mirror, release, err = h.hold(ctx, request.CWD)

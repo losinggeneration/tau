@@ -552,6 +552,9 @@ type CommandRequest struct {
 	// Merge sends standard error with standard output, in the order the
 	// command wrote them.
 	Merge bool
+	// Unsafe runs the command outside the node's sandbox. It needs a
+	// coordinator that offers it (CanStartUnsafeOnNodes).
+	Unsafe bool
 }
 
 // CommandHandler receives a running command's progress. Its functions are
@@ -647,6 +650,9 @@ func (c *CoordinatedClient) runCommandFrame(req CommandRequest) (coord.Frame, er
 	if !c.CanRunCommands() {
 		return coord.Frame{}, errors.New("this connection does not support running commands on nodes")
 	}
+	if req.Unsafe && !c.CanStartUnsafeOnNodes() {
+		return coord.Frame{}, errors.New("this coordinator doesn't run commands outside the sandbox on nodes: it or its Tau is too old; update the daemon")
+	}
 	invalid := func(problem string) (coord.Frame, error) {
 		return coord.Frame{}, fmt.Errorf("run command: %w: %s", coord.ErrInvalidFrame, problem)
 	}
@@ -683,7 +689,7 @@ func (c *CoordinatedClient) runCommandFrame(req CommandRequest) (coord.Frame, er
 		ID:   uuid.NewString(),
 		Node: req.Node,
 		CWD:  req.Directory,
-		Run:  &coord.CommandRun{Command: req.Command, TimeoutMS: timeout, Results: req.Results, NoSync: req.NoSync, Merge: req.Merge},
+		Run:  &coord.CommandRun{Command: req.Command, TimeoutMS: timeout, Results: req.Results, NoSync: req.NoSync, Merge: req.Merge, Unsafe: req.Unsafe},
 	}, nil
 }
 
@@ -1047,6 +1053,9 @@ type NodeStart struct {
 	// Trust answers a trust_required refusal: coord.TrustYes or
 	// coord.TrustNo.
 	Trust string
+	// Unsafe starts the instance outside the node's sandbox. It needs a
+	// coordinator that offers it (CanStartUnsafeOnNodes) and a Node.
+	Unsafe bool
 }
 
 // NodeStarted is the outcome of StartOnNode.
@@ -1068,6 +1077,13 @@ type NodeStarted struct {
 // other nodes (it advertised start_on_node).
 func (c *CoordinatedClient) CanStartOnNodes() bool {
 	return slices.Contains(c.welcome.Operations, coord.OperationNodeStart)
+}
+
+// CanStartUnsafeOnNodes reports whether the coordinator relays starts
+// outside the sandbox, control of such instances and commands outside the
+// sandbox to the nodes that allow them (it advertised unsafe_on_node).
+func (c *CoordinatedClient) CanStartUnsafeOnNodes() bool {
+	return slices.Contains(c.welcome.Operations, coord.OperationNodeUnsafe)
 }
 
 // StartOnNode starts an instance on another node and waits for it to
@@ -1097,7 +1113,8 @@ func (c *CoordinatedClient) StartOnNode(ctx context.Context, start NodeStart) (N
 	}
 }
 
-// nodeStartFrame builds the start_instance request for StartOnNode. An older
+// nodeStartFrame builds the start_instance or start_unsafe_instance request
+// for StartOnNode. An older
 // coordinator would ignore the fields it doesn't know and start something
 // else, and a malformed frame costs the whole connection, so both are
 // refused here.
@@ -1105,6 +1122,8 @@ func (c *CoordinatedClient) nodeStartFrame(start NodeStart) (coord.Frame, error)
 	switch {
 	case !c.ShowsNodeInstances():
 		return coord.Frame{}, errors.New("this connection does not support instances on other nodes; start the instance on this machine instead")
+	case start.Unsafe && !c.CanStartUnsafeOnNodes():
+		return coord.Frame{}, errors.New("this coordinator doesn't start instances outside the sandbox on other nodes: it or its Tau is too old; update the daemon")
 	case start.SessionNode != "":
 		if err := c.checkSessionNode(start); err != nil {
 			return coord.Frame{}, err
@@ -1126,8 +1145,12 @@ func (c *CoordinatedClient) nodeStartFrame(start NodeStart) (coord.Frame, error)
 	} else if !coord.ValidLaunchRequestID(requestID) {
 		return coord.Frame{}, ErrInvalidRequestID
 	}
+	frameType := coord.TypeStartInstance
+	if start.Unsafe {
+		frameType = coord.TypeStartUnsafeInstance
+	}
 	return coord.Frame{
-		Type:        coord.TypeStartInstance,
+		Type:        frameType,
 		Node:        start.Node,
 		CWD:         start.Directory,
 		SessionID:   start.SessionID,
@@ -1155,8 +1178,8 @@ func (c *CoordinatedClient) checkSessionNode(start NodeStart) error {
 		return fmt.Errorf("start from another node: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
 	case start.SessionNode == target:
 		return fmt.Errorf("start from another node: the saved session is already on %.64s; resume it without SessionNode", target)
-	case start.Node == "" && (start.NoSync || start.Trust != ""):
-		return errors.New("start from another node: NoSync and Trust are only for a start on another node")
+	case start.Node == "" && (start.NoSync || start.Trust != "" || start.Unsafe):
+		return errors.New("start from another node: NoSync, Trust and Unsafe are only for a start on another node")
 	}
 	return nil
 }

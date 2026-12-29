@@ -1331,6 +1331,90 @@ func TestLaunchHoldWithoutMirrorsRefusesPeerStarts(t *testing.T) {
 	}
 }
 
+func TestLaunchHoldChecksUnsafePeerStarts(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain, missing := filepath.Join(mirror, "sub"), filepath.Join(base, "plain"), filepath.Join(base, "missing")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	outOfMirror := filepath.Join(mirror, "out")
+	require.NoError(t, os.Symlink(plain, outOfMirror))
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	session := uuid.NewString()
+
+	for name, tc := range map[string]struct {
+		start coord.PeerStart
+		want  string
+	}{
+		"new in the mirror":                       {start: coord.PeerStart{Directory: sub, Unsafe: true}},
+		"new in a plain directory":                {start: coord.PeerStart{Directory: plain, Unsafe: true}},
+		"new and trusted in a plain directory":    {start: coord.PeerStart{Directory: plain, Trust: coord.TrustYes, Unsafe: true}},
+		"new and untrusted in a plain directory":  {start: coord.PeerStart{Directory: plain, Trust: coord.TrustNo, Unsafe: true}},
+		"resumed in a plain directory":            {start: coord.PeerStart{Directory: plain, SessionID: session, Unsafe: true}},
+		"resumed trusted in a plain directory":    {start: coord.PeerStart{Directory: plain, SessionID: session, Trust: coord.TrustYes, Unsafe: true}},
+		"new through a symlink out of the mirror": {start: coord.PeerStart{Directory: outOfMirror, Unsafe: true}},
+		"new in a missing directory":              {start: coord.PeerStart{Directory: missing, Unsafe: true}, want: missing + " doesn't exist on this node"},
+		"resumed in a missing directory": {
+			start: coord.PeerStart{Directory: missing, SessionID: session, Unsafe: true}, want: missing + " doesn't exist on this node",
+		},
+		"new in a file": {start: coord.PeerStart{Directory: file, Unsafe: true}, want: file + " isn't a directory on this node"},
+		"new under a file": {
+			start: coord.PeerStart{Directory: filepath.Join(file, "x"), Unsafe: true}, want: filepath.Join(file, "x") + " doesn't exist on this node",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := h.checkPeerStart(t.Context(), tc.start)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			requireRefusal(t, err, coord.CodeNotFound, tc.want)
+		})
+	}
+
+	var none *launchHold
+	require.NoError(t, none.checkPeerStart(t.Context(), coord.PeerStart{Directory: plain, Unsafe: true}),
+		"an unsafe start needs no mirror, so a node that can't find them still starts it")
+	requireRefusal(t, none.checkPeerStart(t.Context(), coord.PeerStart{Directory: missing, Unsafe: true}), coord.CodeNotFound, missing+" doesn't exist on this node")
+}
+
+func TestLaunchHoldUnsafeLinkedLaunch(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain := filepath.Join(mirror, "sub"), filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+	free := heldMirrorLocks(t, h.stateDir)
+	require.Len(t, free, 1)
+
+	var held map[string]bool
+	got := "unset"
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true, Unsafe: true}, func(m string) error {
+		got, held = m, heldMirrorLocks(t, h.stateDir)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, mirror, got, "an unsafe start in a mirror didn't hold it")
+	for name, locked := range held {
+		require.True(t, locked, "%s could be synced while the unsafe instance started", name)
+	}
+	require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "the release didn't free the lock")
+
+	got = "unset"
+	err = h.launch(t.Context(), coord.LaunchRequest{CWD: plain, Linked: true, Unsafe: true}, func(m string) error {
+		got, held = m, heldMirrorLocks(t, h.stateDir)
+		return nil
+	})
+	require.NoError(t, err, "an unsafe start outside every mirror was refused")
+	require.Empty(t, got)
+	require.Equal(t, free, held, "an unsafe start outside every mirror took a lock")
+
+	err = h.launch(t.Context(), coord.LaunchRequest{CWD: plain, Linked: true}, func(string) error {
+		t.Error("a sandboxed start ran outside every mirror")
+		return nil
+	})
+	requireRefusal(t, err, coord.CodeUnauthorized, outsideMirrorsRefusal(plain))
+}
+
 func TestDaemonContextEndsOnSIGTERM(t *testing.T) {
 	ctx, stop := daemonContext(t.Context())
 	t.Cleanup(stop)

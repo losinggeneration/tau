@@ -1773,6 +1773,29 @@ func TestRunCommandRefusesBadRequests(t *testing.T) {
 	}
 }
 
+func TestRunCommandUnsafe(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.TypeListNodes, coord.TypeRunCommand, coord.OperationInstanceNodes, coord.OperationNodeUnsafe)
+	req := testCommand()
+	req.Unsafe = true
+	done := startRun(testContext(t), c, req, CommandHandler{})
+	f := readFrame(t, srv)
+	want := &coord.CommandRun{Command: "make test", Unsafe: true}
+	if f.Type != coord.TypeRunCommand || f.Node != "n64" || f.CWD != "/work/a" || !reflect.DeepEqual(f.Run, want) {
+		t.Fatalf("coordinator received %+v with run %+v, want %+v", f, f.Run, want)
+	}
+	sendFrames(t, srv, outcomeReply(f.ID, coord.CommandOutcome{DurationMS: 2}))
+	if r := waitRun(t, done); r.err != nil || r.outcome.DurationMS != 2 {
+		t.Fatalf("RunCommand = %+v, %v", r.outcome, r.err)
+	}
+
+	// Without unsafe_on_node the request is refused before anything is sent.
+	old, _, received := commandCoordinator(t)
+	if _, err := old.RunCommand(testContext(t), req, CommandHandler{}); err == nil || !strings.Contains(err.Error(), "too old") || errors.Is(err, coord.ErrInvalidFrame) {
+		t.Fatalf("unsafe RunCommand without unsafe_on_node = %v, want a refusal saying the coordinator is too old", err)
+	}
+	noFrame(t, received, 50*time.Millisecond)
+}
+
 func TestRunCommandDeliversUpdatesInOrder(t *testing.T) {
 	c, srv, received := commandCoordinator(t)
 	var calls []string
@@ -2178,6 +2201,9 @@ func TestHelloAsksForNodeInstances(t *testing.T) {
 			t.Fatalf("hello operations = %q, want %q", hello.Operations, op)
 		}
 	}
+	if slices.Contains(hello.Operations, coord.OperationNodeUnsafe) {
+		t.Fatalf("hello operations = %q, want no %q: only a welcome offers it", hello.Operations, coord.OperationNodeUnsafe)
+	}
 }
 
 func TestListSessions(t *testing.T) {
@@ -2431,6 +2457,10 @@ func TestStartOnNodeRefusesWithoutSending(t *testing.T) {
 		"invalid trust":             {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", Trust: "maybe"}, want: "trust"},
 		"malformed request id":      {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", RequestID: "not-a-uuid"}, is: ErrInvalidRequestID},
 		"UUIDv4 request id":         {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", RequestID: NewRequestID()}, is: ErrInvalidRequestID},
+		"unsafe without support":    {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", Unsafe: true}, want: "too old"},
+		"unsafe resume without support": {
+			c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, Unsafe: true}, want: "too old",
+		},
 	} {
 		started, err := tc.c.StartOnNode(ctx, tc.start)
 		switch {
@@ -2441,6 +2471,43 @@ func TestStartOnNodeRefusesWithoutSending(t *testing.T) {
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: error = %v, want one mentioning %q", name, err, tc.want)
 		}
+	}
+}
+
+func TestStartUnsafeOnNode(t *testing.T) {
+	c, srv, _ := pipeCoordinator(t, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.TypeListSessions, coord.OperationNodeSessions, coord.OperationNodeUnsafe)
+	if !c.CanStartUnsafeOnNodes() {
+		t.Fatalf("CanStartUnsafeOnNodes = false with operations %q", c.welcome.Operations)
+	}
+	session := uuid.NewString()
+	supplied := NewLaunchRequestID()
+	for name, start := range map[string]NodeStart{
+		"synced":             {Node: "n64", Directory: "/work/a", Name: "build", RequestID: supplied, Unsafe: true},
+		"no sync with trust": {Node: "n64", Directory: "/home/u/work/a", NoSync: true, Trust: coord.TrustYes, Unsafe: true},
+		"resume":             {Node: "n64", Directory: "/home/u/work/a", SessionID: session, Unsafe: true},
+		"copy":               {Node: "n64", Directory: "/work/a", SessionID: session, SessionNode: coord.LocalNodeName, Unsafe: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			done := startOnNodeAsync(testContext(t), c, start)
+			f := readFrame(t, srv)
+			if f.Type != coord.TypeStartUnsafeInstance || f.Node != "n64" || f.CWD != start.Directory || f.SessionID != start.SessionID || f.SessionNode != start.SessionNode ||
+				f.Name != start.Name || f.NoSync != start.NoSync || f.Trust != start.Trust || !coord.ValidLaunchRequestID(f.RequestID) {
+				t.Fatalf("coordinator received %+v, want an unsafe start of %+v", f, start)
+			}
+			if start.RequestID != "" && f.RequestID != start.RequestID {
+				t.Fatalf("request id = %q, want caller's %q", f.RequestID, start.RequestID)
+			}
+			inst := coord.Instance{ID: "remote", SessionID: cmp.Or(start.SessionID, "fresh"), CWD: start.Directory, Node: "n64", Unsafe: true, LaunchRequestID: f.RequestID}
+			reply := coord.Frame{Type: coord.TypeResponse, ID: f.ID, RequestID: f.RequestID, Instance: &inst}
+			if start.SessionNode != "" {
+				reply.Pull = &coord.SessionPull{From: start.SessionNode, Session: session, Copy: uuid.NewString()}
+				inst.SessionID = reply.Pull.Copy
+			}
+			sendFrames(t, srv, reply)
+			if r := waitNodeStart(t, done); r.err != nil || r.started.Instance == nil || r.started.Instance.ID != "remote" || !r.started.Instance.Unsafe {
+				t.Fatalf("StartOnNode = %+v, %v; want the unsafe instance", r.started, r.err)
+			}
+		})
 	}
 }
 
@@ -2563,6 +2630,7 @@ func TestStartFromAnotherNodeRefusesWithoutSending(t *testing.T) {
 	// A nil link panics if a refused start tries to send.
 	old := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationInstanceNodes, coord.OperationNodeStart}}}
 	nodes := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationInstanceNodes, coord.OperationNodeStart, coord.OperationNodeSessions}}}
+	unsafe := &CoordinatedClient{welcome: coord.Frame{Operations: []string{coord.OperationInstanceNodes, coord.OperationNodeStart, coord.OperationNodeSessions, coord.OperationNodeUnsafe}}}
 	for name, tc := range map[string]struct {
 		c     *CoordinatedClient
 		start NodeStart
@@ -2575,7 +2643,11 @@ func TestStartFromAnotherNodeRefusesWithoutSending(t *testing.T) {
 		"already here":               {c: nodes, start: NodeStart{Directory: "/work/a", SessionID: session, SessionNode: coord.LocalNodeName}, want: "already on local"},
 		"without a session":          {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", SessionNode: "pi"}, want: "session ID required"},
 		"no_sync here":               {c: nodes, start: NodeStart{Directory: "/work/a", SessionID: session, SessionNode: "pi", NoSync: true}, want: "only for a start on another node"},
-		"long source":                {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, SessionNode: strings.Repeat("n", maxFrameIDBytes+1)}, is: coord.ErrInvalidFrame},
+		"unsafe here":                {c: unsafe, start: NodeStart{Directory: "/work/a", SessionID: session, SessionNode: "pi", Unsafe: true}, want: "only for a start on another node"},
+		"unsafe copy without support": {
+			c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, SessionNode: "pi", Unsafe: true}, want: "too old",
+		},
+		"long source": {c: nodes, start: NodeStart{Node: "n64", Directory: "/work/a", SessionID: session, SessionNode: strings.Repeat("n", maxFrameIDBytes+1)}, is: coord.ErrInvalidFrame},
 	} {
 		started, err := tc.c.StartOnNode(ctx, tc.start)
 		switch {

@@ -118,8 +118,9 @@ func copyForgotten() *Error {
 }
 
 // instanceRoute is a node's long-lived link while it carries instance
-// traffic. name, peer, link, generation, nodeStart, nodeSessions and done
-// never change once the route opens; the other fields are guarded by co.mu.
+// traffic. name, peer, link, generation, nodeStart, nodeSessions,
+// nodeUnsafe and done never change once the route opens; the other fields
+// are guarded by co.mu.
 type instanceRoute struct {
 	name string
 	// peer is the configuration the link was dialed with.
@@ -133,6 +134,10 @@ type instanceRoute struct {
 	// nodeSessions reports that the node's welcome listed node_sessions: it
 	// answers list_sessions with all_nodes.
 	nodeSessions bool
+	// nodeUnsafe reports that the node's welcome listed unsafe_on_node: it
+	// starts and controls instances and runs commands outside the sandbox
+	// for this coordinator.
+	nodeUnsafe bool
 	// done is closed when the route closes.
 	done chan struct{}
 	// watchID is the ID of the watch_instances request until it is answered.
@@ -165,7 +170,7 @@ type nodeRequest struct {
 	// copy it resumes. Every reply to the start carries them.
 	sync *SyncReport
 	pull *SessionPull
-	// launchID is a start_instance's launch request ID.
+	// launchID is a start's launch request ID.
 	launchID string
 	// gateKey is the project gate entry a start that pushed holds, together
 	// with launchID in startingIDs, until the node answers it or the link is
@@ -375,7 +380,7 @@ func (co *coordinator) closeRouteLocked(r *instanceRoute) bool {
 				send(w.client.link, Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: rq.instanceID, Error: e, Sync: rq.sync, Pull: rq.pull})
 			}
 		}
-		if rq.kind == TypeStartInstance && rq.launchID != "" {
+		if isStartType(rq.kind) && rq.launchID != "" {
 			co.rememberLostStart(lostStart{launchID: rq.launchID, peer: r.peer})
 		}
 		co.releaseStart(rq)
@@ -515,7 +520,7 @@ func (co *coordinator) nodeResponse(r *instanceRoute, f Frame) bool {
 	switch rq.kind {
 	case TypeAttach:
 		co.attached(r, f.ID, rq, f)
-	case TypeStartInstance:
+	case TypeStartInstance, TypeStartUnsafeInstance:
 		co.started(r, f.ID, rq, f)
 	case TypeListSessions:
 		for _, w := range rq.waiters {
@@ -812,7 +817,7 @@ func (co *coordinator) routeToNode(c *client, f Frame, ri *remoteInstance) {
 		e := nodeUnreachable(ri.node)
 		replyError(c, f, e.Code, e.Message)
 		return
-	case ri.instance.Unsafe:
+	case ri.instance.Unsafe && !r.nodeUnsafe:
 		replyError(c, f, CodeUnauthorized, fmt.Sprintf("instance runs outside the sandbox on %s; control it from that machine", ri.node))
 		return
 	}
@@ -976,7 +981,7 @@ func (co *coordinator) sendToNode(c *client, f Frame, r *instanceRoute, out Fram
 		return refuse(code, failure)
 	}
 	rq := &nodeRequest{kind: out.Type, instanceID: f.InstanceID, waiters: []nodeWaiter{{client: c, id: f.ID, requestID: f.RequestID}}, sync: report, pull: pull}
-	if out.Type == TypeStartInstance {
+	if isStartType(out.Type) {
 		rq.launchID = out.RequestID
 	}
 	r.requests[out.ID] = rq
@@ -1015,21 +1020,23 @@ func (co *coordinator) nodeRouteFor(c *client, name string) (*instanceRoute, *Er
 // A start with session_node continues a copy of a saved session of another
 // machine; see startCopyOnNode. One without it under the launch ID of such
 // a start may only resume that copy; see continueCopyOnNode.
+// A start_unsafe_instance goes the same way, and is relayed as one, to a
+// node whose welcome offered unsafe_on_node.
 func (co *coordinator) startOnNode(c *client, f Frame) {
-	if f.Type == TypeStartUnsafeInstance {
-		replyError(c, f, CodeUnauthorized, "an instance outside the sandbox can't be started on another node")
-		return
-	}
 	r, e := co.nodeRouteFor(c, f.Node)
 	if e != nil {
 		replyError(c, f, e.Code, e.Message)
 		return
 	}
+	outside := f.Type == TypeStartUnsafeInstance
 	fresh := f.SessionID == ""
 	copies := f.SessionNode != ""
-	if (fresh || f.Trust != "" || copies) && !r.nodeStart {
+	switch {
+	case outside && !r.nodeUnsafe:
+		e = nodeUnsafeRefusal(f.Node)
+	case !outside && (fresh || f.Trust != "" || copies) && !r.nodeStart:
 		e = cannotStartNew(f.Node)
-	} else {
+	default:
 		e = co.nodeClockRefusal(f.Node)
 	}
 	if e != nil {
@@ -1247,15 +1254,20 @@ func (co *coordinator) nodeLaunch(node, requestID string) (Instance, bool) {
 	return Instance{}, false
 }
 
-// nodeStartFrame is the start_instance relayed to r's node for c's start f
-// in the node's directory target. When c can't answer trust_required and
-// the node reads trust, the start declines trust, so the node never asks.
+// nodeStartFrame is the start relayed to r's node for c's start f in the
+// node's directory target; it keeps f's type. When c can't answer
+// trust_required and the node reads trust, the start declines trust, so
+// the node never asks.
 func nodeStartFrame(c *client, r *instanceRoute, f Frame, target string) Frame {
 	trust := f.Trust
-	if trust == "" && !c.answersTrust && r.nodeStart {
+	if trust == "" && !c.answersTrust && (r.nodeStart || r.nodeUnsafe) {
 		trust = TrustNo
 	}
-	return Frame{Type: TypeStartInstance, RequestID: f.RequestID, CWD: target, SessionID: f.SessionID, Name: f.Name, Trust: trust}
+	return Frame{Type: f.Type, RequestID: f.RequestID, CWD: target, SessionID: f.SessionID, Name: f.Name, Trust: trust}
+}
+
+func nodeUnsafeRefusal(name string) *Error {
+	return &Error{Code: CodeUnauthorized, Message: boundedText(fmt.Sprintf("node %s doesn't start instances outside the sandbox for this machine: its Tau is older, or it was reached with a key limited to node links", name))}
 }
 
 func cannotStartNew(name string) *Error {
@@ -1433,7 +1445,9 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 			e = copyUnsent(f.Node)
 		case lost != nil:
 			e = lost
-		case !r.nodeStart:
+		case f.Type == TypeStartUnsafeInstance && !r.nodeUnsafe:
+			e = nodeUnsafeRefusal(f.Node)
+		case f.Type != TypeStartUnsafeInstance && !r.nodeStart:
 			e = cannotStartNew(f.Node)
 		default:
 			out := nodeStartFrame(c, r, f, target)
