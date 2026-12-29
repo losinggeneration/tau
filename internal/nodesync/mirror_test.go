@@ -418,6 +418,37 @@ func TestDeletedMirrorStillBlocksMirrorAroundIt(t *testing.T) {
 	assert.DirExists(t, m.state)
 }
 
+func TestStrayStateDoesNotBlockMirrorAroundIt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry func(stateDir, elsewhere string) string
+	}{
+		{
+			name:  "copy under another name",
+			entry: func(stateDir, _ string) string { return filepath.Join(stateDir, "backup-of-lib") },
+		},
+		{
+			name: "key of another directory",
+			entry: func(stateDir, elsewhere string) string {
+				return filepath.Join(stateDir, dirKey(elsewhere))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			src := newOriginRepo(t)
+			outer := newTarget(t)
+			inner := filepath.Join(realTarget(t, outer), "lib")
+			writeFile(t, tc.entry(h.server.StateDir, t.TempDir()), "dir", inner+"\n")
+
+			h.mustPush(Root{Dir: src, Target: outer})
+
+			assert.Equal(t, treeFiles(t, src), treeFiles(t, outer))
+			assert.True(t, IsMirror(h.server.StateDir, outer))
+		})
+	}
+}
+
 func TestPushIntoExistingNestedMirror(t *testing.T) {
 	h := newHarness(t)
 	src := newOriginRepo(t)
@@ -473,6 +504,7 @@ func TestFindOverlap(t *testing.T) {
 	require.NoError(t, os.Mkdir(app, 0o755))
 	appState := writeState(app)
 	require.NoError(t, os.Mkdir(filepath.Join(s.StateDir, "without-dir-file"), 0o700))
+	require.NoError(t, os.Mkdir(filepath.Join(s.StateDir, dirKey(filepath.Join(base, "no-dir-file"))), 0o700))
 	writeFile(t, s.StateDir, "create.lock", "")
 
 	o, found, err := s.findOverlap(filepath.Join(app, "sub", "deeper"))
@@ -503,6 +535,12 @@ func TestFindOverlap(t *testing.T) {
 	assert.Contains(t, msg, "its state is kept in "+goneState)
 
 	require.NoError(t, os.MkdirAll(filepath.Join(s.StateDir, "unreadable", "dir"), 0o700))
+	_, found, err = s.findOverlap(t.TempDir())
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	unreadable := dirKey(filepath.Join(t.TempDir(), "unreadable"))
+	require.NoError(t, os.MkdirAll(filepath.Join(s.StateDir, unreadable, "dir"), 0o700))
 	_, _, err = s.findOverlap(t.TempDir())
 	assert.ErrorContains(t, err, "read mirror state")
 }

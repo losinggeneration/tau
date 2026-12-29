@@ -719,14 +719,16 @@ func (s *Server) findOuterMirror(dir string) (mirrorOverlap, bool, error) {
 }
 
 // findInnerMirror returns a mirror inside dir. It learns each mirror's
-// directory from the dir file in its state, and skips a state without one.
+// directory from the dir file in its state. It skips a state without one,
+// and any entry whose name isn't the key of the directory it names, such as
+// a copy of a mirror's state kept under another name.
 func (s *Server) findInnerMirror(dir string) (mirrorOverlap, bool, error) {
 	entries, err := os.ReadDir(s.StateDir)
 	if err != nil {
 		return mirrorOverlap{}, false, fmt.Errorf("read %s: %w", s.StateDir, err)
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !isDirKey(e.Name()) {
 			continue
 		}
 		state := filepath.Join(s.StateDir, e.Name())
@@ -738,11 +740,27 @@ func (s *Server) findInnerMirror(dir string) (mirrorOverlap, bool, error) {
 			return mirrorOverlap{}, false, fmt.Errorf("read mirror state: %w", err)
 		}
 		other := strings.TrimSuffix(string(data), "\n")
+		if dirKey(other) != e.Name() {
+			continue
+		}
 		if other != dir && within(dir, other) {
 			return mirrorOverlap{dir: other, state: state}, true, nil
 		}
 	}
 	return mirrorOverlap{}, false, nil
+}
+
+// isDirKey reports whether name has the form dirKey gives.
+func isDirKey(name string) bool {
+	if len(name) != len(dirKey("")) {
+		return false
+	}
+	for _, c := range name {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // refusal refuses to create a mirror at dir because of o.
