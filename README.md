@@ -111,17 +111,28 @@ command in `~/.ssh/authorized_keys`, such as
 `command="~/.local/bin/tau daemon link --peer --restricted",restrict ssh-ed25519 AAAA...`.
 That key can then only open node links, with no forwarding and no login
 shell, and such a key keeps the node sandboxed-only: `--unsafe` with
-`tau --node` or `tau node run` is refused over it. Over a link the origin
-sees this node's status, instances and saved sessions. It controls the instances that run in the sandbox, which includes
-sending them messages and shell commands that run inside their sandbox. It
-runs commands in the sandbox in synced directories, and starts and resumes
-instances only in synced directories. So the key reaches whatever
-an agent in those sandboxes can reach: the project directories involved, and
-Tau's own configuration and credentials on the node. It is a narrower key,
-not a harmless one. `tau node sync` and `tau node fetch` run a different
-command on the node, so they don't work with that key. Neither does
-`tau --node`, unless the project was synced earlier with a full key and you
-pass `--no-sync`.
+`tau --node` or `tau node run` is refused over it. The origin still sees
+the node's status, instances and saved sessions, and controls the instances
+that run in the sandbox, including sending them messages and shell commands
+that run inside their sandbox. It runs sandboxed commands, and starts and
+resumes instances, only in synced directories. So the key reaches whatever
+an agent in those sandboxes can reach: the project directories involved,
+and Tau's own configuration and credentials on the node. It is a narrower
+key, not a harmless one.
+
+A forced command without `--restricted`, as in
+`command="~/.local/bin/tau daemon link --peer"`, is recognized as limited
+only through `SSH_ORIGINAL_COMMAND`, which sshd sets only when the client
+asked for a command of its own. That covers the usual case and nothing
+more, so add `--restricted` to such lines. The `tau` the forced command
+names must be the same Tau as the node's daemon. An older link passes the
+origin's hello through unchanged, so the daemon would take it for a full
+link; a newer link with an older daemon refuses links over a limited key
+until the daemon is updated too. Update both together.
+
+`tau node sync` and `tau node fetch` run a different command on the node,
+so they don't work with that key. Neither does `tau --node`, unless the
+project was synced earlier with a full key and you pass `--no-sync`.
 
 ## Syncing projects
 
@@ -239,8 +250,9 @@ command runs there, no sync changes its directory or extra roots.
 
 `tau node run --unsafe build -- make install` runs the command outside the
 node's sandbox instead, in that directory on the node, which must exist but
-needn't be synced. It reaches everything the node's user can. A node reached
-with a key limited to node links refuses it.
+needn't be synced. It reaches everything the node's user can. It still
+needs a Linux node whose sandbox works, as every command from another
+machine does. A node reached with a key limited to node links refuses it.
 
 The command gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`,
 `LANGUAGE`, `TERM`, `TZ`, and the `LC_*` variables from the node's daemon,
@@ -331,11 +343,13 @@ and project trust, not this machine's. `tau --node build --unsafe` starts
 the instance outside the node's sandbox, as `--unsafe` does here. It syncs
 first like any start, but with `--no-sync` the directory only has to exist
 on the node, synced or not. Restarting it from the picker keeps it outside
-the sandbox. A node started with `--unsafe` or on another system than Linux
-starts only such instances. A node reached with a key limited to node links,
-or running an older Tau, never starts an instance outside its sandbox for
-another machine: it refuses `--unsafe`, and if it can't sandbox, it refuses
-new instances from here.
+the sandbox. In a `tau --unsafe` session, an instance the picker starts on
+a node starts outside the node's sandbox too. A node started with
+`--unsafe` or on another system than Linux starts only such instances. A
+node reached with a key limited to node links, or running an older Tau,
+never starts an instance outside its sandbox for another machine: it
+refuses `--unsafe`, including the picker's starts in a `tau --unsafe`
+session, and if it can't sandbox, it refuses new instances from here.
 
 When the project holds its own settings or extensions and the node hasn't
 been told whether to trust it, Tau asks:
