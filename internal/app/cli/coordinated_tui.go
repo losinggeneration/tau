@@ -528,6 +528,11 @@ func sessionListNode(v startView) string {
 // nodeSyncTimeout bounds a start on a node that syncs the project first.
 const nodeSyncTimeout = 10 * time.Minute
 
+// savedSessionStartTimeout bounds a start that resumes a saved session: the
+// worker loads the whole session before it registers, which a large one
+// makes slow. It matches the coordinator's deadline for such a launch.
+const savedSessionStartTimeout = 10 * time.Minute
+
 // trustDeclinedError reports that the user started nothing on a node that
 // needs a trust decision.
 type trustDeclinedError struct{ node string }
@@ -571,6 +576,8 @@ func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.Coordina
 			timeout = nodeSyncTimeout
 			writeLine(w, "Syncing %s to %s and starting an instance there…\n", terminalSafe(place.dir), place.node)
 		}
+	default:
+		timeout = savedSessionStartTimeout
 	}
 	attempt := func() (client.NodeStarted, error) {
 		startCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -1050,7 +1057,11 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					return promptErr.err
 				}
 			} else {
-				startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				timeout := 20 * time.Second
+				if id != "" {
+					timeout = savedSessionStartTimeout
+				}
+				startCtx, cancel := context.WithTimeout(ctx, timeout)
 				if id != "" {
 					instance, startErr = c.StartSavedSession(startCtx, place.dir, id, instanceStartOptions(cmd)...)
 				} else {
@@ -1333,6 +1344,10 @@ func startTUIInstanceManagement(ctx context.Context, socket string, choice tui.I
 	}
 }
 
+// restartStopTimeout bounds shutting down an instance being restarted. Tests
+// shorten it.
+var restartStopTimeout = 45 * time.Second
+
 func manageTUIInstances(ctx context.Context, c *client.CoordinatedClient, choice tui.InstanceSelection) (result instanceManagementResult) {
 	result.changes = make(map[string]string, len(choice.Targets))
 	if choice.Action == tui.InstanceActionStop {
@@ -1358,9 +1373,7 @@ func manageTUIInstances(ctx context.Context, c *client.CoordinatedClient, choice
 		if ctx.Err() != nil {
 			break
 		}
-		targetCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		replacement, stopped, err := restartTUIInstance(targetCtx, c, target)
-		cancel()
+		replacement, stopped, err := restartTUIInstance(ctx, c, target)
 		if stopped {
 			result.changes[target.ID] = ""
 		}
@@ -1396,13 +1409,16 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	if err := c.CheckResume(target); err != nil {
 		return nil, false, fmt.Errorf("instance cannot be restarted: %w", err)
 	}
-	if err := c.StopInstanceForRestart(ctx, target.ID, target.SessionID); err != nil {
+	stopCtx, stopCancel := context.WithTimeout(ctx, restartStopTimeout)
+	defer stopCancel()
+	if err := c.StopInstanceForRestart(stopCtx, target.ID, target.SessionID); err != nil {
 		return nil, false, fmt.Errorf("stop worker: %w", err)
 	}
-	if err := waitForInstanceExit(ctx, c, target.ID); err != nil {
+	if err := waitForInstanceExit(stopCtx, c, target.ID); err != nil {
 		return nil, true, fmt.Errorf("wait for worker exit: %w", err)
 	}
-	startCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	stopCancel()
+	startCtx, cancel := context.WithTimeout(ctx, savedSessionStartTimeout)
 	defer cancel()
 	instance, err := c.ResumeInstance(startCtx, target)
 	if err != nil {

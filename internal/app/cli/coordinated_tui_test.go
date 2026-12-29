@@ -779,6 +779,26 @@ func TestRestartTUIInstanceResumesOnTargetNode(t *testing.T) {
 	require.Equal(t, "Builds", start.Name)
 }
 
+func TestManageTUIInstancesResumeOutlastsStopBudget(t *testing.T) {
+	stopTimeout := restartStopTimeout
+	restartStopTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { restartStopTimeout = stopTimeout })
+	path, _ := serveRestartCoordinator(t, []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes}, func(f coord.Frame) coord.Frame {
+		time.Sleep(300 * time.Millisecond)
+		return startReplacement(f)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	c, err := client.NewCoordinatedClient(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	target := coord.Instance{ID: "remote-a", Name: "Builds", CWD: "/srv/build", SessionID: "s-1", Node: "n64"}
+	result := manageTUIInstances(ctx, c, tui.InstanceSelection{Action: tui.InstanceActionRestart, Targets: []coord.Instance{target}})
+	require.Equal(t, "Restarted 1 of 1 instances", result.notice)
+	require.Equal(t, map[string]string{"remote-a": "replacement"}, result.changes)
+}
+
 func TestRestartTUIInstanceResumesUntrustedOnNode(t *testing.T) {
 	operations := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart}
 	target := coord.Instance{ID: "remote-a", Name: "Builds", CWD: "/srv/build", SessionID: "s-1", Node: "n64"}

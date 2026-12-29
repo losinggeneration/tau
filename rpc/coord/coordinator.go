@@ -48,6 +48,11 @@ const (
 // shrink it.
 var maxPeerClients = 32
 
+// resumeLaunchTimeout bounds a launch that resumes a saved session. The
+// worker loads the session before it registers, and a large one takes
+// longer than a fresh start. Tests shorten it.
+var resumeLaunchTimeout = 10 * time.Minute
+
 var shutdownCommand = json.RawMessage(`{"type":"shutdown"}`)
 
 // LaunchRequest describes a worker the coordinator expects to register.
@@ -1931,7 +1936,11 @@ func (co *coordinator) superviseLaunch(id string, pl *pendingLaunch) (Instance, 
 		}
 		launched <- err
 	})
-	timer := time.NewTimer(co.launchTimeout)
+	timeout := co.launchTimeout
+	if pl.sessionID != "" {
+		timeout = resumeLaunchTimeout
+	}
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	running := launched

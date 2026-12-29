@@ -1065,6 +1065,43 @@ func TestLaunchCanceledAfterStartupTimeout(t *testing.T) {
 	wantError(t, response, "failed", CodeLaunchFailed)
 }
 
+// A worker loads the saved session it resumes before it registers, which a
+// large one makes slow: that launch gets the longer deadline, while a plain
+// launch under the same launcher still times out.
+func TestSavedSessionLaunchOutlivesStartupTimeout(t *testing.T) {
+	timeout := resumeLaunchTimeout
+	resumeLaunchTimeout = time.Second
+	t.Cleanup(func() { resumeLaunchTimeout = timeout })
+	launch := func(h *harness) LaunchFunc {
+		spawn := h.spawnWorker()
+		return func(ctx context.Context, req LaunchRequest) error {
+			if req.SessionID == "" {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			// Past the startup timeout, well within the resume one.
+			delay := time.NewTimer(100 * time.Millisecond)
+			defer delay.Stop()
+			select {
+			case <-delay.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return spawn(ctx, req)
+		}
+	}
+	h := startCoordinator(t, launch, 20*time.Millisecond)
+	c, _ := h.client()
+	wantError(t, request(t, c, Frame{Type: TypeStartInstance, ID: "fresh", RequestID: newLaunchID(), CWD: h.cwd}), "fresh", CodeLaunchFailed)
+	id := uuid.NewString()
+	mustSend(t, c, Frame{Type: TypeStartInstance, ID: "saved", RequestID: newLaunchID(), CWD: h.cwd, SessionID: id})
+	w := h.nextWorker()
+	resp := readFrame(t, c)
+	if resp.ID != "saved" || resp.Error != nil || resp.Instance == nil || resp.Instance.SessionID != id || resp.Instance.ID != w.req.InstanceID {
+		t.Fatalf("saved session launch = %+v (error %v)", resp.Instance, resp.Error)
+	}
+}
+
 func TestStartupTimeoutRevokesTokenBeforeCancelingLaunch(t *testing.T) {
 	late := make(chan error, 1)
 	launch := func(h *harness) LaunchFunc {
