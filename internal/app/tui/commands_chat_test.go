@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/losinggeneration/rovel/backend/headless"
 	"github.com/losinggeneration/rovel/geom"
@@ -102,6 +103,96 @@ func TestCmdImportConfirmsImportsAndResumes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sessionTreeWithin draws sessions, failing the test when drawing doesn't
+// finish promptly.
+func sessionTreeWithin(t *testing.T, sessions []sdk.SessionInfo, activeID string) string {
+	t.Helper()
+	done := make(chan string, 1)
+	go func() { done <- formatSessionTree(sessions, activeID) }()
+	select {
+	case out := <-done:
+		return out
+	case <-time.After(time.Second):
+		t.Fatal("drawing the session tree didn't finish")
+		return ""
+	}
+}
+
+func sessionTreeRow(t *testing.T, tree, label string) string {
+	t.Helper()
+	for row := range strings.SplitSeq(tree, "\n") {
+		if strings.Contains(row, label) {
+			return row
+		}
+	}
+	t.Fatalf("tree has no row for %q:\n%s", label, tree)
+	return ""
+}
+
+func TestFormatSessionTreeDuplicateIDCycleFinishes(t *testing.T) {
+	x := "x"
+	for _, tc := range []struct {
+		name       string
+		parentNode string
+	}{
+		{name: "parent on its own machine"},
+		{name: "copy", parentNode: "a-host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := sessionTreeWithin(t, []sdk.SessionInfo{
+				{ID: x, Node: "a", Name: "first", Created: "2026-01-01T00:00:00Z"},
+				{ID: x, Node: "b", Name: "second", ParentID: &x, ParentNode: tc.parentNode, Created: "2026-01-02T00:00:00Z"},
+			}, "")
+			assert.Equal(t, "Session tree:\n├─   x  a · first\n└─   x  b · second", tree)
+		})
+	}
+}
+
+func TestFormatSessionTreeParentCycleShowsEverySession(t *testing.T) {
+	a, b := "a", "b"
+	tree := sessionTreeWithin(t, []sdk.SessionInfo{
+		{ID: "root", Name: "root", Created: "2026-01-01T00:00:00Z"},
+		{ID: a, Name: "loop a", ParentID: &b, Created: "2026-01-02T00:00:00Z"},
+		{ID: b, Name: "loop b", ParentID: &a, Created: "2026-01-03T00:00:00Z"},
+	}, "")
+	assert.Equal(t, "Session tree:\n├─   root  root\n└─   a  loop a\n   └─   b  loop b", tree)
+}
+
+func TestFormatSessionTreeMarksActiveMachineOnly(t *testing.T) {
+	tree := sessionTreeWithin(t, []sdk.SessionInfo{
+		{ID: "x", Node: "n64", Name: "theirs", Created: "2026-01-01T00:00:00Z"},
+		{ID: "x", Name: "mine", Created: "2026-01-02T00:00:00Z"},
+	}, "x")
+	assert.Contains(t, sessionTreeRow(t, tree, "mine"), "─ * x")
+	assert.NotContains(t, sessionTreeRow(t, tree, "theirs"), "*", "the other machine's session with the active ID is marked")
+}
+
+func TestFormatSessionTreeCopyUnderParentOnOtherMachine(t *testing.T) {
+	src := "src"
+	tree := sessionTreeWithin(t, []sdk.SessionInfo{
+		{ID: src, Node: "n64", Name: "source", Created: "2026-01-01T00:00:00Z"},
+		{ID: "copy", Name: "copy", ParentID: &src, ParentNode: "n64-host", Created: "2026-01-02T00:00:00Z"},
+	}, "copy")
+	assert.Equal(t, "Session tree:\n└─   src  n64 · source\n   └─ * copy  copy", tree)
+
+	t.Run("parent on two machines", func(t *testing.T) {
+		tree := sessionTreeWithin(t, []sdk.SessionInfo{
+			{ID: src, Node: "n64", Name: "source", Created: "2026-01-01T00:00:00Z"},
+			{ID: src, Node: "build", Name: "other source", Created: "2026-01-02T00:00:00Z"},
+			{ID: "copy", Name: "copy", ParentID: &src, ParentNode: "n64-host", Created: "2026-01-03T00:00:00Z"},
+		}, "")
+		assert.True(t, strings.HasPrefix(sessionTreeRow(t, tree, "copy  copy"), "└─ "), "a copy whose parent ID is on two machines isn't a root:\n%s", tree)
+	})
+
+	t.Run("not a copy", func(t *testing.T) {
+		tree := sessionTreeWithin(t, []sdk.SessionInfo{
+			{ID: src, Node: "n64", Name: "source", Created: "2026-01-01T00:00:00Z"},
+			{ID: "child", Name: "child", ParentID: &src, Created: "2026-01-02T00:00:00Z"},
+		}, "")
+		assert.Equal(t, "Session tree:\n├─   src  n64 · source\n└─   child  child", tree, "a parent was looked up on another machine")
+	})
 }
 
 func TestPathCommandArgumentHonorsQuotes(t *testing.T) {

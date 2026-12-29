@@ -160,38 +160,75 @@ func cmdTree(app *App, _ string) {
 	app.refreshChat()
 }
 
+// formatSessionTree draws sessions under their parents. A merged list can
+// hold the same ID on two machines, so sessions are keyed by SessionKey.
+// activeID is the active session, which is saved on the list's own machine.
+// A session whose parents form a cycle is drawn as a root.
 func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 	if len(sessions) == 0 {
 		return "Session tree: no sessions found"
 	}
-	byParent := make(map[string][]sdk.SessionInfo)
-	byID := make(map[string]sdk.SessionInfo, len(sessions))
+	var keys []string
+	byKey := make(map[string]sdk.SessionInfo, len(sessions))
+	holders := make(map[string][]string)
 	for _, sess := range sessions {
-		byID[sess.ID] = sess
-	}
-	for _, sess := range sessions {
-		parent := ""
-		if sess.ParentID != nil {
-			parent = *sess.ParentID
+		key := SessionKey(sess)
+		if _, dup := byKey[key]; dup {
+			continue
 		}
-		if parent != "" {
-			if _, ok := byID[parent]; !ok {
-				parent = ""
+		keys = append(keys, key)
+		byKey[key] = sess
+		holders[sess.ID] = append(holders[sess.ID], key)
+	}
+	byCreated := func(a, b string) int {
+		return strings.Compare(byKey[a].Created, byKey[b].Created)
+	}
+	slices.SortStableFunc(keys, byCreated)
+	parentOf := make(map[string]string, len(keys))
+	byParent := make(map[string][]string)
+	for _, key := range keys {
+		parent := sessionTreeParent(byKey[key], byKey, holders)
+		if parent == key {
+			parent = ""
+		}
+		parentOf[key] = parent
+		byParent[parent] = append(byParent[parent], key)
+	}
+	reached := make(map[string]bool, len(keys))
+	var reach func(key string)
+	reach = func(key string) {
+		for _, child := range byParent[key] {
+			if !reached[child] {
+				reached[child] = true
+				reach(child)
 			}
 		}
-		byParent[parent] = append(byParent[parent], sess)
 	}
-	for parent := range byParent {
-		slices.SortStableFunc(byParent[parent], func(a, b sdk.SessionInfo) int {
-			return strings.Compare(a.Created, b.Created)
-		})
+	reach("")
+	for _, key := range keys {
+		if reached[key] {
+			continue
+		}
+		old := parentOf[key]
+		byParent[old] = slices.DeleteFunc(byParent[old], func(k string) bool { return k == key })
+		parentOf[key] = ""
+		byParent[""] = append(byParent[""], key)
+		reached[key] = true
+		reach(key)
 	}
+	slices.SortStableFunc(byParent[""], byCreated)
+	activeKey := SessionKey(sdk.SessionInfo{ID: activeID})
 	var b strings.Builder
 	b.WriteString("Session tree:")
+	visited := make(map[string]bool, len(keys))
 	var walk func(parent, prefix string)
 	walk = func(parent, prefix string) {
 		children := byParent[parent]
-		for i, sess := range children {
+		for i, key := range children {
+			if visited[key] {
+				continue
+			}
+			visited[key] = true
 			last := i == len(children)-1
 			connector := "├─ "
 			nextPrefix := prefix + "│  "
@@ -200,15 +237,36 @@ func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 				nextPrefix = prefix + "   "
 			}
 			marker := " "
-			if sess.ID == activeID {
+			if activeID != "" && key == activeKey {
 				marker = "*"
 			}
-			fmt.Fprintf(&b, "\n%s%s%s %s", prefix, connector, marker, sessionTreeLabel(sess))
-			walk(sess.ID, nextPrefix)
+			fmt.Fprintf(&b, "\n%s%s%s %s", prefix, connector, marker, sessionTreeLabel(byKey[key]))
+			walk(key, nextPrefix)
 		}
 	}
 	walk("", "")
 	return b.String()
+}
+
+// sessionTreeParent returns the key of sess's parent among byKey, or ""
+// when it has none listed. The parent is looked for on sess's own machine,
+// except for a copy, whose parent can be on another machine: it is used
+// only when exactly one machine holds the parent's ID.
+func sessionTreeParent(sess sdk.SessionInfo, byKey map[string]sdk.SessionInfo, holders map[string][]string) string {
+	if sess.ParentID == nil || *sess.ParentID == "" {
+		return ""
+	}
+	if sess.ParentNode != "" {
+		if found := holders[*sess.ParentID]; len(found) == 1 {
+			return found[0]
+		}
+		return ""
+	}
+	key := SessionKey(sdk.SessionInfo{ID: *sess.ParentID, Node: sess.Node})
+	if _, ok := byKey[key]; !ok {
+		return ""
+	}
+	return key
 }
 
 func sessionTreeLabel(sess sdk.SessionInfo) string {
@@ -222,6 +280,9 @@ func sessionTreeLabel(sess sdk.SessionInfo) string {
 	id := sess.ID
 	if len(id) > 8 {
 		id = id[:8]
+	}
+	if sess.Node != "" {
+		return fmt.Sprintf("%s  %s · %s", id, sessionMachineLabel(sess.Node), name)
 	}
 	return fmt.Sprintf("%s  %s", id, name)
 }
