@@ -284,7 +284,7 @@ func (o *workspaceOverlay) resumeFocused() {
 		return
 	}
 	o.app.dismissDialog()
-	cmdResume(o.app, sess.ID)
+	cmdResume(o.app, SessionKey(sess))
 }
 
 func (o *workspaceOverlay) newSession() {
@@ -370,7 +370,7 @@ func (o *workspaceOverlay) startRename() {
 		return
 	}
 	o.rename = true
-	o.name = sessionInfoDisplayPrompt(sess)
+	o.name = sessionInfoTitle(sess)
 }
 
 func (o *workspaceOverlay) commitRename() {

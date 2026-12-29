@@ -3832,7 +3832,7 @@ func runInteractive(ctx context.Context, cmd *cli.Command, prompts []string) (co
 		}
 		selectedID := ""
 		if len(sessions) > 0 {
-			selectedID, err = tui.SelectSession(ctx, sessions)
+			selectedID, err = tui.SelectSession(ctx, sessions, nil)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "select session: %v\n", err)
 				return ExitSubsystemError

@@ -906,6 +906,12 @@ type SessionInfo struct {
 	FirstPrompt  string
 	Pinned       bool
 	PinnedAt     string
+	// Node names the machine the session is saved on, as a coordinator
+	// that lists every machine's sessions names it: "local" for its own,
+	// otherwise a configured node. Empty when the list covers one machine.
+	Node string
+	// ParentNode names the machine a copied session came from.
+	ParentNode string
 }
 
 // Runtime owns shared state (registries, settings). Sessions are short-lived;

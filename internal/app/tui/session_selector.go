@@ -10,11 +10,28 @@ import (
 	tauui "github.com/losinggeneration/tau/tui"
 )
 
-// SelectSession shows a focused picker for choosing a saved session. It uses
-// the shared DialogPicker widget so the picker owns its search line, separator,
-// filtered result list, and selected-row marker.
-func SelectSession(ctx context.Context, sessions []sdk.SessionInfo) (string, error) {
-	return selectTerminalItem(ctx, "/resume", "tau — select session", func(filter string) []tauui.DialogPickerItem {
+// SessionSourcesError reports the machines whose saved sessions a
+// SessionListFunc couldn't list. It is returned with the sessions of the
+// machines that answered, which the lists still show.
+type SessionSourcesError struct {
+	// Notices has one line per machine, such as "n64: unreachable".
+	Notices []string
+}
+
+func (e *SessionSourcesError) Error() string {
+	return strings.Join(e.Notices, "; ")
+}
+
+// SelectSession shows a focused picker for choosing a saved session, and
+// returns its SessionKey. It uses the shared DialogPicker widget so the
+// picker owns its search line, separator, filtered result list, and
+// selected-row marker. Each notice is a line under the header.
+func SelectSession(ctx context.Context, sessions []sdk.SessionInfo, notices []string) (string, error) {
+	header := "/resume"
+	for _, notice := range notices {
+		header += "\n" + sanitizeStatus(notice)
+	}
+	return selectTerminalItem(ctx, header, "tau — select session", func(filter string) []tauui.DialogPickerItem {
 		return sessionInfoDialogPickerItems(sessions, filter)
 	}, nil)
 }
@@ -120,7 +137,7 @@ func sessionInfoDialogPickerItems(sessions []sdk.SessionInfo, filter string) []t
 		items = append(items, tauui.DialogPickerItem{
 			Name:        sessionInfoDisplayPrompt(sess),
 			Description: sessionInfoDisplayMeta(sess),
-			Value:       sess.ID,
+			Value:       SessionKey(sess),
 		})
 	}
 	return items

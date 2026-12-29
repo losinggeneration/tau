@@ -108,8 +108,11 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		coord.WithPeerStarts(launchHold.checkPeerStart),
 	}
 	// A daemon inside a sandbox can't run ssh for the sync or reach the
-	// projects' other checkouts, so it doesn't offer sync.
+	// projects' other checkouts, so it offers neither sync nor session
+	// copies.
 	if !alreadySandboxed(cmd) {
+		copier := daemonSessionCopy{storage: daemonSessionStorage(cfgDir), dial: dialSessionNode, hostname: os.Hostname, nodeDir: nodeProjectDir}
+		opts = append(opts, coord.WithSessionCopy(copier.copySession))
 		syncer, err := newProjectSyncer(sandbox.Dir, dialMirror)
 		if err != nil {
 			slog.Warn("project sync disabled", "error", err)
@@ -488,6 +491,7 @@ func listDaemonSessions(ctx context.Context, sessionDirectory coord.SessionDirec
 			PinnedAt:     s.PinnedAt,
 			Tokens:       coord.SessionTokens{Input: s.Tokens.Input, Output: s.Tokens.Output, CachedInput: s.Tokens.CachedInput},
 			ParentID:     parent,
+			ParentNode:   s.ParentNode,
 		})
 	}
 	return coord.BoundSessions(sessions), nil

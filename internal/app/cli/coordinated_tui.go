@@ -30,6 +30,9 @@ const (
 	coordinatorStartupTimeout = 2 * time.Second
 	// Listing a node's sessions crosses its link and reads its disk.
 	nodeSessionListTimeout = 10 * time.Second
+	// The coordinator answers a list of every machine's sessions within
+	// 10 seconds, reporting the nodes that hadn't answered by then.
+	allSessionsListTimeout = 15 * time.Second
 )
 
 func findInteractiveCoordinator(ctx context.Context, socket string) (*client.CoordinatedClient, error) {
@@ -75,7 +78,7 @@ func coordinatedStartupFlags(cmd *cli.Command) error {
 	for _, flag := range cmd.Flags {
 		name := flag.Names()[0]
 		switch name {
-		case "help", "version", "standalone", "unsafe", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin", "node", "no-sync":
+		case "help", "version", "standalone", "unsafe", "message", "image", "session", "session-id", "resume", "continue", "mode", "print", "json", "stdin", "node", "no-sync", "from-node":
 			continue
 		}
 		if cmd.IsSet(name) {
@@ -92,6 +95,9 @@ var errNodeNeedsDaemon = errors.New("--node starts the instance through the daem
 // anything starts. mode is the resolved app mode. Whether a daemon answers,
 // and whether it starts instances on nodes, is checked once it is dialed.
 func nodeStartFlags(cmd *cli.Command, mode string) error {
+	if err := fromNodeFlags(cmd, mode); err != nil {
+		return err
+	}
 	node := cmd.String("node")
 	switch {
 	case node == "" && cmd.Bool("no-sync"):
@@ -108,6 +114,33 @@ func nodeStartFlags(cmd *cli.Command, mode string) error {
 		return errors.New("--continue reads this machine's sessions; use --resume with --node")
 	}
 	return validateNodeName(node)
+}
+
+// errFromNodeNeedsDaemon refuses --from-node when no daemon will copy the
+// session.
+var errFromNodeNeedsDaemon = errors.New("--from-node copies the session through the daemon; start one with: tau daemon")
+
+// fromNodeFlags refuses --from-node where it can't apply. --from-node local
+// names this machine.
+func fromNodeFlags(cmd *cli.Command, mode string) error {
+	from := cmd.String("from-node")
+	switch {
+	case from == "":
+		return nil
+	case cmd.Bool("continue"):
+		return errors.New("--from-node applies to --resume <id>, not --continue")
+	case strings.TrimSpace(cmd.String("resume")) == "" || cmd.String("session") != "" || cmd.String("session-id") != "":
+		return errors.New("--from-node applies only with --resume <id>")
+	case mode != "interactive":
+		return errors.New("--from-node applies to the interactive terminal UI")
+	case cmd.Bool("standalone"):
+		return errFromNodeNeedsDaemon
+	case cmd.Bool("unsafe"):
+		return errors.New("a copied session resumes inside the sandbox; drop --unsafe or --from-node")
+	case from == coord.LocalNodeName:
+		return nil
+	}
+	return validateNodeName(from)
 }
 
 func coordinatedStartupAction(cmd *cli.Command, hasPrompt bool) (action, arg string) {
@@ -215,8 +248,25 @@ func listSavedTUISessions(ctx context.Context, c *client.CoordinatedClient, cwd 
 }
 
 // listViewSessions lists the sessions saved for the view's directory. A
-// remote view's sessions are on its node, not on this machine.
+// remote view's sessions are on its node, not on this machine. A
+// coordinator that offers node_sessions lists every machine's, with each
+// session on another machine than node's labeled with it; the machines it
+// couldn't list are reported as a *tui.SessionSourcesError returned with
+// the others' sessions.
 func listViewSessions(ctx context.Context, c *client.CoordinatedClient, node, cwd string) ([]sdk.SessionInfo, error) {
+	if c.CanListAllSessions() {
+		listCtx, cancel := context.WithTimeout(ctx, allSessionsListTimeout)
+		defer cancel()
+		all, err := c.ListAllSessions(listCtx, cwd)
+		if err != nil {
+			return nil, fmt.Errorf("list saved sessions: %w", err)
+		}
+		sessions, notices := viewSessions(all, node)
+		if len(notices) > 0 {
+			return sessions, &tui.SessionSourcesError{Notices: notices}
+		}
+		return sessions, nil
+	}
 	if node == "" {
 		return listSavedTUISessions(ctx, c, cwd)
 	}
@@ -244,12 +294,34 @@ func listNodeSessions(ctx context.Context, c *client.CoordinatedClient, node, cw
 	return summaries, nil
 }
 
+// viewSessions is the history list of a view on node, empty for this
+// machine, from every machine's sessions: a session on the view's machine
+// has no Node. Each machine that couldn't be listed becomes a notice.
+func viewSessions(all client.AllSessions, node string) ([]sdk.SessionInfo, []string) {
+	own := cmp.Or(node, coord.LocalNodeName)
+	sessions := make([]sdk.SessionInfo, 0, len(all.Sessions))
+	for _, s := range all.Sessions {
+		info := sessionInfoFromSummary(s)
+		if info.Node == own {
+			info.Node = ""
+		}
+		sessions = append(sessions, info)
+	}
+	var notices []string
+	for _, source := range all.Sources {
+		if source.Error != nil {
+			notices = append(notices, terminalSafe(source.Node+": "+cmp.Or(source.Error.Message, source.Error.Code)))
+		}
+	}
+	return sessions, notices
+}
+
 // sessionInfoFromSummary has no Filename: the file is on another machine.
 func sessionInfoFromSummary(s coord.SessionSummary) sdk.SessionInfo {
 	info := sdk.SessionInfo{
 		ID: s.ID, Name: s.Name, CWD: s.CWD, Created: s.Created, LastModified: s.LastModified,
 		Model: s.Model, Status: s.Status, MessageCount: s.MessageCount, FirstPrompt: s.FirstPrompt,
-		Pinned: s.Pinned, PinnedAt: s.PinnedAt,
+		Pinned: s.Pinned, PinnedAt: s.PinnedAt, Node: s.Node, ParentNode: s.ParentNode,
 		Tokens: sessionpkg.TokenCounts{Input: s.Tokens.Input, Output: s.Tokens.Output, CachedInput: s.Tokens.CachedInput},
 	}
 	if s.ParentID != "" {
@@ -285,6 +357,71 @@ func resolveNodeSession(sessions []coord.SessionSummary, node, ref string) (stri
 		return matches[0], nil
 	}
 	return "", fmt.Errorf("session prefix %s is ambiguous on %s: %d sessions match", ref, node, len(matches))
+}
+
+// resumeSource splits ref, a picked session key or a typed /resume
+// reference, for a resume placed at place. from is the machine the saved
+// session is on when it isn't place's: coord.LocalNodeName or a node.
+func resumeSource(place startPlacement, ref string) (from, id string, err error) {
+	from, id = tui.SplitSessionKey(ref)
+	if from == "" || from == cmp.Or(place.node, coord.LocalNodeName) {
+		return "", id, nil
+	}
+	if from != coord.LocalNodeName {
+		if err = validateNodeName(from); err != nil {
+			return "", "", err
+		}
+	}
+	return from, id, nil
+}
+
+// resolveResume resolves ref, a /resume reference, for a resume placed at
+// place, and returns the session ID with where to start it. A session saved
+// on another machine than place's is resumed from a copy: the placement's
+// from names that machine.
+func resolveResume(ctx context.Context, c *client.CoordinatedClient, place startPlacement, ref string) (string, startPlacement, error) {
+	from, ref, err := resumeSource(place, ref)
+	if err != nil {
+		return "", place, err
+	}
+	if from == "" {
+		id, project, err := resolveViewSession(ctx, c, place.node, place.dir, ref)
+		if err != nil {
+			return "", place, err
+		}
+		place.dir = project
+		return id, place, nil
+	}
+	id, err := resolveSessionOn(ctx, c, from, place.dir, ref)
+	if err != nil {
+		return "", place, err
+	}
+	place.from = from
+	return id, place, nil
+}
+
+// resolveSessionOn resolves ref among the sessions that from,
+// coord.LocalNodeName or a node, saved for dir. A complete ID is left for
+// the copy to find.
+func resolveSessionOn(ctx context.Context, c *client.CoordinatedClient, from, dir, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if completeSessionID(ref) {
+		return ref, nil
+	}
+	if !c.CanListSessions() {
+		return "", fmt.Errorf("this coordinator can't list the sessions saved on %s", from)
+	}
+	node := from
+	if node == coord.LocalNodeName {
+		node = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, nodeSessionListTimeout)
+	defer cancel()
+	sessions, err := c.ListSessions(ctx, node, dir)
+	if err != nil {
+		return "", fmt.Errorf("list sessions saved on %s: %w", from, err)
+	}
+	return resolveNodeSession(sessions, from, ref)
 }
 
 func completeSessionID(ref string) bool {
@@ -337,6 +474,10 @@ type startPlacement struct {
 	node, dir string
 	// sync pushes dir to node before the start.
 	sync bool
+	// from is where the session a resume continues is saved when that
+	// isn't node: coord.LocalNodeName or another node. The session is
+	// copied to node, and the copy resumed.
+	from string
 }
 
 // placeStart decides where source starts an instance; arg is the directory
@@ -392,14 +533,21 @@ func (e *trustPromptError) Unwrap() error { return e.err }
 type nodeTrustAsker func(ctx context.Context, node, dir string) (tui.ProjectTrustAnswer, error)
 
 // startTUIInstanceOnNode starts the instance place describes, resuming
-// sessionID when set. A node that needs a trust decision gets the answer
-// ask returns, under the same request ID. It writes its progress to w and,
-// once the start succeeds, the lines describing it. A failure returns the
-// lines its notice must keep.
+// sessionID when set, or a copy of it when place.from is set; place.node
+// may then be empty for this machine. A node that needs a trust decision
+// gets the answer ask returns, under the same request ID, and a copy
+// already made is resumed without copying again. It writes its progress to
+// w and, once the start succeeds, the lines describing it. A failure
+// returns the lines its notice must keep.
 func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.CoordinatedClient, place startPlacement, sessionID, launchCWD string, ask nodeTrustAsker) (*coord.Instance, []string, error) {
-	start := client.NodeStart{Node: place.node, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID()}
+	start := client.NodeStart{Node: place.node, SessionNode: place.from, Directory: place.dir, SessionID: sessionID, RequestID: c.NewStartRequestID()}
 	timeout := 20 * time.Second
-	if sessionID == "" {
+	switch {
+	case place.from != "":
+		timeout = nodeSyncTimeout
+		start.NoSync = place.node != "" && !place.sync
+		writeLine(w, "Copying session %s from %s…\n", terminalSafe(shortID(sessionID)), machineName(place.from))
+	case sessionID == "":
 		start.NoSync = !place.sync
 		if place.sync {
 			timeout = nodeSyncTimeout
@@ -417,9 +565,10 @@ func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.Coordina
 		if started.Sync != nil {
 			earlier = nodeCaptureLines(place.node, launchCWD, *started.Sync)
 		}
+		pull := started.Pull
 		answer, askErr := ask(ctx, place.node, place.dir)
 		if askErr != nil {
-			return nil, earlier, &trustPromptError{err: askErr}
+			return nil, keptCopyLines(earlier, place.node, pull), &trustPromptError{err: askErr}
 		}
 		switch answer {
 		case tui.TrustStartUntrusted:
@@ -427,9 +576,15 @@ func startTUIInstanceOnNode(ctx context.Context, w io.Writer, c *client.Coordina
 		case tui.TrustOnNode:
 			start.Trust = coord.TrustYes
 		default:
-			return nil, earlier, &trustDeclinedError{node: place.node}
+			return nil, keptCopyLines(earlier, place.node, pull), &trustDeclinedError{node: place.node}
+		}
+		if pull != nil {
+			start.SessionID, start.SessionNode = pull.Copy, ""
 		}
 		started, err = attempt()
+		if started.Pull == nil {
+			started.Pull = pull
+		}
 	}
 	instance, lines, err := nodeStartOutcome(place.node, launchCWD, started, earlier, err)
 	if err != nil {
@@ -452,15 +607,19 @@ func printStartLines(w io.Writer, lines []string) {
 
 // nodeStartOutcome returns the instance a start on node started and the
 // lines to show, after earlier lines kept from a refused attempt. A failure
-// keeps only what the user must not miss: changes the sync saved aside.
+// keeps only what the user must not miss: changes the sync saved aside, and
+// the copy of a session it made.
 func nodeStartOutcome(node, launchCWD string, started client.NodeStarted, earlier []string, err error) (*coord.Instance, []string, error) {
 	if err != nil {
 		if started.Sync != nil {
 			earlier = append(earlier, nodeCaptureLines(node, launchCWD, *started.Sync)...)
 		}
-		return nil, earlier, err
+		return nil, keptCopyLines(earlier, node, started.Pull), err
 	}
 	lines := earlier
+	if started.Pull != nil {
+		lines = append(lines, sessionPullLine(*started.Pull))
+	}
 	switch {
 	case started.Sync != nil:
 		lines = append(lines, nodeSyncLines(node, launchCWD, *started.Sync)...)
@@ -468,6 +627,38 @@ func nodeStartOutcome(node, launchCWD string, started client.NodeStarted, earlie
 		lines = append(lines, fmt.Sprintf("Joined the working copy an instance on %s already uses; nothing was synced.", node))
 	}
 	return started.Instance, lines, nil
+}
+
+// sessionPullLine describes the copy a start resumed.
+func sessionPullLine(pull coord.SessionPull) string {
+	line := fmt.Sprintf("Copied session %s from %s as %s", terminalSafe(shortID(pull.Session)), machineName(pull.From), terminalSafe(shortID(pull.Copy)))
+	if pull.Running {
+		line += " (it was running there; copied up to its last complete entry)"
+	}
+	return line
+}
+
+// keptCopyLines adds to lines, for a start on node that failed after it
+// copied a session, how to resume the copy. pull is nil when nothing was
+// copied.
+func keptCopyLines(lines []string, node string, pull *coord.SessionPull) []string {
+	if pull == nil {
+		return lines
+	}
+	hint := "tau --resume " + shellWord(pull.Copy)
+	if node != "" {
+		hint += " --node " + shellWord(node)
+	}
+	return append(lines, sessionPullLine(*pull)+". Resume the copy with: "+terminalSafe(hint))
+}
+
+// machineName names a machine the coordinator calls name: this machine for
+// coord.LocalNodeName, otherwise the node.
+func machineName(name string) string {
+	if name == coord.LocalNodeName {
+		return "this machine"
+	}
+	return terminalSafe(name)
 }
 
 // nodeSyncLines describes the push that preceded a start on node: a line per
@@ -630,6 +821,10 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	if startNode != "" && !c.CanStartOnNodes() {
 		return cli.Exit("this daemon can't start instances on other nodes; restart it on the current build", ExitUserError)
 	}
+	fromNode := cmd.String("from-node")
+	if fromNode != "" && !c.CanListAllSessions() {
+		return cli.Exit("this daemon can't continue a session saved on another machine; restart it on the current build", ExitUserError)
+	}
 	if flags, _ := ctx.Value(pluginCLIFlagsKey{}).(map[string]map[string]string); len(flags) != 0 {
 		return cli.Exit("plugin CLI options apply to standalone Tau; use --standalone to apply them", ExitUserError)
 	}
@@ -648,6 +843,9 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 	var current, notice string
 	drafts := make(map[string]string)
 	action, arg := coordinatedStartupAction(cmd, len(prompts) > 0)
+	if fromNode != "" && action == "resume" {
+		arg = tui.SessionKey(sdk.SessionInfo{ID: arg, Node: fromNode})
+	}
 	var prompt string
 	var cliPrompt bool
 	if len(prompts) > 0 {
@@ -768,12 +966,16 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 				}
 			} else {
 				sessions, listErr := listViewSessions(ctx, c, sessionListNode(view()), viewCWD)
+				var unlisted []string
+				if sources, ok := errors.AsType[*tui.SessionSourcesError](listErr); ok {
+					unlisted, listErr = sources.Notices, nil
+				}
 				if listErr != nil {
 					notice = listErr.Error()
 				} else if len(sessions) == 0 {
-					notice = "No saved sessions in this directory."
+					notice = strings.Join(append([]string{"No saved sessions in this directory."}, unlisted...), " · ")
 				} else {
-					id, err = tui.SelectSession(ctx, sessions)
+					id, err = tui.SelectSession(ctx, sessions, unlisted)
 					if err != nil {
 						return err
 					}
@@ -803,7 +1005,8 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 			}
 			place := placeStart(source, view(), newArg)
 			if action == "resume" {
-				savedID, project, saveErr := resolveViewSession(ctx, c, place.node, place.dir, arg)
+				var saveErr error
+				id, place, saveErr = resolveResume(ctx, c, place, arg)
 				if saveErr != nil {
 					notice = "Resume: " + saveErr.Error()
 					if cliPrompt {
@@ -814,14 +1017,17 @@ func runCoordinatedInteractive(ctx context.Context, cmd *cli.Command, c *client.
 					prompt, cliPrompt, action = "", false, ""
 					continue
 				}
-				id, place.dir = savedID, project
+				if place.from != "" {
+					place.sync = place.node != "" && !noSync
+				}
 			}
 			var instance *coord.Instance
 			var startErr error
 			var lines []string
-			if place.node != "" {
+			if place.node != "" || place.from != "" {
 				instance, lines, startErr = startTUIInstanceOnNode(ctx, os.Stderr, c, place, id, cwd, tui.ConfirmNodeProjectTrust)
 				if promptErr, ok := errors.AsType[*trustPromptError](startErr); ok {
+					printStartLines(os.Stderr, lines)
 					return promptErr.err
 				}
 			} else {

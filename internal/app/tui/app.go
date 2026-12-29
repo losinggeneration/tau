@@ -3675,7 +3675,7 @@ func (a *App) sessionSelectorItems(filter string) []tauui.SelectorItem {
 		return nil
 	}
 	if !a.sessionSelectorCacheValid {
-		sessions, err := a.sessionLister(a.ctxOrBackground())
+		sessions, err := a.listSessions("resume: ")
 		if err != nil {
 			if a.conv != nil {
 				a.conv.AddError("resume: list sessions: " + err.Error())
@@ -3709,10 +3709,28 @@ func (a *App) sessionSelectorItems(filter string) []tauui.SelectorItem {
 		items = append(items, tauui.SelectorItem{
 			Name:        sessionInfoDisplayPrompt(sess),
 			Description: sessionInfoDisplayMeta(sess),
-			Value:       sess.ID,
+			Value:       SessionKey(sess),
 		})
 	}
 	return items
+}
+
+// listSessions returns the saved sessions from the session lister. The
+// machines it couldn't list are reported in the chat, each line prefixed
+// with label, and the other machines' sessions are returned.
+func (a *App) listSessions(label string) ([]sdk.SessionInfo, error) {
+	sessions, err := a.sessionLister(a.ctxOrBackground())
+	sources, ok := errors.AsType[*SessionSourcesError](err)
+	if !ok {
+		return sessions, err
+	}
+	if a.conv != nil {
+		for _, notice := range sources.Notices {
+			a.conv.AddSystem(label + sanitizeStatus(notice))
+		}
+		a.refreshChat()
+	}
+	return sessions, nil
 }
 
 func (a *App) clearSessionSelectorCache() {
@@ -3727,7 +3745,7 @@ func sessionInfoMatches(info sdk.SessionInfo, lowerFilter string) bool {
 	if lowerFilter == "" {
 		return true
 	}
-	for _, value := range []string{info.ID, info.Name, info.CWD, info.Filename, info.Created, info.LastModified, info.FirstPrompt, info.Model, info.Status} {
+	for _, value := range []string{info.ID, info.Name, info.CWD, info.Filename, info.Created, info.LastModified, info.FirstPrompt, info.Model, info.Status, info.Node, info.ParentNode} {
 		if strings.Contains(strings.ToLower(value), lowerFilter) {
 			return true
 		}

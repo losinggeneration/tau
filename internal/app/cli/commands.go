@@ -920,6 +920,9 @@ func runRoot(ctx context.Context, cmd *cli.Command) error {
 			if cmd.String("node") != "" {
 				return cli.Exit(errNodeNeedsDaemon.Error(), ExitUserError)
 			}
+			if cmd.String("from-node") != "" {
+				return cli.Exit(errFromNodeNeedsDaemon.Error(), ExitUserError)
+			}
 		}
 		// A coordinated client runs its agent in a sandboxed worker; a
 		// standalone TUI runs it in this process.

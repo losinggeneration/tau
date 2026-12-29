@@ -556,7 +556,9 @@ func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
 		return h
 	}
 	first := create(session.NewHeader(project, nil, nil, "first"))
-	second := create(session.NewHeader(project, &first.ID, nil, "second"))
+	copied := session.NewHeader(project, &first.ID, nil, "second")
+	copied.ParentNode = "n64"
+	second := create(copied)
 	create(session.NewHeader(other, nil, nil, "elsewhere"))
 	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
 		return daemonSessionDirectory(ctx, cfg, cwd)
@@ -571,7 +573,7 @@ func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
 	}
 	for _, want := range []coord.SessionSummary{
 		{ID: first.ID, Name: "first", CWD: project, Created: first.Timestamp, LastModified: first.Timestamp, Status: "waiting"},
-		{ID: second.ID, Name: "second", CWD: project, Created: second.Timestamp, LastModified: second.Timestamp, Status: "waiting", ParentID: first.ID},
+		{ID: second.ID, Name: "second", CWD: project, Created: second.Timestamp, LastModified: second.Timestamp, Status: "waiting", ParentID: first.ID, ParentNode: "n64"},
 	} {
 		require.Equal(t, want, byID[want.ID])
 	}

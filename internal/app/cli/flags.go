@@ -74,6 +74,10 @@ var ConversationFlags = []cli.Flag{
 		Name:  "no-sync",
 		Usage: "With --node, use the node's directory as it is",
 	},
+	&cli.StringFlag{
+		Name:  "from-node",
+		Usage: "With --resume, continue a copy of the session saved on this node (local: this machine)",
+	},
 	// Session flags
 	&cli.StringFlag{
 		Name:    "session",

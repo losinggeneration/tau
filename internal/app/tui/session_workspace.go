@@ -48,7 +48,7 @@ func cmdSessionWorkspace(app *App, _ string) {
 		app.refreshChat()
 		return
 	}
-	sessions, err := app.sessionLister(app.ctxOrBackground())
+	sessions, err := app.listSessions("session: ")
 	if err != nil {
 		app.conv.AddError("session: " + err.Error())
 		app.refreshChat()

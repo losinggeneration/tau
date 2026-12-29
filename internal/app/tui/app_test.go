@@ -35,6 +35,21 @@ func convText(a *App) string {
 	return b.String()
 }
 
+func TestSessionSelectorItemsKeepSessionsOfMachinesThatAnswered(t *testing.T) {
+	a := newTestApp(t)
+	a.sessionLister = func(context.Context) ([]sdk.SessionInfo, error) {
+		return []sdk.SessionInfo{{ID: "s-1", Name: "here", Created: "2026-01-01T00:00:00Z"}},
+			&SessionSourcesError{Notices: []string{"n64: n64 isn't connected\x1b[2J"}}
+	}
+
+	items := a.sessionSelectorItems("")
+	require.Len(t, items, 1)
+	assert.Equal(t, "s-1", items[0].Value)
+	text := convText(a)
+	assert.Contains(t, text, "resume: n64: n64 isn't connected")
+	assert.NotContains(t, text, "\x1b")
+}
+
 // thinkingApp returns an app whose footer already reports a reasoning-capable
 // model at the given level, which is the state the thinking actions read.
 func thinkingApp(t *testing.T, level string) (*App, *fakeSession) {

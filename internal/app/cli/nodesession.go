@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -47,13 +48,72 @@ func daemonSessionStorage(cfgDir string) func(ctx context.Context, cwd string) (
 	}
 }
 
+// daemonSessionCopy copies saved sessions for the daemon's coordinator.
+type daemonSessionCopy struct {
+	// storage returns this machine's session store for a project.
+	storage func(ctx context.Context, cwd string) (*sessionpkg.Storage, error)
+	// dial opens a connection to a node's `tau node session --stdio`.
+	dial func(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error)
+	// hostname names this machine in the copies it makes of its sessions.
+	hostname func() (string, error)
+	// nodeDir returns where a project of this machine lives on a node.
+	nodeDir func(peer coord.Peer, dir string) string
+}
+
+// copySession satisfies coord.SessionCopyFunc. Each node end uses the
+// node's directory for the project. A source without the session is
+// refused as not_found; any other failure is returned as it is.
+func (d daemonSessionCopy) copySession(ctx context.Context, req coord.SessionCopy) (coord.SessionCopied, error) {
+	source := d.machineName(req.From)
+	imported, err := copySavedSession(ctx, sessionCopyRequest{
+		From: req.From, To: req.To, SessionID: req.SessionID,
+		FromCWD: d.endDir(req.From, req.CWD), ToCWD: d.endDir(req.To, req.CWD),
+		ParentNode: source, Storage: d.storage, Dial: d.dial,
+	})
+	if errors.Is(err, sessionpkg.ErrSessionNotFound) {
+		return coord.SessionCopied{}, &coord.Error{
+			Code:    coord.CodeNotFound,
+			Message: fmt.Sprintf("session %s isn't saved on %s for this project", req.SessionID, cmp.Or(source, coord.LocalNodeName)),
+		}
+	}
+	if err != nil {
+		return coord.SessionCopied{}, err
+	}
+	return coord.SessionCopied{Session: imported.ID, Bytes: imported.Bytes}, nil
+}
+
+// machineName is the name of the machine peer, or this machine's host name
+// for nil; empty when the host name is unknown.
+func (d daemonSessionCopy) machineName(peer *coord.Peer) string {
+	if peer != nil {
+		return peer.Name
+	}
+	host, err := d.hostname()
+	if err != nil {
+		slog.Debug("session copy: host name", "error", err)
+		return ""
+	}
+	return host
+}
+
+// endDir is where the project at cwd lives on the end peer of a copy, nil
+// for this machine.
+func (d daemonSessionCopy) endDir(peer *coord.Peer, cwd string) string {
+	if peer == nil {
+		return cwd
+	}
+	return d.nodeDir(*peer, cwd)
+}
+
 // sessionCopyRequest asks copySavedSession for a copy of a saved session.
 type sessionCopyRequest struct {
 	// From and To are the nodes the session is copied from and to; nil
 	// means this machine.
-	From, To *coord.Peer
-	// SessionID is the saved session's ID and CWD its project.
-	SessionID, CWD string
+	From, To  *coord.Peer
+	SessionID string
+	// FromCWD is the session's project directory on the source and ToCWD
+	// the copy's on the target.
+	FromCWD, ToCWD string
 	// ParentNode is what the copy records as the machine it came from.
 	ParentNode string
 	// Storage returns this machine's session store for a project.
@@ -86,7 +146,7 @@ func copySavedSession(ctx context.Context, req sessionCopyRequest) (sessionpkg.I
 }
 
 func copyToNode(ctx context.Context, cancel context.CancelFunc, req sessionCopyRequest) (_ sessionpkg.Imported, err error) {
-	storage, err := req.Storage(ctx, req.CWD)
+	storage, err := req.Storage(ctx, req.FromCWD)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("open this machine's session store: %w", err)
 	}
@@ -99,13 +159,13 @@ func copyToNode(ctx context.Context, cancel context.CancelFunc, req sessionCopyR
 	archive, export := io.Pipe()
 	exported := make(chan error, 1)
 	go func() {
-		_, err := storage.ExportArchive(ctx, req.SessionID, req.CWD, export)
+		_, err := storage.ExportArchive(ctx, req.SessionID, req.FromCWD, export)
 		if err != nil {
 			cancel()
 		}
 		exported <- errors.Join(err, export.CloseWithError(err))
 	}()
-	imported, writeErr := nodesession.Write(ctx, conn, req.CWD, req.ParentNode, archive)
+	imported, writeErr := nodesession.Write(ctx, conn, req.ToCWD, req.ParentNode, archive)
 	// Write may return before it has read the whole archive.
 	writeErr = errors.Join(writeErr, archive.CloseWithError(errCopyStopped))
 	if exportErr := <-exported; exportErr != nil && !errors.Is(exportErr, errCopyStopped) {
@@ -118,7 +178,7 @@ func copyToNode(ctx context.Context, cancel context.CancelFunc, req sessionCopyR
 }
 
 func copyFromNode(ctx context.Context, req sessionCopyRequest) (_ sessionpkg.Imported, err error) {
-	storage, err := req.Storage(ctx, req.CWD)
+	storage, err := req.Storage(ctx, req.ToCWD)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("open this machine's session store: %w", err)
 	}
@@ -128,11 +188,11 @@ func copyFromNode(ctx context.Context, req sessionCopyRequest) (_ sessionpkg.Imp
 	}
 	defer func() { err = errors.Join(err, conn.Close()) }()
 
-	archive, err := nodesession.Read(ctx, conn, req.SessionID, req.CWD)
+	archive, err := nodesession.Read(ctx, conn, req.SessionID, req.FromCWD)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("copy session %s from %s: %w", req.SessionID, req.From.Name, err)
 	}
-	imported, err := storage.ImportArchive(ctx, req.CWD, req.ParentNode, archive)
+	imported, err := storage.ImportArchive(ctx, req.ToCWD, req.ParentNode, archive)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("copy session %s from %s: %w", req.SessionID, req.From.Name, err)
 	}
@@ -145,7 +205,7 @@ func copyBetweenNodes(ctx context.Context, req sessionCopyRequest) (_ sessionpkg
 		return sessionpkg.Imported{}, err
 	}
 	defer func() { err = errors.Join(err, src.Close()) }()
-	archive, err := nodesession.Read(ctx, src, req.SessionID, req.CWD)
+	archive, err := nodesession.Read(ctx, src, req.SessionID, req.FromCWD)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("copy session %s from %s: %w", req.SessionID, req.From.Name, err)
 	}
@@ -155,7 +215,7 @@ func copyBetweenNodes(ctx context.Context, req sessionCopyRequest) (_ sessionpkg
 		return sessionpkg.Imported{}, err
 	}
 	defer func() { err = errors.Join(err, dst.Close()) }()
-	imported, err := nodesession.Write(ctx, dst, req.CWD, req.ParentNode, archive)
+	imported, err := nodesession.Write(ctx, dst, req.ToCWD, req.ParentNode, archive)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("copy session %s from %s to %s: %w", req.SessionID, req.From.Name, req.To.Name, err)
 	}

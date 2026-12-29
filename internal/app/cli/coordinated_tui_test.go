@@ -369,18 +369,87 @@ func TestSessionInfoFromSummary(t *testing.T) {
 	summary := coord.SessionSummary{
 		ID: "s-1", Name: "API work", CWD: "/srv/api", Created: "2026-01-02T03:04:05Z", LastModified: "2026-01-03T03:04:05Z",
 		Model: "anthropic/claude", Status: "idle", MessageCount: 4, FirstPrompt: "Fix auth", Pinned: true, PinnedAt: "2026-01-04T00:00:00Z",
-		Tokens: coord.SessionTokens{Input: 10, Output: 20, CachedInput: 30}, ParentID: "s-0",
+		Tokens: coord.SessionTokens{Input: 10, Output: 20, CachedInput: 30}, ParentID: "s-0", Node: "n64", ParentNode: "laptop",
 	}
 	info := sessionInfoFromSummary(summary)
 	require.Equal(t, sdk.SessionInfo{
 		ID: "s-1", Name: "API work", CWD: "/srv/api", Created: "2026-01-02T03:04:05Z", LastModified: "2026-01-03T03:04:05Z",
 		Model: "anthropic/claude", Status: "idle", MessageCount: 4, FirstPrompt: "Fix auth", Pinned: true, PinnedAt: "2026-01-04T00:00:00Z",
-		Tokens: sessionpkg.TokenCounts{Input: 10, Output: 20, CachedInput: 30}, ParentID: new("s-0"),
+		Tokens: sessionpkg.TokenCounts{Input: 10, Output: 20, CachedInput: 30}, ParentID: new("s-0"), Node: "n64", ParentNode: "laptop",
 	}, info)
 	require.Empty(t, info.Filename, "the session file is on another machine")
 
 	summary.ParentID = ""
 	require.Nil(t, sessionInfoFromSummary(summary).ParentID)
+}
+
+func TestViewSessionsLabelsOtherMachines(t *testing.T) {
+	all := client.AllSessions{
+		Sessions: []coord.SessionSummary{
+			{ID: "a", Node: coord.LocalNodeName},
+			{ID: "b", Node: "n64", ParentNode: "laptop"},
+			{ID: "c", Node: "build"},
+		},
+		Sources: []coord.SessionSource{
+			{Node: coord.LocalNodeName},
+			{Node: "build"},
+			{Node: "n64"},
+			{Node: "web", Error: &coord.Error{Code: coord.CodeUnavailable, Message: "web isn't connected\x1b[2J"}},
+			{Node: "old", Error: &coord.Error{Code: coord.CodeUnavailable}},
+		},
+	}
+	nodes := func(sessions []sdk.SessionInfo) []string {
+		var out []string
+		for _, s := range sessions {
+			out = append(out, s.ID+"@"+s.Node)
+		}
+		return out
+	}
+
+	sessions, notices := viewSessions(all, "")
+	require.Equal(t, []string{"a@", "b@n64", "c@build"}, nodes(sessions), "a local view labels only the nodes' sessions")
+	require.Equal(t, "laptop", sessions[1].ParentNode)
+	require.Equal(t, []string{"web: web isn't connected?[2J", "old: " + coord.CodeUnavailable}, notices)
+
+	sessions, _ = viewSessions(all, "n64")
+	require.Equal(t, []string{"a@local", "b@", "c@build"}, nodes(sessions), "a node's view labels this machine's sessions")
+
+	all.Sources = all.Sources[:3]
+	_, notices = viewSessions(all, "")
+	require.Empty(t, notices)
+}
+
+func TestResumeSource(t *testing.T) {
+	const id = "0190a1b2-0000-7000-8000-00000000000a"
+	local, onNode := startPlacement{dir: "/a"}, startPlacement{node: "n64", dir: "/a"}
+	for _, tc := range []struct {
+		name  string
+		place startPlacement
+		ref   string
+		from  string
+		err   string
+	}{
+		{name: "plain ID", place: local, ref: id},
+		{name: "plain prefix on a node", place: onNode, ref: "0190a1"},
+		{name: "another node", place: local, ref: "n64:" + id, from: "n64"},
+		{name: "between nodes", place: onNode, ref: "build:" + id, from: "build"},
+		{name: "this machine from a node", place: onNode, ref: "local:" + id, from: coord.LocalNodeName},
+		{name: "this machine from this machine", place: local, ref: "local:" + id},
+		{name: "the node from itself", place: onNode, ref: "n64:" + id},
+		{name: "invalid node name", place: local, ref: "N 64:" + id, err: "node name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			from, ref, err := resumeSource(tc.place, tc.ref)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.from, from)
+			_, want := tui.SplitSessionKey(tc.ref)
+			require.Equal(t, want, ref)
+		})
+	}
 }
 
 func TestResolveNodeSession(t *testing.T) {
@@ -531,6 +600,17 @@ func TestNodeStartFlags(t *testing.T) {
 		{name: "unsafe", args: []string{"--node", "n64", "--unsafe"}, mode: "interactive", want: "a node never starts an instance outside its sandbox; drop --unsafe or --node"},
 		{name: "continue", args: []string{"--node", "n64", "--continue"}, mode: "interactive", want: "--continue reads this machine's sessions; use --resume with --node"},
 		{name: "invalid node name", args: []string{"--node", "N 64"}, mode: "interactive", want: "node name"},
+		{name: "from a node", args: []string{"--resume", "s-1", "--from-node", "n64"}, mode: "interactive"},
+		{name: "from this machine", args: []string{"--resume", "s-1", "--from-node", "local"}, mode: "interactive"},
+		{name: "from a node to a node", args: []string{"--node", "build", "--resume", "s-1", "--from-node", "n64"}, mode: "interactive"},
+		{name: "from a node without resume", args: []string{"--from-node", "n64"}, mode: "interactive", want: "--from-node applies only with --resume <id>"},
+		{name: "from a node with session", args: []string{"--session", "s-1", "--from-node", "n64"}, mode: "interactive", want: "--from-node applies only with --resume <id>"},
+		{name: "from a node with continue", args: []string{"--continue", "--from-node", "n64"}, mode: "interactive", want: "--from-node applies to --resume <id>, not --continue"},
+		{name: "from a node with continue and node", args: []string{"--node", "build", "--continue", "--resume", "s-1", "--from-node", "n64"}, mode: "interactive", want: "not --continue"},
+		{name: "from a node in print mode", args: []string{"--resume", "s-1", "--from-node", "n64"}, mode: "text", want: "--from-node applies to the interactive terminal UI"},
+		{name: "from a node standalone", args: []string{"--resume", "s-1", "--from-node", "n64", "--standalone"}, mode: "interactive", want: errFromNodeNeedsDaemon.Error()},
+		{name: "from a node unsafe", args: []string{"--resume", "s-1", "--from-node", "n64", "--unsafe"}, mode: "interactive", want: "drop --unsafe or --from-node"},
+		{name: "from an invalid node name", args: []string{"--resume", "s-1", "--from-node", "N 64"}, mode: "interactive", want: "node name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := newRootCommand()
@@ -937,6 +1017,169 @@ func TestStartTUIInstanceOnNodeTrustAnswers(t *testing.T) {
 			require.Equal(t, coord.TypeListInstances, next().Type, "no further start frame")
 		})
 	}
+}
+
+func TestStartTUIInstanceOnNodeContinuesCopy(t *testing.T) {
+	const (
+		dir       = "/home/me/app"
+		sessionID = "0190a1b2-0000-7000-8000-00000000000a"
+		copyID    = "0190c3d4-0000-7000-8000-00000000000b"
+	)
+	operations := []string{coord.OperationSavedSessionLaunch, coord.OperationInstanceNodes, coord.OperationNodeStart, coord.OperationNodeSessions, coord.TypeListSessions}
+	pulled := func(f coord.Frame) *coord.SessionPull {
+		return &coord.SessionPull{From: f.SessionNode, Session: f.SessionID, Copy: copyID, Bytes: 512}
+	}
+	// startCopy resumes the copy it reports, running reports the source's
+	// instance as live.
+	startCopy := func(running bool) restartStartReply {
+		return func(f coord.Frame) coord.Frame {
+			reply := startReplacement(f)
+			reply.Instance.SessionID = copyID
+			reply.Pull = pulled(f)
+			reply.Pull.Running = running
+			return reply
+		}
+	}
+	// trustAfterCopy refuses the copy's resume until it has a trust answer.
+	trustAfterCopy := func(f coord.Frame) coord.Frame {
+		if f.Trust == "" {
+			reply := startRefusal(f, coord.CodeTrustRequired)
+			reply.Pull = pulled(f)
+			return reply
+		}
+		return startReplacement(f)
+	}
+	failAfterCopy := func(f coord.Frame) coord.Frame {
+		reply := startRefusal(f, coord.CodeLaunchFailed)
+		reply.Pull = pulled(f)
+		return reply
+	}
+	copied := "Copied session 0190a1b2 from build as 0190c3d4"
+	joined := "Joined the working copy an instance on n64 already uses; nothing was synced.\n"
+
+	for _, tc := range []struct {
+		name  string
+		place startPlacement
+		reply restartStartReply
+		// noSync is the first start frame's no_sync.
+		noSync bool
+		// retry is the trust the second start frame sends; empty when only
+		// one start frame may be sent.
+		retry string
+		out   string
+		// kept is the line a failure keeps; empty requires an instance.
+		kept string
+	}{
+		{
+			name: "to a node", place: startPlacement{node: "n64", dir: dir, sync: true, from: "build"}, reply: startCopy(false),
+			out: "Copying session 0190a1b2 from build…\n" + copied + "\n" + joined,
+		},
+		{
+			name: "to a node without sync", place: startPlacement{node: "n64", dir: dir, from: "build"}, reply: startCopy(false), noSync: true,
+			out: "Copying session 0190a1b2 from build…\n" + copied + "\n",
+		},
+		{
+			name: "to this machine while it ran", place: startPlacement{dir: dir, from: "build"}, reply: startCopy(true),
+			out: "Copying session 0190a1b2 from build…\n" + copied + " (it was running there; copied up to its last complete entry)\n",
+		},
+		{
+			name: "trust retry resumes the copy", place: startPlacement{node: "n64", dir: dir, sync: true, from: "build"}, reply: trustAfterCopy,
+			retry: coord.TrustNo, out: "Copying session 0190a1b2 from build…\n" + copied + "\n",
+		},
+		{
+			name: "failure keeps the copy", place: startPlacement{node: "n64", dir: dir, sync: true, from: "build"}, reply: failAfterCopy,
+			out:  "Copying session 0190a1b2 from build…\n",
+			kept: copied + ". Resume the copy with: tau --resume " + copyID + " --node n64",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, frames := serveRestartCoordinator(t, operations, tc.reply)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			c, err := client.NewCoordinatedClient(ctx, path)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			next := func() coord.Frame {
+				t.Helper()
+				select {
+				case f := <-frames:
+					return f
+				case <-time.After(time.Second):
+					t.Fatal("fake coordinator received no further request")
+					return coord.Frame{}
+				}
+			}
+			ask := func(context.Context, string, string) (tui.ProjectTrustAnswer, error) {
+				return tui.TrustStartUntrusted, nil
+			}
+
+			var out strings.Builder
+			instance, kept, startErr := startTUIInstanceOnNode(ctx, &out, c, tc.place, sessionID, dir, ask)
+
+			require.Equal(t, tc.out, out.String())
+			if tc.kept == "" {
+				require.NoError(t, startErr)
+				require.Equal(t, "replacement", instance.ID)
+				require.Empty(t, kept)
+			} else {
+				require.Error(t, startErr)
+				require.Equal(t, []string{tc.kept}, kept)
+			}
+
+			// The listing's round trip orders it after anything the start sent.
+			_, err = c.ListInstances(ctx)
+			require.NoError(t, err)
+			first := next()
+			require.Equal(t, coord.TypeStartInstance, first.Type)
+			require.Equal(t, tc.place.node, first.Node)
+			require.Equal(t, "build", first.SessionNode)
+			require.Equal(t, sessionID, first.SessionID)
+			require.Equal(t, dir, first.CWD)
+			require.Equal(t, tc.noSync, first.NoSync)
+			require.Empty(t, first.Trust)
+			require.NotEmpty(t, first.RequestID)
+			if tc.retry != "" {
+				second := next()
+				require.Equal(t, coord.TypeStartInstance, second.Type)
+				require.Equal(t, copyID, second.SessionID, "the retry resumes the copy")
+				require.Empty(t, second.SessionNode, "the retry copies nothing again")
+				require.Equal(t, tc.retry, second.Trust)
+				require.Equal(t, first.RequestID, second.RequestID)
+				require.Equal(t, "n64", second.Node)
+			}
+			require.Equal(t, coord.TypeListInstances, next().Type, "no further start frame")
+		})
+	}
+}
+
+func TestResolveResumeOfAnotherMachine(t *testing.T) {
+	const id = "0190a1b2-0000-7000-8000-00000000000a"
+	path, frames := serveRestartCoordinator(t, []string{coord.OperationInstanceNodes, coord.OperationNodeSessions, coord.TypeListSessions}, startReplacement)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	c, err := client.NewCoordinatedClient(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	view := startPlacement{node: "n64", dir: "/srv/app"}
+	got, place, err := resolveResume(ctx, c, view, "build:"+id)
+	require.NoError(t, err)
+	require.Equal(t, id, got)
+	require.Equal(t, startPlacement{node: "n64", dir: "/srv/app", from: "build"}, place)
+
+	// A complete ID on another machine is left for the copy to find; a
+	// prefix there is looked up in that machine's list.
+	_, _, err = resolveResume(ctx, c, startPlacement{dir: "/srv/app"}, "n64:0190")
+	require.ErrorContains(t, err, "no saved session 0190 on n64 for this directory")
+	list := <-frames
+	require.Equal(t, coord.TypeListSessions, list.Type)
+	require.Equal(t, "n64", list.Node)
+	require.Equal(t, "/srv/app", list.CWD)
+
+	got, place, err = resolveResume(ctx, c, view, "n64:"+id)
+	require.NoError(t, err)
+	require.Equal(t, id, got)
+	require.Equal(t, view, place, "the view's own machine resumes without a copy")
 }
 
 func TestRestartTUIInstancePreservesUntouchedSession(t *testing.T) {

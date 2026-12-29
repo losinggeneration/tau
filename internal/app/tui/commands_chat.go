@@ -150,7 +150,7 @@ func cmdTree(app *App, _ string) {
 		app.refreshChat()
 		return
 	}
-	sessions, err := app.sessionLister(app.ctxOrBackground())
+	sessions, err := app.listSessions("tree: ")
 	if err != nil {
 		app.conv.AddError("tree: " + err.Error())
 		app.refreshChat()

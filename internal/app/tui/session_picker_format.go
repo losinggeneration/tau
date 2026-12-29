@@ -5,10 +5,49 @@ import (
 	"strings"
 	"time"
 
+	"github.com/losinggeneration/tau/rpc/coord"
 	"github.com/losinggeneration/tau/sdk"
 )
 
+// SessionKey names info in a history picker: its ID, or
+// "<machine>:<ID>" for a session saved on another machine than the one
+// the list is for, since two machines can hold the same ID.
+func SessionKey(info sdk.SessionInfo) string {
+	if info.Node == "" {
+		return info.ID
+	}
+	return info.Node + ":" + info.ID
+}
+
+// SplitSessionKey returns the machine a SessionKey or a typed /resume
+// reference names, empty for the list's own, and the session ID or prefix.
+// Neither node names nor session IDs contain a colon.
+func SplitSessionKey(key string) (node, ref string) {
+	node, ref, found := strings.Cut(key, ":")
+	if !found {
+		return "", key
+	}
+	return node, ref
+}
+
+// sessionMachineLabel names node, the machine a listed session is saved on
+// when it isn't the list's own.
+func sessionMachineLabel(node string) string {
+	if node == coord.LocalNodeName {
+		return "this machine"
+	}
+	return sanitizeStatus(node)
+}
+
 func sessionInfoDisplayPrompt(info sdk.SessionInfo) string {
+	title := sessionInfoTitle(info)
+	if info.Node == "" {
+		return title
+	}
+	return sessionMachineLabel(info.Node) + " · " + title
+}
+
+func sessionInfoTitle(info sdk.SessionInfo) string {
 	if prompt := strings.TrimSpace(info.FirstPrompt); prompt != "" {
 		return strings.Join(strings.Fields(prompt), " ")
 	}
@@ -30,6 +69,9 @@ func sessionInfoDisplayMeta(info sdk.SessionInfo) string {
 	}
 	if cwd := strings.TrimSpace(info.CWD); cwd != "" {
 		parts = append(parts, cwd)
+	}
+	if from := sanitizeStatus(info.ParentNode); from != "" {
+		parts = append(parts, "copied from "+from)
 	}
 	return strings.Join(parts, " ")
 }

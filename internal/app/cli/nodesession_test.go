@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -158,7 +159,7 @@ func TestCopySavedSession(t *testing.T) {
 			nodes := newSessionNodes(t, stores)
 
 			imported, err := copySavedSession(t.Context(), sessionCopyRequest{
-				From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject, ParentNode: "laptop",
+				From: tc.from, To: tc.to, SessionID: header.ID, FromCWD: copyProject, ToCWD: copyProject, ParentNode: "laptop",
 				Storage: localStore(local), Dial: nodes.dial,
 			})
 			require.NoError(t, err)
@@ -168,12 +169,138 @@ func TestCopySavedSession(t *testing.T) {
 	}
 }
 
+func TestCopySavedSessionMapsDirectories(t *testing.T) {
+	const elsewhere = "/srv/checkouts/app"
+	for _, tc := range []struct {
+		name     string
+		from, to *coord.Peer
+	}{
+		{name: "to a node", to: &coord.Peer{Name: "build"}},
+		{name: "from a node", from: &coord.Peer{Name: "build"}},
+		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t), "web": newCopyStorage(t)}
+			local := newCopyStorage(t)
+			source, target := local, local
+			if tc.from != nil {
+				source = stores[tc.from.Name]
+			}
+			if tc.to != nil {
+				target = stores[tc.to.Name]
+			}
+			header := saveCopySession(t, source, 1)
+			nodes := newSessionNodes(t, stores)
+
+			imported, err := copySavedSession(t.Context(), sessionCopyRequest{
+				From: tc.from, To: tc.to, SessionID: header.ID, FromCWD: copyProject, ToCWD: elsewhere, ParentNode: "laptop",
+				Storage: localStore(local), Dial: nodes.dial,
+			})
+			require.NoError(t, err)
+			nodes.served.Wait()
+			list, err := target.ListCWD(elsewhere)
+			require.NoError(t, err)
+			require.Len(t, list, 1)
+			assert.Equal(t, imported.ID, list[0].ID)
+			assert.Equal(t, elsewhere, list[0].CWD)
+		})
+	}
+}
+
+func laptopHost() (string, error) { return "laptop", nil }
+
+// nodeSubdir places this machine's projects under /nodes/<name> on a node.
+func nodeSubdir(peer coord.Peer, dir string) string { return "/nodes/" + peer.Name + dir }
+
+func TestDaemonSessionCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		from, to             *coord.Peer
+		sourceDir, targetDir string
+		parent               string
+	}{
+		{name: "to a node", to: &coord.Peer{Name: "build"}, sourceDir: copyProject, targetDir: "/nodes/build/work/app", parent: "laptop"},
+		{name: "from a node", from: &coord.Peer{Name: "build"}, sourceDir: "/nodes/build/work/app", targetDir: copyProject, parent: "build"},
+		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}, sourceDir: "/nodes/build/work/app", targetDir: "/nodes/web/work/app", parent: "build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t), "web": newCopyStorage(t)}
+			local := newCopyStorage(t)
+			source, target := local, local
+			if tc.from != nil {
+				source = stores[tc.from.Name]
+			}
+			if tc.to != nil {
+				target = stores[tc.to.Name]
+			}
+			header := sessionpkg.NewHeader(tc.sourceDir, nil, nil, "fixer")
+			w, err := source.Create(header)
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			nodes := newSessionNodes(t, stores)
+			copier := daemonSessionCopy{storage: localStore(local), dial: nodes.dial, hostname: laptopHost, nodeDir: nodeSubdir}
+
+			copied, err := copier.copySession(t.Context(), coord.SessionCopy{From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject})
+			require.NoError(t, err)
+			nodes.served.Wait()
+			assert.Positive(t, copied.Bytes)
+			list, err := target.ListCWD(tc.targetDir)
+			require.NoError(t, err)
+			require.Len(t, list, 1)
+			assert.Equal(t, copied.Session, list[0].ID)
+			assert.Equal(t, tc.targetDir, list[0].CWD)
+			assert.Equal(t, tc.parent, list[0].ParentNode)
+			require.NotNil(t, list[0].ParentID)
+			assert.Equal(t, header.ID, *list[0].ParentID)
+		})
+	}
+}
+
+func TestDaemonSessionCopyNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to *coord.Peer
+		hostname func() (string, error)
+		machine  string
+	}{
+		{name: "on this machine", to: &coord.Peer{Name: "build"}, hostname: laptopHost, machine: "laptop"},
+		{name: "on this machine without a host name", to: &coord.Peer{Name: "build"}, hostname: func() (string, error) { return "", errors.New("no host name") }, machine: coord.LocalNodeName},
+		{name: "on a node", from: &coord.Peer{Name: "build"}, hostname: laptopHost, machine: "build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t)}
+			nodes := newSessionNodes(t, stores)
+			copier := daemonSessionCopy{storage: localStore(newCopyStorage(t)), dial: nodes.dial, hostname: tc.hostname, nodeDir: nodeProjectDir}
+			id := sessionpkg.NewID()
+
+			_, err := copier.copySession(t.Context(), coord.SessionCopy{From: tc.from, To: tc.to, SessionID: id, CWD: copyProject})
+			var refusal *coord.Error
+			require.ErrorAs(t, err, &refusal)
+			assert.Equal(t, coord.CodeNotFound, refusal.Code)
+			assert.Contains(t, refusal.Message, id)
+			assert.Contains(t, refusal.Message, tc.machine)
+		})
+	}
+}
+
+func TestDaemonSessionCopyPassesOtherFailures(t *testing.T) {
+	nodes := newSessionNodes(t, nil)
+	local := newCopyStorage(t)
+	header := saveCopySession(t, local, 1)
+	copier := daemonSessionCopy{storage: localStore(local), dial: nodes.dial, hostname: laptopHost, nodeDir: nodeProjectDir}
+
+	_, err := copier.copySession(t.Context(), coord.SessionCopy{To: &coord.Peer{Name: "gone"}, SessionID: header.ID, CWD: copyProject})
+	require.ErrorContains(t, err, "no node gone")
+	var refusal *coord.Error
+	assert.NotErrorAs(t, err, &refusal)
+}
+
 func TestCopySavedSessionRefusesLocalToLocal(t *testing.T) {
 	local := newCopyStorage(t)
 	header := saveCopySession(t, local, 1)
 	nodes := newSessionNodes(t, nil)
 	_, err := copySavedSession(t.Context(), sessionCopyRequest{
-		SessionID: header.ID, CWD: copyProject, Storage: localStore(local), Dial: nodes.dial,
+		SessionID: header.ID, FromCWD: copyProject, ToCWD: copyProject, Storage: localStore(local), Dial: nodes.dial,
 	})
 	require.ErrorContains(t, err, "both this machine")
 }
@@ -192,7 +319,7 @@ func TestCopySavedSessionNotFound(t *testing.T) {
 			local := newCopyStorage(t)
 			nodes := newSessionNodes(t, stores)
 			_, err := copySavedSession(t.Context(), sessionCopyRequest{
-				From: tc.from, To: tc.to, SessionID: sessionpkg.NewID(), CWD: copyProject, ParentNode: "laptop",
+				From: tc.from, To: tc.to, SessionID: sessionpkg.NewID(), FromCWD: copyProject, ToCWD: copyProject, ParentNode: "laptop",
 				Storage: localStore(local), Dial: nodes.dial,
 			})
 			require.ErrorIs(t, err, sessionpkg.ErrSessionNotFound)
@@ -235,7 +362,7 @@ func TestCopySavedSessionSourceFailsMidway(t *testing.T) {
 			nodes := newSessionNodes(t, stores)
 
 			_, err := copySavedSession(t.Context(), sessionCopyRequest{
-				From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject, ParentNode: "laptop",
+				From: tc.from, To: tc.to, SessionID: header.ID, FromCWD: copyProject, ToCWD: copyProject, ParentNode: "laptop",
 				Storage: localStore(local), Dial: nodes.dial,
 			})
 			require.Error(t, err)
