@@ -392,6 +392,34 @@ func TestDaemonSessionSourceIgnoresLongerIDs(t *testing.T) {
 	assert.Equal(t, projectStore.Dir(), got.Dir(), "a session neither store holds isn't left for the project's store to refuse")
 }
 
+func TestDaemonSessionSourceReportsDefaultStoreFailures(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	defaultStore, err := sessionpkg.NewStorageAt(filepath.Join(cfg, "sessions"))
+	require.NoError(t, err)
+	header := sessionpkg.NewHeader(project, nil, nil, "copied")
+	w, err := defaultStore.Create(header)
+	require.NoError(t, err)
+	path := w.Path()
+	require.NoError(t, w.Close())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	// A second file with the same ID leaves the default store unable to say
+	// which session the ID names.
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), "duplicate-"+filepath.Base(path)), data, 0o600))
+
+	got, err := daemonSessionSource(cfg)(t.Context(), project, header.ID)
+	require.ErrorContains(t, err, "ambiguous session ID")
+	assert.NotErrorIs(t, err, sessionpkg.ErrSessionNotFound)
+	assert.Nil(t, got, "the project's store was returned for a session the default store couldn't read")
+}
+
 func TestDaemonSessionCopyPassesOtherFailures(t *testing.T) {
 	nodes := newSessionNodes(t, nil)
 	local := newCopyStorage(t)

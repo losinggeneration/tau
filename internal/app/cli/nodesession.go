@@ -58,8 +58,9 @@ func daemonSessionStorage(cfgDir string) func(ctx context.Context, cwd string) (
 // store, or the daemon's default store when only that one holds the
 // session for the project, as resumeSessionDirectory picks it. A session
 // that is open is copied as it stands, so its writer doesn't matter. When
-// neither store holds it, the project's store is returned and the export
-// reports the session missing.
+// neither store holds it for the project, the project's store is returned
+// and the export reports the session missing. Any other failure to look in
+// the default store is returned.
 func daemonSessionSource(cfgDir string) func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error) {
 	return func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error) {
 		dir, err := daemonSessionDirectory(ctx, cfgDir, cwd)
@@ -76,11 +77,11 @@ func daemonSessionSource(cfgDir string) func(ctx context.Context, cwd, id string
 			return storage, nil
 		}
 		fallback, err := defaultStoreSession(ctx, cfgDir, cwd, id, dir, fmt.Errorf("session %q %w", id, sessionpkg.ErrSessionNotFound))
-		if err != nil {
-			if !errors.Is(err, sessionpkg.ErrSessionNotFound) && !errors.Is(err, errOtherProjectSession) {
-				slog.Debug("copy session: keep the project's store", "session", id, "error", err)
-			}
+		switch {
+		case errors.Is(err, sessionpkg.ErrSessionNotFound), errors.Is(err, errOtherProjectSession):
 			return storage, nil
+		case err != nil:
+			return nil, fmt.Errorf("look for session %s in the default session store: %w", id, err)
 		}
 		return fallback, nil
 	}
