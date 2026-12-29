@@ -419,8 +419,10 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 	if cmd.wait.Err() != nil {
 		return cmd.waitEnded()
 	}
+	// From here on every error reply carries the push's report, if any, since
+	// the push may have saved or dropped the node's work.
 	if e != nil {
-		return cmd.failed(e), true
+		return cmd.failedAfter(e, report), true
 	}
 	peer, e := co.remotePeer(cmd)
 	// The command runs only where the push went. A node an agent may no
@@ -429,14 +431,14 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 		e = nodeReconfigured(cmd.node, "nothing was run")
 	}
 	if e != nil {
-		return cmd.failed(e), true
+		return cmd.failedAfter(e, report), true
 	}
 	dir := cmd.dir
 	if co.nodeDir != nil {
 		dir = co.nodeDir(peer, cmd.dir)
 	}
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || len(dir) > maxTextBytes {
-		return cmd.failed(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s has no clean absolute directory for this project", cmd.node))}), true
+		return cmd.failedAfter(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s has no clean absolute directory for this project", cmd.node))}, report), true
 	}
 	link, transport, e := co.dialRemote(cmd, peer)
 	if cmd.wait.Err() != nil {
@@ -446,7 +448,7 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 		return cmd.waitEnded()
 	}
 	if e != nil {
-		return cmd.failed(e), true
+		return cmd.failedAfter(e, report), true
 	}
 	return co.relayRemote(cmd, link, transport, dir, report)
 }
@@ -662,9 +664,9 @@ func (co *coordinator) relayRemote(cmd *remoteCommand, link *Link, transport *ba
 		if !refusalCodePattern.MatchString(code) {
 			code = CodeCommandFailed
 		}
-		return cmd.failed(&Error{Code: code, Message: boundedText(r.Error.Message)}), true
+		return cmd.failedAfter(&Error{Code: code, Message: boundedText(r.Error.Message)}, report), true
 	}
-	return cmd.failed(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s answered without an outcome", cmd.node))}), true
+	return cmd.failedAfter(&Error{Code: CodeCommandFailed, Message: boundedText(fmt.Sprintf("node %s answered without an outcome", cmd.node))}, report), true
 }
 
 // readRemote reads the node's side of cmd: it answers pings, forwards
@@ -729,6 +731,8 @@ func (cmd *remoteCommand) outcome(o CommandOutcome) Frame {
 	return Frame{Type: TypeResponse, ID: cmd.id, RequestID: cmd.requestID, Outcome: &o}
 }
 
-func (cmd *remoteCommand) failed(e *Error) Frame {
-	return Frame{Type: TypeResponse, ID: cmd.id, RequestID: cmd.requestID, Error: e}
+// failedAfter answers cmd with e and the report of the push before it, which
+// is nil when nothing was pushed.
+func (cmd *remoteCommand) failedAfter(e *Error, report *SyncReport) Frame {
+	return Frame{Type: TypeResponse, ID: cmd.id, RequestID: cmd.requestID, Error: e, Sync: report}
 }

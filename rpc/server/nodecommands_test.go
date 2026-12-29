@@ -413,6 +413,75 @@ func TestNodeRunErrorResponse(t *testing.T) {
 	}
 }
 
+func TestNodeRunErrorAfterSyncNamesTheCapture(t *testing.T) {
+	h := startNodeCommands(t, []string{coord.TypeRunCommand})
+	call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make"})
+	id := h.request(t).ID
+	h.update(t, id, coord.CommandUpdate{Stage: coord.CommandSyncing})
+	call.handled(t)
+	report := coord.SyncReport{Roots: []coord.SyncRoot{
+		{Directory: h.dir, Target: "/home/u/app", Snapshot: "abc123", Captured: "20261228T064512Z-576ecf0c", Dropped: []string{"20261201T000000Z-0badc0de"}},
+		{Directory: "/home/me/other lib", Target: "/home/u/lib", Kept: "20261228T064512Z-11111111"},
+	}}
+	h.send(t, coord.Frame{
+		Type: coord.TypeResponse, ID: id, Sync: &report,
+		Error: &coord.Error{Code: coord.CodeBusy, Message: "another origin holds the lease on the project"},
+	})
+	res := call.result(t)
+	want := strings.Join([]string{
+		fmt.Sprintf("[n64 had changes in %s; the sync saved them as 20261228T064512Z-576ecf0c. Get them with: tau node fetch n64 --snapshot 20261228T064512Z-576ecf0c]", h.dir),
+		fmt.Sprintf("[n64 dropped its old snapshot 20261201T000000Z-0badc0de of %s]", h.dir),
+		"[n64's own commits in /home/me/other lib are kept there under refs/tau/kept/20261228T064512Z-11111111]",
+		"n64: another origin holds the lease on the project",
+	}, "\n")
+	if !res.IsError || res.Content != want {
+		t.Fatalf("result = %q (error %v), want %q", res.Content, res.IsError, want)
+	}
+	if details := nodeDetails(t, res); details["error_code"] != coord.CodeBusy {
+		t.Fatalf("details = %#v", details)
+	}
+}
+
+func TestNodeRunSyncLines(t *testing.T) {
+	h := startNodeCommands(t, []string{coord.TypeRunCommand})
+	for _, tc := range []struct {
+		name   string
+		report coord.SyncReport
+		reply  func(*coord.Frame)
+		want   string
+	}{
+		{
+			"nothing saved on an error",
+			coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/home/me/app", Target: "/home/u/app", Snapshot: "abc123", Files: 3}}},
+			func(f *coord.Frame) {
+				f.Error = &coord.Error{Code: coord.CodeCommandFailed, Message: "the sandbox isn't usable"}
+			},
+			"n64: the sandbox isn't usable",
+		},
+		{
+			"capture elsewhere on success",
+			coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/home/me/other lib", Target: "/home/u/lib", Captured: "it's"}}},
+			func(f *coord.Frame) { f.Outcome = &coord.CommandOutcome{DurationMS: 500} },
+			"[n64 had changes in /home/me/other lib; the sync saved them as it's. Get them with: tau node fetch n64 --snapshot 'it'\\''s' --project '/home/me/other lib']\n[n64: exit 0 after 0.5s]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call := h.call(t.Context(), map[string]any{"node": "n64", "command": "make"})
+			f := coord.Frame{Type: coord.TypeResponse, ID: h.request(t).ID}
+			tc.reply(&f)
+			if f.Outcome != nil {
+				f.Outcome.Sync = &tc.report
+			} else {
+				f.Sync = &tc.report
+			}
+			h.send(t, f)
+			if res := call.result(t); res.Content != tc.want || res.IsError != (f.Error != nil) {
+				t.Fatalf("result = %q (error %v), want %q", res.Content, res.IsError, tc.want)
+			}
+		})
+	}
+}
+
 func TestNodeRunResultFileFailures(t *testing.T) {
 	h := startNodeCommands(t, []string{coord.TypeRunCommand})
 	if err := os.WriteFile(filepath.Join(h.dir, "logs"), []byte("in the way"), 0o600); err != nil {

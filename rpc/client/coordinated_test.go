@@ -1887,12 +1887,65 @@ func TestRunCommandErrorResponse(t *testing.T) {
 	if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != coord.CodeUnauthorized {
 		t.Fatalf("RunCommand error = %v, want %s", r.err, coord.CodeUnauthorized)
 	}
+	if synced, ok := errors.AsType[*CommandSyncedError](r.err); ok {
+		t.Fatalf("RunCommand error = %#v, want no sync report without one in the reply", synced)
+	}
 
 	done = startRun(testContext(t), c, testCommand(), CommandHandler{})
 	id = runFrame(t, received)
 	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: id})
 	if r := waitRun(t, done); !errors.Is(r.err, coord.ErrInvalidFrame) {
 		t.Fatalf("response without an outcome = %v, want an invalid reply", r.err)
+	}
+}
+
+func TestRunCommandErrorAfterSyncKeepsTheReport(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{
+		Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc123",
+		Captured: "20261228T064512Z-576ecf0c", Dropped: []string{"20261201T000000Z-0badc0de"},
+	}}, DurationMS: 7}
+	done := startRun(testContext(t), c, testCommand(), CommandHandler{})
+	id := runFrame(t, received)
+	sendFrames(t, srv, coord.Frame{
+		Type: coord.TypeResponse, ID: id, Sync: &report,
+		Error: &coord.Error{Code: coord.CodeBusy, Message: "another origin holds the lease on /work/a"},
+	})
+	r := waitRun(t, done)
+	synced, ok := errors.AsType[*CommandSyncedError](r.err)
+	if !ok || !reflect.DeepEqual(synced.Sync, report) {
+		t.Fatalf("RunCommand error = %#v, want a *CommandSyncedError with %+v", r.err, report)
+	}
+	perr, ok := errors.AsType[*coord.Error](r.err)
+	if !ok || perr.Code != coord.CodeBusy || perr.Message != "another origin holds the lease on /work/a" {
+		t.Fatalf("RunCommand error = %v, want the coordinator's %s", r.err, coord.CodeBusy)
+	}
+	if r.err.Error() != perr.Error() {
+		t.Fatalf("RunCommand error text = %q, want the coordinator's %q", r.err.Error(), perr.Error())
+	}
+}
+
+func TestRunCommandFileFailureAndErrorAfterSync(t *testing.T) {
+	c, srv, received := commandCoordinator(t)
+	errDisk := errors.New("disk full")
+	req := testCommand()
+	req.Results = []string{"out/a.txt"}
+	done := startRun(testContext(t), c, req, CommandHandler{File: func(string, []byte) error { return errDisk }})
+	id := runFrame(t, received)
+	sendFrames(t, srv, commandUpdate(id, coord.CommandUpdate{File: "out/a.txt", Data: []byte("part1")}))
+	expectFrame(t, received, coord.TypeCancelCommand, id)
+	expectAck(t, received, id)
+	report := coord.SyncReport{Roots: []coord.SyncRoot{{Directory: "/work/a", Target: "/home/u/work/a", Captured: "20261228T064512Z-576ecf0c"}}}
+	sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: id, Sync: &report, Error: &coord.Error{Code: coord.CodeCommandFailed, Message: "the sandbox isn't usable"}})
+	r := waitRun(t, done)
+	if !errors.Is(r.err, errDisk) {
+		t.Fatalf("RunCommand error = %v, want the handler's error", r.err)
+	}
+	if synced, ok := errors.AsType[*CommandSyncedError](r.err); !ok || !reflect.DeepEqual(synced.Sync, report) {
+		t.Fatalf("RunCommand error = %v, want the sync report alongside the handler's error", r.err)
+	}
+	if perr, ok := errors.AsType[*coord.Error](r.err); !ok || perr.Code != coord.CodeCommandFailed {
+		t.Fatalf("RunCommand error = %v, want the coordinator's %s", r.err, coord.CodeCommandFailed)
 	}
 }
 

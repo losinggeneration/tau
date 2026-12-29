@@ -552,6 +552,16 @@ func (h CommandHandler) deliver(u *coord.CommandUpdate) error {
 	return nil
 }
 
+// CommandSyncedError is a command that failed or was refused after the
+// coordinator pushed the project to the node. Sync reports that push.
+type CommandSyncedError struct {
+	Err  error
+	Sync coord.SyncReport
+}
+
+func (e *CommandSyncedError) Error() string { return e.Err.Error() }
+func (e *CommandSyncedError) Unwrap() error { return e.Err }
+
 // commandStream carries one running command's updates and response from the
 // read loop, in arrival order.
 type commandStream struct {
@@ -568,7 +578,10 @@ func (c *CoordinatedClient) CanRunCommands() bool {
 // RunCommand runs req.Command on req.Node against the project directory and
 // passes its progress to h. Each update is acknowledged only after h
 // returns, so a slow handler slows the command down. A command that never
-// started is reported as *coord.Error.
+// started is reported as *coord.Error. When the coordinator had already
+// pushed the project to the node, that error is wrapped in a
+// *CommandSyncedError carrying the push's report, which may name node
+// changes the push saved or dropped.
 //
 // When ctx ends or h.File fails, the command is cancelled and RunCommand
 // keeps delivering updates until the coordinator answers, for at most ten
@@ -820,6 +833,9 @@ func (r *commandRun) drain() (coord.CommandOutcome, error) {
 
 func (r *commandRun) result(f coord.Frame) (coord.CommandOutcome, error) {
 	if _, err := replyResult(r.sent, f); err != nil {
+		if f.Sync != nil {
+			err = &CommandSyncedError{Err: err, Sync: *f.Sync}
+		}
 		if r.failed != nil {
 			return coord.CommandOutcome{}, errors.Join(r.failed, err)
 		}

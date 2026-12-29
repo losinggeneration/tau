@@ -542,7 +542,7 @@ func (r *nodeRun) finish(f coord.Frame) *agent.ToolResult {
 			}
 			details["error_code"] = f.Error.Code
 		}
-		content, full := r.text(r.node + ": " + message)
+		content, full := r.text(append(r.syncLines(f.Sync), r.node+": "+message)...)
 		if full != "" {
 			details["full_output_path"] = full
 		}
@@ -552,7 +552,9 @@ func (r *nodeRun) finish(f coord.Frame) *agent.ToolResult {
 	if len(r.results) > 0 {
 		files = r.commitFiles(o.Files)
 	}
-	facts := append([]string{r.endLine(o)}, nodeFileLines(files)...)
+	facts := r.syncLines(o.Sync)
+	facts = append(facts, r.endLine(o))
+	facts = append(facts, nodeFileLines(files)...)
 	content, full := r.text(facts...)
 	details := map[string]any{"node": r.node, "exit_code": o.ExitCode, "duration_ms": o.DurationMS}
 	if o.Interrupted != "" {
@@ -584,6 +586,41 @@ func (r *nodeRun) endLine(o *coord.CommandOutcome) string {
 	default:
 		return fmt.Sprintf("[%s: stopped early (%s)]", r.node, o.Interrupted)
 	}
+}
+
+// syncLines describes what the push before the command saved or dropped on
+// the node, which is how the node's own work is found again. A push that
+// only sent files gets no lines.
+func (r *nodeRun) syncLines(report *coord.SyncReport) []string {
+	if report == nil {
+		return nil
+	}
+	var lines []string
+	for _, root := range report.Roots {
+		if root.Captured != "" {
+			hint := "tau node fetch " + r.node + " --snapshot " + shellWord(root.Captured)
+			if root.Directory != r.dir {
+				hint += " --project " + shellWord(root.Directory)
+			}
+			lines = append(lines, fmt.Sprintf("[%s had changes in %s; the sync saved them as %s. Get them with: %s]", r.node, root.Directory, root.Captured, hint))
+		}
+		if root.Kept != "" {
+			lines = append(lines, fmt.Sprintf("[%s's own commits in %s are kept there under refs/tau/kept/%s]", r.node, root.Directory, root.Kept))
+		}
+		for _, name := range root.Dropped {
+			lines = append(lines, fmt.Sprintf("[%s dropped its old snapshot %s of %s]", r.node, name, root.Directory))
+		}
+	}
+	return lines
+}
+
+// shellWord quotes s for a POSIX shell unless it needs no quoting.
+func shellWord(s string) string {
+	const safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+:@%=-"
+	if s != "" && strings.Trim(s, safe) == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // nodeFileLines describes the committed result files: an entry with an

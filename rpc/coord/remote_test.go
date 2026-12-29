@@ -324,6 +324,24 @@ func wantMessage(t *testing.T, f Frame, id, code, msg string) {
 	}
 }
 
+// capturingPush is a push report that saved the node's changes and dropped
+// an older capture.
+func capturingPush() SyncReport {
+	return SyncReport{Roots: []SyncRoot{{
+		Directory: "/work/a", Target: "/home/u/work/a", Snapshot: "abc123", Files: 2, Bytes: 794,
+		Captured: "20261228T064512Z-576ecf0c", Dropped: []string{"20261201T000000Z-0badc0de"},
+	}}, DurationMS: 7}
+}
+
+// wantPushReport checks that f carries want as the report of the push before
+// the command.
+func wantPushReport(t *testing.T, f Frame, want SyncReport) {
+	t.Helper()
+	if f.Sync == nil || !reflect.DeepEqual(*f.Sync, want) {
+		t.Fatalf("reply sync = %+v, want %+v", f.Sync, want)
+	}
+}
+
 func wantInterrupted(t *testing.T, f Frame, id, reason string) *CommandOutcome {
 	t.Helper()
 	o := wantOutcome(t, f, id)
@@ -773,7 +791,11 @@ func TestRemoteCommandSyncFailure(t *testing.T) {
 	rq.send(remoteFrame("s", "n64", "/work/a", "make"))
 	rq.stage("s", CommandSyncing, 0)
 	nextCall(t, r.syncs).finish(SyncReport{}, &Error{Code: CodeConflict, Message: "target has uncommitted changes"})
-	wantMessage(t, rq.read(), "s", CodeConflict, "target has uncommitted changes")
+	got := rq.read()
+	wantMessage(t, got, "s", CodeConflict, "target has uncommitted changes")
+	if got.Sync != nil {
+		t.Fatalf("reply sync = %+v, want none from a failed push", got.Sync)
+	}
 	if n := r.nodeDials.Load(); n != dials {
 		t.Fatalf("node dialed %d times after a failed sync", n-dials)
 	}
@@ -800,8 +822,11 @@ func TestRemoteCommandRefusedWhenTheNodeIsReconfiguredDuringTheSync(t *testing.T
 		time.Sleep(time.Millisecond)
 	}
 
-	call.finish(SyncReport{}, nil)
-	wantMessage(t, rq.read(), "s", CodeUnavailable, "node n64 was reconfigured during the sync; nothing was run")
+	report := capturingPush()
+	call.finish(report, nil)
+	got := rq.read()
+	wantMessage(t, got, "s", CodeUnavailable, "node n64 was reconfigured during the sync; nothing was run")
+	wantPushReport(t, got, report)
 	noFakeCalls(t, r.calls)
 }
 
@@ -877,8 +902,20 @@ func TestRemoteCommandDialFailures(t *testing.T) {
 	r.failDials.Store(true)
 	got := request(t, c, noSyncFrame("d", "n64", "/work/a", "make"))
 	wantMessage(t, got, "d", CodeUnavailable, "node n64 is auth_failed: permission denied")
+	if got.Sync != nil {
+		t.Fatalf("reply sync = %+v, want none without a push", got.Sync)
+	}
 	got = request(t, c, noSyncFrame("o", "old", "/work/a", "make"))
 	wantMessage(t, got, "o", CodeUnavailable, "Tau on node old doesn't run remote commands; update it, and run its daemon with the sandbox")
+
+	rq := asClient(t, c)
+	rq.send(remoteFrame("p", "n64", "/work/a", "make"))
+	rq.stage("p", CommandSyncing, 0)
+	report := capturingPush()
+	nextCall(t, r.syncs).finish(report, nil)
+	got = rq.read()
+	wantMessage(t, got, "p", CodeUnavailable, "node n64 is auth_failed: permission denied")
+	wantPushReport(t, got, report)
 	noFakeCalls(t, r.calls)
 }
 
@@ -1243,10 +1280,36 @@ func TestRemoteCommandNodeErrors(t *testing.T) {
 		s.send(t, Frame{Type: TypeResponse, Error: &Error{Code: tc.code, Message: "bwrap is missing"}})
 		got := rq.read()
 		wantMessage(t, got, id, tc.want, "bwrap is missing")
-		if got.Outcome != nil {
+		if got.Outcome != nil || got.Sync != nil {
 			t.Fatalf("reply = %+v, want only the error", got)
 		}
 	}
+}
+
+func TestRemoteCommandNodeErrorAfterSyncCarriesTheReport(t *testing.T) {
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run())
+	rq.send(remoteFrame("s", "script", "/work/a", "make"))
+	rq.stage("s", CommandSyncing, 0)
+	report := capturingPush()
+	nextCall(t, r.syncs).finish(report, nil)
+	s := r.nextSession()
+	s.send(t, Frame{Type: TypeResponse, Error: &Error{Code: CodeBusy, Message: "another origin holds the lease on /work/a"}})
+	got := rq.read()
+	wantMessage(t, got, "s", CodeBusy, "another origin holds the lease on /work/a")
+	if got.Outcome != nil {
+		t.Fatalf("reply = %+v, want the error without an outcome", got)
+	}
+	wantPushReport(t, got, report)
+
+	// A reply without an outcome is an error too, and the push still happened.
+	rq.send(remoteFrame("e", "script", "/work/a", "make"))
+	rq.stage("e", CommandSyncing, 0)
+	nextCall(t, r.syncs).finish(report, nil)
+	r.nextSession().send(t, Frame{Type: TypeResponse})
+	got = rq.read()
+	wantMessage(t, got, "e", CodeCommandFailed, "node script answered without an outcome")
+	wantPushReport(t, got, report)
 }
 
 func TestRemoteCommandsEndWithCoordinator(t *testing.T) {
