@@ -87,48 +87,107 @@ type Imported struct {
 // Every file is read through the storage directory, never through a path
 // that leads out of it.
 func (s *Storage) ExportArchive(ctx context.Context, id, cwd string, w io.Writer) (written int64, err error) {
+	err = s.withProjectSession(ctx, id, cwd, func(root *os.Root, session projectSession) error {
+		tw := tar.NewWriter(w)
+		n, err := writeArchiveEntry(tw, session.file, session.info, session.size, session.name, archiveSessionName)
+		written += n
+		if err != nil {
+			return err
+		}
+		for _, tree := range []struct{ dir, prefix string }{
+			{path.Join(path.Dir(session.name), id+subagentsDirSuffix), archiveSubagentsDir},
+			{dataDirName + "/" + id, archiveDataDir},
+		} {
+			n, err := addArchiveTree(ctx, tw, root, tree.dir, tree.prefix)
+			written += n
+			if err != nil {
+				return err
+			}
+		}
+		if err := tw.Close(); err != nil {
+			return fmt.Errorf("finish the session archive: %w", err)
+		}
+		return nil
+	})
+	return written, err
+}
+
+// ProjectSession checks that the saved session whose ID is exactly id
+// belongs to the project cwd, by the rule ExportArchive follows. An unknown
+// ID is an error wrapping ErrSessionNotFound; another project's session is
+// ErrOtherProject. The file is opened through the storage directory without
+// following a symlink or blocking on a FIFO.
+func (s *Storage) ProjectSession(ctx context.Context, id, cwd string) error {
+	return s.withProjectSession(ctx, id, cwd, func(*os.Root, projectSession) error { return nil })
+}
+
+// projectSession is a saved session's file, open, that withProjectSession
+// found.
+type projectSession struct {
+	file *os.File
+	info fs.FileInfo
+	// name is the file's slash-separated path in the storage.
+	name string
+	// size is the length of the file up to its last complete line.
+	size int64
+}
+
+// withProjectSession runs fn with the storage directory and the open file of
+// the saved session whose ID is exactly id, once the header read from that
+// open file shows the session is id's and belongs to cwd, an absolute and
+// clean path.
+func (s *Storage) withProjectSession(ctx context.Context, id, cwd string, fn func(*os.Root, projectSession) error) (err error) {
 	if err := checkArchiveCWD(cwd); err != nil {
-		return 0, err
+		return err
 	}
 	if id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
-		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+		return fmt.Errorf("session %q %w", id, ErrSessionNotFound)
 	}
 	sessionPath, err := s.findExactID(ctx, id)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	rel, err := filepath.Rel(s.baseDir, sessionPath)
 	if err != nil {
-		return 0, fmt.Errorf("locate session %s: %w", id, err)
+		return fmt.Errorf("locate session %s: %w", id, err)
 	}
 	root, err := os.OpenRoot(s.baseDir)
 	if err != nil {
-		return 0, fmt.Errorf("open the session storage: %w", err)
+		return fmt.Errorf("open the session storage: %w", err)
 	}
 	defer func() {
 		if closeErr := root.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close the session storage: %w", closeErr))
 		}
 	}()
-	tw := tar.NewWriter(w)
-	written, err = s.addArchiveSession(ctx, tw, root, filepath.ToSlash(rel), id, cwd)
+	name := filepath.ToSlash(rel)
+	f, info, err := openArchiveFile(ctx, root, name)
+	if errors.Is(err, errNotRegular) {
+		return fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
 	if err != nil {
-		return written, err
+		return err
 	}
-	for _, tree := range []struct{ dir, prefix string }{
-		{path.Join(path.Dir(filepath.ToSlash(rel)), id+subagentsDirSuffix), archiveSubagentsDir},
-		{dataDirName + "/" + id, archiveDataDir},
-	} {
-		n, err := addArchiveTree(ctx, tw, root, tree.dir, tree.prefix)
-		written += n
-		if err != nil {
-			return written, err
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
 		}
+	}()
+	size, err := completeLinesSize(f, info.Size())
+	if err != nil {
+		return fmt.Errorf("read %s: %w", name, err)
 	}
-	if err := tw.Close(); err != nil {
-		return written, fmt.Errorf("finish the session archive: %w", err)
+	header, err := readHeaderAt(f, size)
+	if err != nil {
+		return fmt.Errorf("read session %s: %w", id, err)
 	}
-	return written, nil
+	if header.ID != id {
+		return fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
+	if !s.belongsTo(filepath.Join(s.baseDir, rel), header, cwd) {
+		return fmt.Errorf("session %s: %w", id, ErrOtherProject)
+	}
+	return fn(root, projectSession{file: f, info: info, name: name, size: size})
 }
 
 func (s *Storage) belongsTo(sessionPath string, header Header, cwd string) bool {
@@ -143,39 +202,6 @@ func checkArchiveCWD(cwd string) error {
 		return fmt.Errorf("project directory %q must be an absolute, clean path", cwd)
 	}
 	return nil
-}
-
-// addArchiveSession adds the session file at name, a slash-separated path
-// under root, as session.jsonl. The header that shows the file is id's and
-// belongs to cwd is read from the same open file that is copied.
-func (s *Storage) addArchiveSession(ctx context.Context, tw *tar.Writer, root *os.Root, name, id, cwd string) (n int64, err error) {
-	f, info, err := openArchiveFile(ctx, root, name)
-	if errors.Is(err, errNotRegular) {
-		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
-	}
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
-		}
-	}()
-	size, err := completeLinesSize(f, info.Size())
-	if err != nil {
-		return 0, fmt.Errorf("read %s: %w", name, err)
-	}
-	header, err := readHeaderAt(f, size)
-	if err != nil {
-		return 0, fmt.Errorf("read session %s: %w", id, err)
-	}
-	if header.ID != id {
-		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
-	}
-	if !s.belongsTo(filepath.Join(s.baseDir, filepath.FromSlash(name)), header, cwd) {
-		return 0, fmt.Errorf("session %s: %w", id, ErrOtherProject)
-	}
-	return writeArchiveEntry(tw, f, info, size, name, archiveSessionName)
 }
 
 // addArchiveTree adds every regular file under dir, a slash-separated path
@@ -357,15 +383,15 @@ func (s *Storage) ImportArchive(ctx context.Context, cwd, parentNode string, r i
 			err = errors.Join(err, fmt.Errorf("remove the staging directory: %w", removeErr))
 		}
 	}()
-	header, total, err := stageArchive(ctx, root, staging, cwd, parentNode, r)
+	staged, err := stageArchive(ctx, root, staging, cwd, parentNode, r)
 	if err != nil {
 		return Imported{}, err
 	}
-	if err := s.placeArchive(root, staging, header); err != nil {
+	if err := s.placeArchive(root, staging, staged.header, staged.session); err != nil {
 		return Imported{}, err
 	}
 	s.invalidateIndex()
-	return Imported{ID: header.ID, Bytes: total}, nil
+	return Imported{ID: staged.header.ID, Bytes: staged.total}, nil
 }
 
 // removeStaleStaging removes the staging directories in root that are older
@@ -400,12 +426,21 @@ func removeStaleStaging(root *os.Root, now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// stageArchive writes the archive's files into staging, a directory in base,
-// and returns the new session's header and the archive's content bytes.
-func stageArchive(ctx context.Context, base *os.Root, staging, cwd, parentNode string, r io.Reader) (header Header, total int64, err error) {
+// stagedArchive is what stageArchive wrote.
+type stagedArchive struct {
+	// header is the new session's header.
+	header Header
+	// session is the staged session file as it was written.
+	session fs.FileInfo
+	// total is the archive's content bytes.
+	total int64
+}
+
+// stageArchive writes the archive's files into staging, a directory in base.
+func stageArchive(ctx context.Context, base *os.Root, staging, cwd, parentNode string, r io.Reader) (_ stagedArchive, err error) {
 	root, err := base.OpenRoot(staging)
 	if err != nil {
-		return Header{}, 0, fmt.Errorf("open the staging directory: %w", err)
+		return stagedArchive{}, fmt.Errorf("open the staging directory: %w", err)
 	}
 	defer func() {
 		if closeErr := root.Close(); closeErr != nil {
@@ -415,58 +450,59 @@ func stageArchive(ctx context.Context, base *os.Root, staging, cwd, parentNode s
 	counted := &countingReader{r: r}
 	tr := tar.NewReader(counted)
 	seen := make(map[string]bool)
+	var staged stagedArchive
 	for entries := 0; ; entries++ {
 		if err := ctx.Err(); err != nil {
-			return Header{}, 0, err
+			return stagedArchive{}, err
 		}
 		start := counted.n
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			if entries == 0 {
-				return Header{}, 0, errors.New("the session archive is empty")
+				return stagedArchive{}, errors.New("the session archive is empty")
 			}
 			// A stream cut off between entries reads as a clean end without
 			// the two zero blocks of the end marker.
 			if counted.n-start < 2*tarBlockSize {
-				return Header{}, 0, errors.New("the session archive ends early")
+				return stagedArchive{}, errors.New("the session archive ends early")
 			}
 			break
 		}
 		// An insecure name comes with its header, and checkArchiveEntry
 		// refuses it.
 		if err != nil && !errors.Is(err, tar.ErrInsecurePath) {
-			return Header{}, 0, fmt.Errorf("read the session archive: %w", err)
+			return stagedArchive{}, fmt.Errorf("read the session archive: %w", err)
 		}
 		if entries >= maxArchiveEntries {
-			return Header{}, 0, fmt.Errorf("the session archive has more than %d entries", maxArchiveEntries)
+			return stagedArchive{}, fmt.Errorf("the session archive has more than %d entries", maxArchiveEntries)
 		}
 		if err := checkArchiveEntry(hdr, seen); err != nil {
-			return Header{}, 0, err
+			return stagedArchive{}, err
 		}
 		switch {
 		case entries == 0 && hdr.Name != archiveSessionName:
-			return Header{}, 0, fmt.Errorf("the session archive starts with %q, not %s", hdr.Name, archiveSessionName)
+			return stagedArchive{}, fmt.Errorf("the session archive starts with %q, not %s", hdr.Name, archiveSessionName)
 		case entries > 0 && !archivePart(hdr.Name):
-			return Header{}, 0, fmt.Errorf("the session archive has an unexpected entry %q", hdr.Name)
+			return stagedArchive{}, fmt.Errorf("the session archive has an unexpected entry %q", hdr.Name)
 		}
-		if hdr.Size > maxArchiveBytes-total {
-			return Header{}, 0, fmt.Errorf("the session archive holds more than %d bytes", maxArchiveBytes)
+		if hdr.Size > maxArchiveBytes-staged.total {
+			return stagedArchive{}, fmt.Errorf("the session archive holds more than %d bytes", maxArchiveBytes)
 		}
-		total += hdr.Size
+		staged.total += hdr.Size
 		if entries == 0 {
-			if header, err = stageSession(root, tr, cwd, parentNode); err != nil {
-				return Header{}, 0, err
+			if staged.header, staged.session, err = stageSession(root, tr, cwd, parentNode); err != nil {
+				return stagedArchive{}, err
 			}
 			continue
 		}
-		if err := writeStaged(root, hdr.Name, tr); err != nil {
-			return Header{}, 0, err
+		if _, err := writeStaged(root, hdr.Name, tr); err != nil {
+			return stagedArchive{}, err
 		}
 	}
 	if err := checkArchivePadding(counted); err != nil {
-		return Header{}, 0, err
+		return stagedArchive{}, err
 	}
-	return header, total, nil
+	return staged, nil
 }
 
 func checkArchiveEntry(hdr *tar.Header, seen map[string]bool) error {
@@ -509,22 +545,22 @@ func archivePart(name string) bool {
 }
 
 // stageSession writes session.jsonl from r with a new header in place of
-// the archived one, and returns the new header.
-func stageSession(root *os.Root, r io.Reader, cwd, parentNode string) (Header, error) {
+// the archived one, and returns the new header and the file it wrote.
+func stageSession(root *os.Root, r io.Reader, cwd, parentNode string) (Header, fs.FileInfo, error) {
 	br := bufio.NewReader(r)
 	line, err := readArchiveHeaderLine(br)
 	if err != nil {
-		return Header{}, err
+		return Header{}, nil, err
 	}
 	source, err := ParseHeader(line)
 	if err != nil {
-		return Header{}, fmt.Errorf("the archived session: %w", err)
+		return Header{}, nil, fmt.Errorf("the archived session: %w", err)
 	}
 	if source.ID == "" {
-		return Header{}, errors.New("the archived session's header has no ID")
+		return Header{}, nil, errors.New("the archived session's header has no ID")
 	}
 	if source.Version < 0 || source.Version > CurrentSessionVersion {
-		return Header{}, fmt.Errorf("the archived session has format version %d; this build reads up to %d", source.Version, CurrentSessionVersion)
+		return Header{}, nil, fmt.Errorf("the archived session has format version %d; this build reads up to %d", source.Version, CurrentSessionVersion)
 	}
 	parent := source.ID
 	header := NewHeader(cwd, &parent, nil, source.Name)
@@ -532,13 +568,14 @@ func stageSession(root *os.Root, r io.Reader, cwd, parentNode string) (Header, e
 	header.ParentNode = parentNode
 	encoded, err := MarshalEntry(header)
 	if err != nil {
-		return Header{}, err
+		return Header{}, nil, err
 	}
 	content := io.MultiReader(bytes.NewReader(append(encoded, '\n')), br)
-	if err := writeStaged(root, archiveSessionName, content); err != nil {
-		return Header{}, err
+	info, err := writeStaged(root, archiveSessionName, content)
+	if err != nil {
+		return Header{}, nil, err
 	}
-	return header, nil
+	return header, info, nil
 }
 
 func readArchiveHeaderLine(br *bufio.Reader) ([]byte, error) {
@@ -563,16 +600,16 @@ func readArchiveHeaderLine(br *bufio.Reader) ([]byte, error) {
 }
 
 // writeStaged creates name, a slash-separated path, under root with r's
-// content.
-func writeStaged(root *os.Root, name string, r io.Reader) (err error) {
+// content, and returns what the file it wrote is.
+func writeStaged(root *os.Root, name string, r io.Reader) (_ fs.FileInfo, err error) {
 	if dir := path.Dir(name); dir != "." {
 		if err := root.MkdirAll(filepath.FromSlash(dir), 0o700); err != nil {
-			return fmt.Errorf("stage %s: %w", name, err)
+			return nil, fmt.Errorf("stage %s: %w", name, err)
 		}
 	}
 	f, err := root.OpenFile(filepath.FromSlash(name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("stage %s: %w", name, err)
+		return nil, fmt.Errorf("stage %s: %w", name, err)
 	}
 	defer func() {
 		if closeErr := f.Close(); closeErr != nil {
@@ -580,9 +617,13 @@ func writeStaged(root *os.Root, name string, r io.Reader) (err error) {
 		}
 	}()
 	if _, err := io.Copy(f, r); err != nil {
-		return fmt.Errorf("stage %s: %w", name, err)
+		return nil, fmt.Errorf("stage %s: %w", name, err)
 	}
-	return nil
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat staged %s: %w", name, err)
+	}
+	return info, nil
 }
 
 // checkArchivePadding reads what follows the end marker, which may only be
@@ -598,12 +639,12 @@ func checkArchivePadding(r io.Reader) error {
 	return nil
 }
 
-// placeArchive links the staged session file into place, then moves the
-// staged subagent and data directories beside it, all through root, where
-// staging is. The session file goes first so that orphan cleanup never
-// takes the new session's data while it is placed. On failure it removes
-// everything it placed.
-func (s *Storage) placeArchive(root *os.Root, staging string, header Header) (err error) {
+// placeArchive links the staged session file, which was session when it
+// was written, into place, then moves the staged subagent and data
+// directories beside it, all through root, where staging is. The session
+// file goes first so that orphan cleanup never takes the new session's data
+// while it is placed. On failure it removes everything it placed.
+func (s *Storage) placeArchive(root *os.Root, staging string, header Header, session fs.FileInfo) (err error) {
 	dir := cwdDirName(header.CWD)
 	type part struct{ staged, dest string }
 	var parts []part
@@ -636,11 +677,13 @@ func (s *Storage) placeArchive(root *os.Root, staging string, header Header) (er
 			}
 		}
 	}()
-	sessionFile, err := s.linkStagedSession(root, staging, dir, header)
+	sessionFile, err := s.linkStagedSession(root, staging, dir, header, session)
+	if sessionFile != "" {
+		placed = append(placed, sessionFile)
+	}
 	if err != nil {
 		return err
 	}
-	placed = append(placed, sessionFile)
 	if err := afterPlaced(archiveSessionName); err != nil {
 		return err
 	}
@@ -692,8 +735,11 @@ func makeTargetDirs(root *os.Root, names []string) error {
 // linkStagedSession links the staged session file into dir under the name
 // Create would give it, and returns its path in root. On a filesystem
 // without hard links it moves the file there instead, once it sees the
-// name is free.
-func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header Header) (string, error) {
+// name is free, and only when the file is still the regular file staged,
+// whose info is staged, before and after the move. When that check fails
+// after the move, the path is returned with the error, so that the caller
+// removes what was moved.
+func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header Header, staged fs.FileInfo) (string, error) {
 	// A link, unlike a rename, never replaces a file that took the name
 	// since uniqueFilename looked.
 	src := filepath.Join(staging, archiveSessionName)
@@ -705,7 +751,17 @@ func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header H
 		dest := filepath.Join(dir, filename)
 		err = linkFile(root, src, dest)
 		if noHardLinks(err) {
+			// link(2) fails with EPERM for a directory too, so the staged
+			// file may have been swapped for one.
+			if err := checkStagedSession(root, src, staged); err != nil {
+				return "", err
+			}
 			err = renameIfFree(root, src, dest)
+			if err == nil {
+				if err := checkStagedSession(root, dest, staged); err != nil {
+					return dest, err
+				}
+			}
 		}
 		if errors.Is(err, fs.ErrExist) {
 			continue
@@ -716,6 +772,19 @@ func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header H
 		return dest, nil
 	}
 	return "", fmt.Errorf("no free file name for session %s in %s", header.ID, dir)
+}
+
+// checkStagedSession returns an error unless name in root is a regular file
+// and the same file as staged.
+func checkStagedSession(root *os.Root, name string, staged fs.FileInfo) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, staged) {
+		return fmt.Errorf("%s isn't the staged session file", name)
+	}
+	return nil
 }
 
 // noHardLinks reports whether err is a link failing because the filesystem

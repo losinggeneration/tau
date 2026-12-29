@@ -548,6 +548,129 @@ func TestImportArchiveWithoutHardLinks(t *testing.T) {
 	}
 }
 
+func TestImportArchiveWithoutHardLinksPlacesOnlyTheStagedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(root *os.Root, name string) error
+	}{
+		{name: "directory", replace: func(root *os.Root, name string) error {
+			if err := root.Mkdir(name, 0o700); err != nil {
+				return err
+			}
+			return root.WriteFile(filepath.Join(name, "planted"), []byte("planted\n"), 0o600)
+		}},
+		{name: "another file", replace: func(root *os.Root, name string) error {
+			return root.WriteFile(name, []byte("{\"type\":\"session\"}\n"), 0o600)
+		}},
+		{name: "symlink", replace: func(root *os.Root, name string) error {
+			return root.Symlink("/etc/passwd", name)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := exportArchivedSession(t)
+			dst := newArchiveStorage(t)
+			saved := linkFile
+			t.Cleanup(func() { linkFile = saved })
+			var replaced bool
+			linkFile = func(root *os.Root, oldname, newname string) error {
+				if !replaced {
+					replaced = true
+					if err := root.Remove(oldname); err != nil {
+						return err
+					}
+					if err := tc.replace(root, oldname); err != nil {
+						return err
+					}
+				}
+				return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EPERM}
+			}
+
+			_, err := dst.ImportArchive(t.Context(), "/home/u/app", "build", bytes.NewReader(archive))
+			require.ErrorContains(t, err, "isn't the staged session file")
+			require.True(t, replaced)
+			assertNoStaging(t, dst)
+			assertStoresNothing(t, dst)
+			entries, err := os.ReadDir(dst.DirForCWD("/home/u/app"))
+			if !errors.Is(err, fs.ErrNotExist) {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, entries, "the import placed something other than the staged session")
+		})
+	}
+}
+
+func TestProjectSession(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, _ := writeArchivedSession(t, storage, "/work/app")
+
+	require.NoError(t, storage.ProjectSession(t.Context(), header.ID, "/work/app"))
+	err := storage.ProjectSession(t.Context(), header.ID, "/work/other")
+	require.ErrorIs(t, err, ErrOtherProject)
+	err = storage.ProjectSession(t.Context(), NewID(), "/work/app")
+	require.ErrorIs(t, err, ErrSessionNotFound)
+	err = storage.ProjectSession(t.Context(), header.ID, "work/app")
+	require.ErrorContains(t, err, "absolute, clean")
+}
+
+func TestProjectSessionIgnoresPrefixMatches(t *testing.T) {
+	storage := newArchiveStorage(t)
+	const id = "5ab0c0de-0000-7000-8000-00000000000"
+	for _, suffix := range []string{"1", "2"} {
+		header := NewHeader("/work/app", nil, nil)
+		header.ID = id + suffix
+		w, err := storage.Create(header)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+	}
+
+	err := storage.ProjectSession(t.Context(), id, "/work/app")
+	require.ErrorIs(t, err, ErrSessionNotFound)
+	err = storage.ProjectSession(t.Context(), id[:8], "/work/app")
+	require.ErrorIs(t, err, ErrSessionNotFound)
+	require.NoError(t, storage.ProjectSession(t.Context(), id+"1", "/work/app"))
+}
+
+func TestProjectSessionLegacyRelativeCWD(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header := NewHeader("app", nil, nil)
+	w, err := storage.Create(header)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	project, err := filepath.Abs("app")
+	require.NoError(t, err)
+
+	require.NoError(t, storage.ProjectSession(t.Context(), header.ID, project))
+	err = storage.ProjectSession(t.Context(), header.ID, "/elsewhere")
+	require.ErrorIs(t, err, ErrOtherProject)
+}
+
+func TestProjectSessionSkipsAFIFOWithoutBlocking(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, sessionPath := writeArchivedSession(t, storage, "/work/app")
+	require.NoError(t, os.Remove(sessionPath))
+	require.NoError(t, syscall.Mkfifo(sessionPath, 0o600))
+
+	done := make(chan error, 1)
+	go func() { done <- storage.ProjectSession(t.Context(), header.ID, "/work/app") }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrSessionNotFound)
+	case <-time.After(time.Second):
+		t.Fatal("a FIFO named like the session blocked the lookup")
+	}
+}
+
+func TestProjectSessionSkipsASymlink(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, sessionPath := writeArchivedSession(t, storage, "/work/app")
+	outside := filepath.Join(t.TempDir(), "session.jsonl")
+	require.NoError(t, os.Rename(sessionPath, outside))
+	require.NoError(t, os.Symlink(outside, sessionPath))
+
+	err := storage.ProjectSession(t.Context(), header.ID, "/work/app")
+	require.ErrorIs(t, err, ErrSessionNotFound)
+}
+
 func TestImportedFilesNeverHideASession(t *testing.T) {
 	storage := newArchiveStorage(t)
 	existing := NewHeader("/elsewhere", nil, nil, "existing")
