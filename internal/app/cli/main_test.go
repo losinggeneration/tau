@@ -210,7 +210,7 @@ func TestRenderSessionsListUsesShortestUniqueIDsAndTerminalWidth(t *testing.T) {
 	}
 
 	var b strings.Builder
-	if err := renderSessionsList(&b, summaries, 120); err != nil {
+	if err := renderSessionsList(&b, summaries, 120, shortestUniqueIDWidth(summaries, summaries)); err != nil {
 		t.Fatalf("renderSessionsList: %v", err)
 	}
 
@@ -238,6 +238,55 @@ func TestRenderSessionsListUsesShortestUniqueIDsAndTerminalWidth(t *testing.T) {
 	if strings.Contains(b.String(), "extra prompt body") {
 		t.Fatalf("prompt-derived list name should only use first non-empty line:\n%s", b.String())
 	}
+}
+
+func TestShortestUniqueIDWidthCountsUnlistedSessions(t *testing.T) {
+	shown := []session.SessionSummary{{ID: "abcdef00-0000"}}
+	all := append(shown, session.SessionSummary{ID: "abcdef11-0000"}, session.SessionSummary{ID: "ffff0000-0000"})
+	assert.Equal(t, 1, shortestUniqueIDWidth(shown, shown))
+	assert.Equal(t, 7, shortestUniqueIDWidth(shown, all))
+}
+
+func TestRunSessionsListFiltersKeepGloballyUniquePrefixes(t *testing.T) {
+	isolateBuildEnv(t)
+	dir := t.TempDir()
+	t.Setenv("TAU_SESSION_DIR", dir)
+	t.Chdir(t.TempDir())
+	store, err := session.NewStorageAt(dir)
+	require.NoError(t, err)
+	ids := map[string]string{
+		"abcdef00-0000-4000-8000-000000000001": "/work/a",
+		"abcdef00-0000-4000-8000-000000000002": "/work/b",
+	}
+	for id, cwd := range ids {
+		header := session.NewHeader(cwd, nil, nil)
+		header.ID = id
+		w, err := store.Create(header)
+		require.NoError(t, err)
+		require.NoError(t, w.Append(session.NewMessageEntry(nil, json.RawMessage(`{"role":"user","content":"hi"}`), nil)))
+		require.NoError(t, w.Close())
+	}
+
+	run := func(args ...string) string {
+		cmd := &cli.Command{Name: "list", Flags: cloneFlags(SessionsListFlags), Action: runSessionsList}
+		return captureStdout(t, func() {
+			require.NoError(t, cmd.Run(t.Context(), append([]string{"list"}, args...)))
+		})
+	}
+
+	out := run("--cwd", "/work/a")
+	assert.Contains(t, out, "abcdef00-0000-4000-8000-000000000001")
+	assert.NotContains(t, out, "000000000002")
+
+	out = run("--full-ids", "--limit", "1")
+	assert.Contains(t, out, "abcdef00-0000-4000-8000-00000000000")
+
+	var got []session.SessionSummary
+	require.NoError(t, json.Unmarshal([]byte(run("-j", "--cwd", "/work/b")), &got))
+	require.Len(t, got, 1)
+	assert.Equal(t, "abcdef00-0000-4000-8000-000000000002", got[0].ID)
+
+	require.JSONEq(t, "[]", run("--json", "--cwd", "/nowhere"))
 }
 
 func TestSessionListNameKeepsExplicitRename(t *testing.T) {

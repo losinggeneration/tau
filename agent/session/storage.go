@@ -353,7 +353,7 @@ func (s *Storage) Restore(id string) error {
 		return fmt.Errorf("session %q not found in trash", id)
 	}
 	if len(matches) > 1 {
-		return fmt.Errorf("ambiguous session ID %q matches %d trashed sessions", id, len(matches))
+		return ambiguousIDError(id, "trashed sessions", matches)
 	}
 
 	header, err := ReadHeader(matches[0])
@@ -798,9 +798,31 @@ func onlyMatch(id string, matches []string) (string, error) {
 		return "", fmt.Errorf("session %q %w", id, ErrSessionNotFound)
 	}
 	if len(matches) > 1 {
-		return "", fmt.Errorf("ambiguous session ID %q matches %d sessions", id, len(matches))
+		return "", ambiguousIDError(id, "sessions", matches)
 	}
 	return matches[0], nil
+}
+
+// maxAmbiguousIDs bounds how many IDs an ambiguous-ID error lists.
+const maxAmbiguousIDs = 10
+
+// ambiguousIDError names the full IDs of the sessions at paths, which id
+// prefixes, so the caller can pick a longer prefix.
+func ambiguousIDError(id, what string, paths []string) error {
+	ids := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if header, err := readCandidateHeader(path); err == nil {
+			ids = append(ids, header.ID)
+		} else {
+			ids = append(ids, filepath.Base(path))
+		}
+	}
+	slices.Sort(ids)
+	list := strings.Join(ids[:min(len(ids), maxAmbiguousIDs)], ", ")
+	if len(ids) > maxAmbiguousIDs {
+		list += fmt.Sprintf(", and %d more", len(ids)-maxAmbiguousIDs)
+	}
+	return fmt.Errorf("ambiguous session ID %q matches %d %s: %s", id, len(paths), what, list)
 }
 
 // projectsForDirName reverses cwdDirName by walking only directories whose

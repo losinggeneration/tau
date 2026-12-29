@@ -1992,15 +1992,40 @@ func runSessionsList(ctx context.Context, cmd *cli.Command) error {
 		return cli.Exit(fmt.Sprintf("list sessions: %v", err), ExitSubsystemError)
 	}
 
+	if cmd.Bool("json") {
+		return writeSessionsJSON(os.Stdout, summaries)
+	}
+
 	if len(summaries) == 0 {
 		fmt.Fprintln(os.Stderr, "No sessions found.")
 		return nil
 	}
 
-	if err := renderSessionsList(os.Stdout, summaries, terminalWidth()); err != nil {
-		return err
+	idWidth := 0 // full IDs
+	if !cmd.Bool("full-ids") {
+		// Other commands resolve a prefix against every session, so a filtered
+		// list must still print prefixes unique among all of them.
+		all := summaries
+		if opts != (session.ListOptions{}) {
+			if all, err = sessCLI.Storage.List(); err != nil {
+				return cli.Exit(fmt.Sprintf("list sessions: %v", err), ExitSubsystemError)
+			}
+		}
+		idWidth = shortestUniqueIDWidth(summaries, all)
 	}
 
+	return renderSessionsList(os.Stdout, summaries, terminalWidth(), idWidth)
+}
+
+func writeSessionsJSON(w io.Writer, summaries []session.SessionSummary) error {
+	if summaries == nil {
+		summaries = []session.SessionSummary{}
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(summaries); err != nil {
+		return fmt.Errorf("write sessions list: %w", err)
+	}
 	return nil
 }
 
@@ -2044,9 +2069,16 @@ type sessionListRow struct {
 	tokens string
 }
 
-func renderSessionsList(w io.Writer, summaries []session.SessionSummary, width int) error {
+// renderSessionsList writes summaries as a table width columns wide, with
+// IDs cut to idWidth runes, or whole when idWidth is 0.
+func renderSessionsList(w io.Writer, summaries []session.SessionSummary, width, idWidth int) error {
 	rows := make([]sessionListRow, len(summaries))
-	idWidth := shortestUniqueIDWidth(summaries)
+	if idWidth == 0 {
+		for _, s := range summaries {
+			idWidth = max(idWidth, cellWidth(s.ID))
+		}
+	}
+	idWidth = max(idWidth, len("ID"))
 	widths := []int{idWidth, len("Date"), len("Name"), len("CWD"), len("Msgs"), len("Tokens")}
 
 	for i, s := range summaries {
@@ -2104,27 +2136,35 @@ func (w *sessionListWriter) Printf(format string, args ...any) {
 	_, w.err = fmt.Fprintf(w.w, format, args...)
 }
 
-func shortestUniqueIDWidth(summaries []session.SessionSummary) int {
-	maxLen := len("ID")
-	for _, s := range summaries {
-		maxLen = max(maxLen, cellWidth(s.ID))
-	}
-	for width := len("ID"); width <= maxLen; width++ {
-		seen := make(map[string]struct{}, len(summaries))
-		unique := true
-		for _, s := range summaries {
-			id := prefixRunes(s.ID, width)
-			if _, ok := seen[id]; ok {
-				unique = false
-				break
+// shortestUniqueIDWidth returns the shortest prefix length at which each
+// shown ID matches no other ID in all.
+func shortestUniqueIDWidth(shown, all []session.SessionSummary) int {
+	width := 1
+	for _, s := range shown {
+		need := 1
+		for _, o := range all {
+			if o.ID == s.ID {
+				continue
 			}
-			seen[id] = struct{}{}
+			need = max(need, commonPrefixRunes(s.ID, o.ID)+1)
 		}
-		if unique {
-			return width
-		}
+		width = max(width, min(need, cellWidth(s.ID)))
 	}
-	return maxLen
+	return width
+}
+
+func commonPrefixRunes(a, b string) int {
+	n := 0
+	for a != "" && b != "" {
+		ra, sa := utf8.DecodeRuneInString(a)
+		rb, sb := utf8.DecodeRuneInString(b)
+		if ra != rb {
+			break
+		}
+		a, b = a[sa:], b[sb:]
+		n++
+	}
+	return n
 }
 
 func padRight(s string, width int) string {

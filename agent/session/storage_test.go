@@ -578,8 +578,13 @@ func TestStorageResolveIDUsesLiteralHeaders(t *testing.T) {
 	if got, err := storage.resolveID(header.ID); err != nil || got != path {
 		t.Errorf("exact ID lost precedence: %q, %v", got, err)
 	}
-	if got, err := storage.resolveID(header.ID[:12]); err == nil {
+	got, err := storage.resolveID(header.ID[:12])
+	if err == nil {
 		t.Errorf("resolved ambiguous prefix to %q", got)
+	}
+	want := fmt.Sprintf("ambiguous session ID %q matches 2 sessions: %s, %s", header.ID[:12], header.ID, other.ID)
+	if err == nil || err.Error() != want {
+		t.Errorf("ambiguous prefix error = %v, want %q", err, want)
 	}
 }
 
