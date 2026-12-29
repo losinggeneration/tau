@@ -658,6 +658,85 @@ func TestCheckSavedSessionUsesFiledProjectForRelativeHeader(t *testing.T) {
 	}
 }
 
+func TestResumeSessionDirectoryFallsBackToDefaultStore(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	projectStore, defaultStore := filepath.Join(project, "project-sessions"), filepath.Join(cfg, "sessions")
+	dir, err := daemonSessionDirectory(t.Context(), cfg, project)
+	require.NoError(t, err)
+	require.Equal(t, projectStore, dir, "the project's settings didn't pick its store")
+
+	create := func(dir string, h session.Header) session.Header {
+		t.Helper()
+		storage, err := session.NewStorageAt(dir)
+		require.NoError(t, err)
+		w, err := storage.Create(h)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return h
+	}
+	copied := create(defaultStore, session.NewHeader(project, nil, nil, "copied"))
+	elsewhere := create(defaultStore, session.NewHeader(other, nil, nil, "elsewhere"))
+	local := create(projectStore, session.NewHeader(project, nil, nil, "local"))
+
+	got, err := resumeSessionDirectory(t.Context(), cfg, project, copied.ID)
+	require.NoError(t, err)
+	require.Equal(t, defaultStore, got, "the copy in the default store isn't resumed from there")
+
+	got, err = resumeSessionDirectory(t.Context(), cfg, project, local.ID)
+	require.NoError(t, err)
+	require.Equal(t, projectStore, got)
+
+	_, err = resumeSessionDirectory(t.Context(), cfg, project, elsewhere.ID)
+	require.ErrorIs(t, err, errOtherProjectSession, "another project's session in the default store was accepted")
+
+	_, err = resumeSessionDirectory(t.Context(), cfg, project, uuid.NewString())
+	require.ErrorIs(t, err, session.ErrSessionNotFound)
+}
+
+func TestResumeSessionDirectoryDefaultStoreWriter(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	storage, err := session.NewStorageAt(filepath.Join(cfg, "sessions"))
+	require.NoError(t, err)
+	header := session.NewHeader(project, nil, nil)
+	w, err := storage.Create(header)
+	require.NoError(t, err)
+
+	_, busy := resumeSessionDirectory(t.Context(), cfg, project, header.ID)
+	require.NoError(t, w.Close())
+	require.ErrorContains(t, busy, "open in", "the live writer in the default store wasn't reported")
+}
+
+func TestResumeSessionDirectoryKeepsMissingDefaultStore(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+
+	_, err = resumeSessionDirectory(t.Context(), cfg, project, uuid.NewString())
+	require.ErrorIs(t, err, session.ErrSessionNotFound)
+	require.NoDirExists(t, filepath.Join(cfg, "sessions"), "looking created the default store")
+}
+
 func TestDaemonProjectTrust(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg, parent := t.TempDir(), t.TempDir()

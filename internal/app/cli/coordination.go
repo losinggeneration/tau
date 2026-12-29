@@ -66,14 +66,17 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		// Resolve storage in the daemon for fresh and resumed workers, so
 		// worker-only plugin trust decisions cannot redirect persistence away
 		// from the directory shown by the local picker.
-		sessionDir, err := sessionDirectory(ctx, request.CWD)
+		var (
+			sessionDir string
+			err        error
+		)
+		if request.SessionID != "" {
+			sessionDir, err = resumeSessionDirectory(ctx, cfgDir, request.CWD, request.SessionID)
+		} else {
+			sessionDir, err = sessionDirectory(ctx, request.CWD)
+		}
 		if err != nil {
 			return err
-		}
-		if request.SessionID != "" {
-			if err := checkSavedSession(sessionDir, request.CWD, request.SessionID); err != nil {
-				return err
-			}
 		}
 		if request.Unsafe && alreadySandboxed(cmd) {
 			return errors.New("this daemon runs inside a sandbox, so it can't start unsafe instances")
@@ -388,11 +391,78 @@ func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, er
 	if err != nil {
 		return "", err
 	}
+	return sessionStoreDirectory(cfgDir, cwd, settings), nil
+}
+
+// daemonDefaultSessionDirectory returns the session store the global
+// settings alone pick for cwd, the one a project that is missing or
+// untrusted uses.
+func daemonDefaultSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, error) {
+	settings, err := daemonGlobalSettings(ctx, cfgDir)
+	if err != nil {
+		return "", err
+	}
+	return sessionStoreDirectory(cfgDir, cwd, settings), nil
+}
+
+// sessionStoreDirectory returns the session store settings pick for cwd.
+func sessionStoreDirectory(cfgDir, cwd string, settings *ai.Settings) string {
 	dir := paths.Dir("TAU_SESSION_DIR", settings.SessionDir, filepath.Join(cfgDir, "sessions"))
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(cwd, dir)
 	}
-	return filepath.Clean(dir), nil
+	return filepath.Clean(dir)
+}
+
+// resumeSessionDirectory checks that the saved session id belongs to the
+// project at cwd and is free, and returns the store a worker resuming it
+// uses. That is the project's store, or the daemon's default store when
+// only the default store holds the session: a copy from another machine
+// lands in the store picked when it is made, the default one while the
+// project is missing or untrusted, and the project's trusted settings may
+// pick another store once it is synced or trusted.
+func resumeSessionDirectory(ctx context.Context, cfgDir, cwd, id string) (string, error) {
+	dir, err := daemonSessionDirectory(ctx, cfgDir, cwd)
+	if err != nil {
+		return "", err
+	}
+	notFound := checkSavedSession(dir, cwd, id)
+	if notFound == nil {
+		return dir, nil
+	}
+	if !errors.Is(notFound, sessionpkg.ErrSessionNotFound) {
+		return "", notFound
+	}
+	fallback, err := daemonDefaultSessionDirectory(ctx, cfgDir, cwd)
+	if err != nil {
+		return "", err
+	}
+	if fallback == dir {
+		return "", notFound
+	}
+	// Looking never creates a default store that doesn't exist yet.
+	if _, err := os.Stat(fallback); errors.Is(err, os.ErrNotExist) {
+		return "", notFound
+	} else if err != nil {
+		return "", fmt.Errorf("inspect session storage: %w", err)
+	}
+	storage, err := sessionpkg.NewStorageAt(fallback)
+	if err != nil {
+		return "", err
+	}
+	header, err := storage.ProjectHeader(id, cwd)
+	switch {
+	case errors.Is(err, sessionpkg.ErrSessionNotFound), err == nil && header.ID != id:
+		return "", notFound
+	case errors.Is(err, sessionpkg.ErrOtherProject):
+		return "", errOtherProjectSession
+	case err != nil:
+		return "", err
+	}
+	if err := storage.CheckResumeOwner(id); err != nil {
+		return "", err
+	}
+	return fallback, nil
 }
 
 // daemonSessionSettings loads the settings that pick the session store for
@@ -400,20 +470,25 @@ func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, er
 // a missing directory.
 func daemonSessionSettings(ctx context.Context, cfgDir, cwd string) (*ai.Settings, error) {
 	if _, statErr := os.Stat(cwd); errors.Is(statErr, os.ErrNotExist) {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
-		}
-		settings, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
-		if err != nil {
-			return nil, fmt.Errorf("load user settings: %w", err)
-		}
-		return settings, nil
+		return daemonGlobalSettings(ctx, cfgDir)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home directory: %w", err)
 	}
 	return ai.LoadTrustedSettings(ctx, cfgDir, cwd, home, ai.ProjectTrustOptions{})
+}
+
+// daemonGlobalSettings loads the daemon's global settings in cfgDir.
+func daemonGlobalSettings(ctx context.Context, cfgDir string) (*ai.Settings, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	settings, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
+	if err != nil {
+		return nil, fmt.Errorf("load user settings: %w", err)
+	}
+	return settings, nil
 }
 
 // locateDaemonSession searches the storage of the client's directory, when it
@@ -517,6 +592,8 @@ func listDaemonSessions(ctx context.Context, sessionDirectory coord.SessionDirec
 	return coord.BoundSessions(sessions), nil
 }
 
+var errOtherProjectSession = errors.New("saved session does not belong to the requested project")
+
 func checkSavedSession(dir, cwd, id string) error {
 	storage, err := sessionpkg.NewStorageAt(dir)
 	if err != nil {
@@ -524,7 +601,7 @@ func checkSavedSession(dir, cwd, id string) error {
 	}
 	header, err := storage.ProjectHeader(id, cwd)
 	if errors.Is(err, sessionpkg.ErrOtherProject) || (err == nil && header.ID != id) {
-		return errors.New("saved session does not belong to the requested project")
+		return errOtherProjectSession
 	}
 	if err != nil {
 		return err
