@@ -54,6 +54,8 @@ type NodeCommand struct {
 	Merge bool
 	// Root is the NodeLease.Root the command's lease returned.
 	Root string
+	// Resolved is the NodeLease.Resolved the command's lease returned.
+	Resolved string
 	// Unsafe runs the command outside the sandbox.
 	Unsafe bool
 }
@@ -78,6 +80,11 @@ type NodeLease struct {
 	// link the command leaves on the way to its directory can't lead them
 	// out. Empty means the command's own directory.
 	Root string
+	// Resolved is, for an unsafe command, where the lease found its
+	// directory: the mirror it holds when the directory's real path lies in
+	// one, and that real path otherwise. The command runs only while its
+	// directory still resolves there.
+	Resolved string
 	// Release ends the hold.
 	Release func()
 }
@@ -290,7 +297,7 @@ func (co *coordinator) leasedCommand(life context.Context, f Frame, s *commandSt
 	res := nodeResult{err: s.update(life, CommandUpdate{Stage: CommandRunning})}
 	if res.err == nil {
 		start := time.Now()
-		cmd := NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Root: lease.Root, Unsafe: f.Run.Unsafe}
+		cmd := NodeCommand{Directory: f.CWD, Command: f.Run.Command, Merge: f.Run.Merge, Root: lease.Root, Resolved: lease.Resolved, Unsafe: f.Run.Unsafe}
 		res.code, res.err = co.nodeCommand(run, cmd, s.writer(run, stdoutStream), s.writer(run, stderrStream))
 		res.elapsed = time.Since(start)
 		if res.err != nil && run.Err() != nil {

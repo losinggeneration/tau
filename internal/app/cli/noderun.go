@@ -155,6 +155,7 @@ func (r *nodeCommandRunner) lease(ctx context.Context, cmd coord.NodeCommand) (c
 // granted it are held as for a sandboxed command, so a sync can't rewrite
 // files under the command. The lease's Root is that mirror when dir's own
 // path lies in it, and empty otherwise, so result files are read from dir.
+// Its Resolved is the mirror held, or dir's real path when it lies in none.
 func (r *nodeCommandRunner) leaseUnsafe(ctx context.Context, dir string) (coord.NodeLease, error) {
 	resolved, err := existingDirectory(dir)
 	if err != nil {
@@ -162,13 +163,13 @@ func (r *nodeCommandRunner) leaseUnsafe(ctx context.Context, dir string) (coord.
 	}
 	mirror, ok := syncedRoot(r.stateDir, resolved)
 	if !ok {
-		return coord.NodeLease{}, nil
+		return coord.NodeLease{Resolved: resolved}, nil
 	}
 	release, err := holdMirror(ctx, mirrorHold{stateDir: r.stateDir, policyDir: r.policyDir, extraRoots: r.extraRoots}, mirror)
 	if err != nil {
 		return coord.NodeLease{}, err
 	}
-	lease := coord.NodeLease{Release: leaseRelease(mirror, release)}
+	lease := coord.NodeLease{Resolved: mirror, Release: leaseRelease(mirror, release)}
 	if resolved == dir {
 		lease.Root = mirror
 	}
@@ -277,7 +278,8 @@ func notSynced(dir string) error {
 // one its lease holds, so that it never mounts a mirror nobody holds. The
 // sandbox is planned for that mirror, not for whatever the directory's path
 // leads to later. An unsafe command runs without the sandbox, in any
-// existing directory, with the same environment.
+// existing directory, with the same environment, only while its directory
+// still resolves where its lease found it.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
 	argv, env, err := r.commandLine(cmd)
@@ -366,8 +368,15 @@ func (r *nodeCommandRunner) commandLine(cmd coord.NodeCommand) (argv, env []stri
 	// shell's own options.
 	shell := []string{r.shell, "-c", "--", cmd.Command}
 	if cmd.Unsafe {
-		if _, err := existingDirectory(dir); err != nil {
+		resolved, err := existingDirectory(dir)
+		if err != nil {
 			return nil, nil, err
+		}
+		if mirror, ok := syncedRoot(r.stateDir, resolved); ok {
+			resolved = mirror
+		}
+		if resolved != cmd.Resolved {
+			return nil, nil, &coord.Error{Code: coord.CodeNotFound, Message: dir + " leads elsewhere than when the command was leased; run it again"}
 		}
 		return shell, nodeCommandEnvironment(os.Environ()), nil
 	}

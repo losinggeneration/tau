@@ -1439,6 +1439,7 @@ func TestNodeCommandRunnerLeasesUnsafeCommandAnywhere(t *testing.T) {
 		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir, Unsafe: true})
 		require.NoError(t, err, dir)
 		assert.Empty(t, lease.Root, "%s lies in no mirror", dir)
+		assert.Equal(t, plain, lease.Resolved, "the lease of %s", dir)
 		assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "%s took a lock", dir)
 		if lease.Release != nil {
 			lease.Release()
@@ -1482,6 +1483,7 @@ func TestNodeCommandRunnerLeaseHoldsMirrorOfUnsafeCommand(t *testing.T) {
 		lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: dir, Unsafe: true})
 		require.NoError(t, err, dir)
 		assert.Equal(t, root, lease.Root, "the lease of %s", dir)
+		assert.Equal(t, mirror, lease.Resolved, "the lease of %s", dir)
 		for name, held := range heldMirrorLocks(t, r.stateDir) {
 			assert.True(t, held, "%s could be synced during the unsafe command in %s", name, dir)
 		}
@@ -1500,7 +1502,7 @@ func TestNodeCommandRunnerRunsUnsafeCommandWithoutSandbox(t *testing.T) {
 	t.Setenv("LC_TIME", "C")
 
 	var stdout, stderr bytes.Buffer
-	code, err := r.run(t.Context(), coord.NodeCommand{Directory: plain, Command: "echo err >&2; pwd; env; exit 5", Unsafe: true}, &stdout, &stderr)
+	code, err := r.run(t.Context(), coord.NodeCommand{Directory: plain, Command: "echo err >&2; pwd; env; exit 5", Resolved: plain, Unsafe: true}, &stdout, &stderr)
 
 	require.NoError(t, err)
 	assert.Equal(t, 5, code)
@@ -1528,6 +1530,74 @@ func TestNodeCommandRunnerRunsUnsafeCommandWithoutSandbox(t *testing.T) {
 	assert.Zero(t, *wrapped)
 }
 
+func TestNodeCommandRunnerRefusesUnsafeCommandWhoseDirectoryMovedAfterTheLease(t *testing.T) {
+	r, base, mirror, _ := testNodeRunner(t)
+	plain := filepath.Join(base, "plain")
+	other := filepath.Join(base, "other")
+	for _, dir := range []string{plain, other} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	for name, tc := range map[string]struct{ leased, run string }{
+		"out of the mirror":          {leased: mirror, run: plain},
+		"into the mirror":            {leased: plain, run: mirror},
+		"to another plain directory": {leased: plain, run: other},
+	} {
+		t.Run(name, func(t *testing.T) {
+			link := filepath.Join(t.TempDir(), "link")
+			require.NoError(t, os.Symlink(tc.leased, link))
+			lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: link, Unsafe: true})
+			require.NoError(t, err)
+			if lease.Release != nil {
+				t.Cleanup(lease.Release)
+			}
+			cmd := coord.NodeCommand{Directory: link, Command: "touch ran", Root: lease.Root, Resolved: lease.Resolved, Unsafe: true}
+
+			require.NoError(t, os.Remove(link))
+			require.NoError(t, os.Symlink(tc.run, link))
+			code, err := r.run(t.Context(), cmd, io.Discard, io.Discard)
+
+			assert.Equal(t, -1, code)
+			e, ok := errors.AsType[*coord.Error](err)
+			require.True(t, ok, "error %v isn't a coordinator error", err)
+			assert.Equal(t, coord.CodeNotFound, e.Code)
+			assert.Equal(t, link+" leads elsewhere than when the command was leased; run it again", e.Message)
+			assert.NoFileExists(t, filepath.Join(tc.run, "ran"), "the command ran where its lease didn't look")
+
+			require.NoError(t, os.Remove(link))
+			require.NoError(t, os.Symlink(tc.leased, link))
+			code, err = r.run(t.Context(), cmd, io.Discard, io.Discard)
+			require.NoError(t, err)
+			assert.Equal(t, 0, code)
+			assert.FileExists(t, filepath.Join(tc.leased, "ran"))
+			require.NoError(t, os.Remove(filepath.Join(tc.leased, "ran")))
+		})
+	}
+}
+
+func TestNodeCommandRunnerRunsUnsafeCommandMovedWithinItsHeldMirror(t *testing.T) {
+	r, _, mirror, _ := testNodeRunner(t)
+	leased := filepath.Join(mirror, "leased")
+	moved := filepath.Join(mirror, "moved")
+	for _, dir := range []string{leased, moved} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(leased, link))
+	lease, err := r.lease(t.Context(), coord.NodeCommand{Directory: link, Unsafe: true})
+	require.NoError(t, err)
+	require.NotNil(t, lease.Release)
+	t.Cleanup(lease.Release)
+	cmd := coord.NodeCommand{Directory: link, Command: "touch ran", Root: lease.Root, Resolved: lease.Resolved, Unsafe: true}
+
+	require.NoError(t, os.Remove(link))
+	require.NoError(t, os.Symlink(moved, link))
+	code, err := r.run(t.Context(), cmd, io.Discard, io.Discard)
+
+	require.NoError(t, err)
+	assert.Equal(t, 0, code)
+	assert.FileExists(t, filepath.Join(moved, "ran"), "the mirror the lease holds still covers the directory")
+}
+
 func TestNodeCommandRunnerStopsUnsafeProcessGroup(t *testing.T) {
 	r, base, _, _ := testNodeRunner(t)
 	plain := filepath.Join(base, "plain")
@@ -1538,7 +1608,7 @@ func TestNodeCommandRunnerStopsUnsafeProcessGroup(t *testing.T) {
 	var stdout lockedBuffer
 	done := make(chan runResult, 1)
 	go func() {
-		code, err := r.run(ctx, coord.NodeCommand{Directory: plain, Command: "trap '' TERM; sleep 30 & echo $!; wait", Unsafe: true}, &stdout, io.Discard)
+		code, err := r.run(ctx, coord.NodeCommand{Directory: plain, Command: "trap '' TERM; sleep 30 & echo $!; wait", Resolved: plain, Unsafe: true}, &stdout, io.Discard)
 		done <- runResult{code, err}
 	}()
 	child := readPID(t, &stdout)
