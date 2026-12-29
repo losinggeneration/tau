@@ -403,7 +403,7 @@ func (f *FileBackend) readCredential(key string) (ai.Credential, error) {
 	defer f.mu.RUnlock()
 
 	af, err := f.readFile()
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return ai.Credential{}, err
 	}
 

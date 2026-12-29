@@ -735,3 +735,13 @@ func TestFileOAuthRefreshPreservesScopedEnvironment(t *testing.T) {
 		})
 	}
 }
+
+func TestFileBackendWithoutAuthFileHasNoCredentials(t *testing.T) {
+	for _, path := range []string{
+		filepath.Join(t.TempDir(), "auth.json"),
+		filepath.Join(t.TempDir(), "agent", "auth.json"),
+	} {
+		_, err := NewFileBackend(path, Options{}).Get(t.Context(), "github-copilot")
+		require.ErrorIs(t, err, ai.ErrCredentialNotFound, path)
+	}
+}
