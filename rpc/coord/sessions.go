@@ -509,18 +509,31 @@ func (co *coordinator) copyError(ctx context.Context, err error) *Error {
 // startCopyHere serves c's start_instance that continues on this machine a
 // saved session of the node f.SessionNode names. It copies the session here
 // off the registry lock, with the frame ID pending and the launch request
-// ID in progress, then starts the copy as the ordinary resume of f, whose
-// every reply reports the copy. A client that left by then gets nothing. It
-// requires co.mu.
+// ID in progress, records the copy, then starts it as the ordinary resume
+// of f, whose every reply reports the copy. A client that left by then gets
+// nothing.
+//
+// A retry of a start that made a copy resumes the copy without copying
+// again, answered by the worker that already carries the launch ID if there
+// is one; a retry for another saved session, source or target is refused.
+// One of a start whose copy isn't recorded, but whose worker runs here, is
+// refused, since its copy is unknown. It requires co.mu.
 func (co *coordinator) startCopyHere(c *client, f Frame) {
-	// A retry of a start that already launched is answered without a copy,
-	// reporting the copy the worker resumed.
+	if rec, ok := co.copyRecordFor(f.RequestID); ok {
+		if e := rec.refusal(f, ""); e != nil {
+			replyError(c, f, e.Code, e.Message)
+			return
+		}
+		pull := rec.pull
+		resume := f
+		resume.SessionID, resume.SessionNode, resume.Pull = pull.Copy, "", &pull
+		co.startLocal(c, resume)
+		return
+	}
 	for _, w := range co.workers {
 		if w.instance.LaunchRequestID == f.RequestID {
-			resume := f
-			resume.SessionID, resume.SessionNode = w.instance.SessionID, ""
-			resume.Pull = &SessionPull{From: f.SessionNode, Session: f.SessionID, Copy: w.instance.SessionID}
-			co.startLocal(c, resume)
+			e := copyForgotten()
+			replyError(c, f, e.Code, e.Message)
 			return
 		}
 	}
@@ -549,6 +562,9 @@ func (co *coordinator) startCopyHere(c *client, f Frame) {
 		defer co.mu.Unlock()
 		co.copies--
 		delete(co.startingIDs, f.RequestID)
+		if pull != nil {
+			co.rememberCopy(copyRecord{launchID: f.RequestID, pull: *pull})
+		}
 		// dropClient clears pending, so a client that left gets no reply.
 		if _, waiting := c.pending[f.ID]; !waiting {
 			return

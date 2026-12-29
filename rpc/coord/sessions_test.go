@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -572,9 +574,90 @@ func TestStartHereRetryOfALaunchedStartReportsTheCopy(t *testing.T) {
 	if got.ID != "retry" || got.Error != nil || got.RequestID != launchID || got.Instance == nil || got.Instance.SessionID != copyID {
 		t.Fatalf("retry = %+v (error %v), want the worker resuming %s", got, got.Error, copyID)
 	}
-	wantPull(t, got, SessionPull{From: "n64", Session: session, Copy: copyID})
+	wantPull(t, got, SessionPull{From: "n64", Session: session, Copy: copyID, Running: true, Bytes: 7})
+
+	other := f
+	other.ID, other.SessionNode = "other-source", "pi"
+	wantMessage(t, request(t, c, other), "other-source", CodeInvalidFrame,
+		"this launch request ID was already used for a start of another saved session; start again as a new request")
 	noCopies(t, copies)
 	noneWithin(t, r.origin.workers, "launch for a retry of a launched start")
+}
+
+func TestStartHereRetryOfALaunchedStartWithoutItsCopy(t *testing.T) {
+	session := uuid.NewString()
+	r, copies, c, _ := copyHere(t, session)
+	launchID := newLaunchID()
+	mustSend(t, c, Frame{Type: TypeStartInstance, ID: "plain", RequestID: launchID, CWD: r.origin.cwd})
+	r.origin.nextWorker()
+	if got := readFrame(t, c); got.Error != nil || got.Instance == nil {
+		t.Fatalf("start = %+v (error %v), want an instance", got, got.Error)
+	}
+
+	got := request(t, c, Frame{Type: TypeStartInstance, ID: "retry", RequestID: launchID, CWD: r.origin.cwd, SessionID: session, SessionNode: "n64"})
+	wantMessage(t, got, "retry", CodeOutcomeUnknown, copyForgotten().Message)
+	if got.Pull != nil {
+		t.Fatalf("retry without a recorded copy reported %+v", got.Pull)
+	}
+	noCopies(t, copies)
+	noneWithin(t, r.origin.workers, "launch for a copy this machine doesn't know")
+}
+
+func TestStartHereRetryAfterTheClientLeftResumesTheCopy(t *testing.T) {
+	session, copyID := uuid.NewString(), uuid.NewString()
+	var ran atomic.Int32
+	called := make(chan context.Context, 4)
+	release := make(chan struct{})
+	// The copy ends after its client left, as one that finished just as the
+	// client left does.
+	copyAfterLeaving := func(ctx context.Context, _ SessionCopy) (SessionCopied, error) {
+		ran.Add(1)
+		called <- ctx
+		<-release
+		return SessionCopied{Session: copyID, Bytes: 4}, nil
+	}
+	coordinators := make(chan *coordinator, 1)
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve), WithSessionCopy(copyAfterLeaving), WithSessionList(noSessions), func(co *coordinator) { coordinators <- co })
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	n.next(t).list(t)
+	origin := <-coordinators
+	awaitNodeListed(t, origin, "n64")
+
+	leaving := r.client(OperationInstanceNodes)
+	launchID := newLaunchID()
+	f := Frame{Type: TypeStartInstance, ID: "here", RequestID: launchID, CWD: r.origin.cwd, SessionID: session, SessionNode: "n64"}
+	mustSend(t, leaving, f)
+	var ctx context.Context
+	select {
+	case ctx = <-called:
+	case <-time.After(testTimeout):
+		t.Fatal("session copy was not called")
+	}
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitContextDone(t, ctx, "copy for a departed client")
+	unblock()
+	awaitNothingHeld(t, origin)
+	noneWithin(t, r.origin.workers, "launch for a departed client")
+
+	c := r.client(OperationInstanceNodes)
+	f.ID = "retry"
+	mustSend(t, c, f)
+	w := r.origin.nextWorker()
+	if w.req.SessionID != copyID || w.req.LaunchRequestID != launchID {
+		t.Fatalf("launch = %+v, want a resume of %s under %s", w.req, copyID, launchID)
+	}
+	got := readFrame(t, c)
+	if got.ID != "retry" || got.Error != nil || got.Instance == nil || got.Instance.SessionID != copyID {
+		t.Fatalf("retry = %+v (error %v), want the copy resumed here", got, got.Error)
+	}
+	wantPull(t, got, SessionPull{From: "n64", Session: session, Copy: copyID, Bytes: 4})
+	if n := ran.Load(); n != 1 {
+		t.Fatalf("session copied %d times, want once", n)
+	}
 }
 
 func TestStartHereRefusals(t *testing.T) {

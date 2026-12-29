@@ -179,6 +179,11 @@ type coordinator struct {
 	// push, for the node to reconcile against its receipt, or refused once
 	// the node's name leads to another link. They outlive the node's removal.
 	lostStarts []lostStart
+	// copyRecords holds, oldest first, the copies of saved sessions that
+	// starts made, on this machine or a node, so that a retry of a start
+	// resumes its copy instead of copying again. They outlive the node's
+	// removal.
+	copyRecords []copyRecord
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
