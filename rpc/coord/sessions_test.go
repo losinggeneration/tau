@@ -6,12 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestListSessionsAnswersFromThisMachine(t *testing.T) {
@@ -188,4 +192,328 @@ func TestSessionsReplyFitsOneFrame(t *testing.T) {
 	if len(reply.Sessions) == 0 || reply.Sessions[0].ID != "0" {
 		t.Fatalf("reply kept %d sessions, want the newest that fit", len(reply.Sessions))
 	}
+}
+
+func shortenGather(t *testing.T, d time.Duration) {
+	t.Helper()
+	timeout := sessionGatherTimeout
+	sessionGatherTimeout = d
+	t.Cleanup(func() { sessionGatherTimeout = timeout })
+}
+
+// gatherRig is an origin that lists its own saved sessions, linked to n64,
+// whose welcome lists node_sessions, pi, which predates it, mute, which
+// never answers a listing, and down, which is unreachable.
+type gatherRig struct {
+	r             *nodeRig
+	n64, pi, mute *scriptLink
+	c             *Link
+	origin        *coordinator
+}
+
+func gatherNodes(t *testing.T, local []SessionSummary) *gatherRig {
+	t.Helper()
+	nodes := map[string]*scriptNode{
+		"n64":  newScriptNode("n64", TypeListNodes, TypeWatchInstances, OperationNodeSessions),
+		"pi":   newScriptNode("pi", TypeListNodes, TypeWatchInstances),
+		"mute": newScriptNode("mute", TypeListNodes, TypeWatchInstances, OperationNodeSessions),
+	}
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		n := nodes[p.Name]
+		if n == nil {
+			return nil, &PeerDialError{State: NodeUnreachable, Err: errors.New("SSH couldn't reach the node")}
+		}
+		return pipeDialer(n.serve)(ctx, p)
+	}
+	coordinators := make(chan *coordinator, 1)
+	r := newNodeRig(t, dial,
+		WithSessionList(func(context.Context, string) ([]SessionSummary, error) { return slices.Clone(local), nil }),
+		WithSessionCopy(fakeCopy(make(chan *copyCall, 1))),
+		func(co *coordinator) { coordinators <- co })
+	r.config.mu.Lock()
+	r.config.peers = append(r.config.peers, Peer{Name: "pi", Destination: "pi.local"}, Peer{Name: "mute", Destination: "mute.local"}, Peer{Name: "down", Destination: "down.local"})
+	r.config.mu.Unlock()
+	g := &gatherRig{r: r, origin: <-coordinators}
+	g.n64, g.pi, g.mute = nodes["n64"].next(t), nodes["pi"].next(t), nodes["mute"].next(t)
+	for name, s := range map[string]*scriptLink{"n64": g.n64, "pi": g.pi, "mute": g.mute} {
+		s.list(t)
+		awaitNodeListed(t, g.origin, name)
+	}
+	g.c = r.client(OperationInstanceNodes)
+	return g
+}
+
+func (g *gatherRig) listAll(id string) Frame {
+	return Frame{Type: TypeListSessions, ID: id, CWD: g.r.origin.cwd, AllNodes: true}
+}
+
+// answer answers the next list_sessions s's node got with sessions.
+func answer(t *testing.T, s *scriptLink, sessions ...SessionSummary) Frame {
+	t.Helper()
+	ask := s.expect(t, TypeListSessions)
+	mustSend(t, s.link, Frame{Type: TypeResponse, ID: ask.ID, Sessions: sessions})
+	return ask
+}
+
+// awaitGatherGone polls until no client of co has a request pending and no
+// route has one in flight.
+func awaitGatherGone(t *testing.T, co *coordinator) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		co.mu.Lock()
+		var held int
+		for _, c := range co.clients {
+			held += len(c.pending)
+		}
+		for _, r := range co.nodeRoutes {
+			held += len(r.requests)
+		}
+		co.mu.Unlock()
+		if held == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests still pending or in flight", held)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestListAllSessionsMergesEveryNode(t *testing.T) {
+	shortenGather(t, 300*time.Millisecond)
+	g := gatherNodes(t, []SessionSummary{
+		{ID: "l-old", LastModified: "2026-12-01T00:00:00Z"},
+		{ID: "l-new", LastModified: "2026-12-04T00:00:00Z", ParentID: "n-1", ParentNode: "n64", Node: "bogus"},
+	})
+	mustSend(t, g.c, g.listAll("all"))
+	ask := answer(t, g.n64, SessionSummary{ID: "n-1", LastModified: "2026-12-03T00:00:00Z", ParentNode: LocalNodeName})
+	if ask.CWD != g.r.origin.cwd || !ask.AllNodes || ask.Node != "" {
+		t.Fatalf("n64 asked %+v, want all_nodes in %s", ask, g.r.origin.cwd)
+	}
+	if ask := answer(t, g.pi, SessionSummary{ID: "p-1", LastModified: "2026-12-02T00:00:00Z"}); ask.AllNodes {
+		t.Fatalf("pi asked %+v, want no all_nodes for a node without node_sessions", ask)
+	}
+	g.mute.expect(t, TypeListSessions)
+
+	got := readFrame(t, g.c)
+	if got.ID != "all" || got.Error != nil {
+		t.Fatalf("reply = %+v (error %v)", got, got.Error)
+	}
+	want := []SessionSummary{
+		{ID: "l-new", LastModified: "2026-12-04T00:00:00Z", ParentID: "n-1", ParentNode: "n64", Node: LocalNodeName},
+		{ID: "n-1", LastModified: "2026-12-03T00:00:00Z", ParentNode: LocalNodeName, Node: "n64"},
+		{ID: "p-1", LastModified: "2026-12-02T00:00:00Z", Node: "pi"},
+		{ID: "l-old", LastModified: "2026-12-01T00:00:00Z", Node: LocalNodeName},
+	}
+	if !reflect.DeepEqual(got.Sessions, want) {
+		t.Fatalf("sessions = %+v, want %+v", got.Sessions, want)
+	}
+	sources := []SessionSource{
+		{Node: LocalNodeName},
+		{Node: "down", Error: &Error{Code: CodeUnavailable, Message: "node down is unreachable"}},
+		{Node: "mute", Error: &Error{Code: CodeUnavailable, Message: "mute didn't answer in time"}},
+		{Node: "n64"},
+		{Node: "pi"},
+	}
+	if !reflect.DeepEqual(got.SessionSources, sources) {
+		t.Fatalf("sources = %+v, want %+v", got.SessionSources, sources)
+	}
+	awaitGatherGone(t, g.origin)
+}
+
+func TestListAllSessionsReportsNodeRefusals(t *testing.T) {
+	shortenGather(t, 300*time.Millisecond)
+	g := gatherNodes(t, nil)
+	mustSend(t, g.c, g.listAll("all"))
+	ask := g.n64.expect(t, TypeListSessions)
+	mustSend(t, g.n64.link, Frame{Type: TypeResponse, ID: ask.ID, Error: &Error{Code: CodeUnavailable, Message: "index unreadable"}})
+	answer(t, g.pi)
+	g.mute.expect(t, TypeListSessions)
+	got := readFrame(t, g.c)
+	if len(got.SessionSources) != 5 || !reflect.DeepEqual(got.SessionSources[3], SessionSource{Node: "n64", Error: &Error{Code: CodeUnavailable, Message: "index unreadable"}}) {
+		t.Fatalf("sources = %+v, want n64's refusal", got.SessionSources)
+	}
+}
+
+func TestListAllSessionsClientLeavingLeaksNothing(t *testing.T) {
+	shortenGather(t, 300*time.Millisecond)
+	g := gatherNodes(t, nil)
+	leaving := g.r.client(OperationInstanceNodes)
+	mustSend(t, leaving, g.listAll("all"))
+	ask := g.n64.expect(t, TypeListSessions)
+	g.pi.expect(t, TypeListSessions)
+	g.mute.expect(t, TypeListSessions)
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitGatherGone(t, g.origin)
+	mustSend(t, g.n64.link, Frame{Type: TypeResponse, ID: ask.ID, Sessions: []SessionSummary{{ID: "late"}}})
+
+	mustSend(t, g.c, g.listAll("again"))
+	answer(t, g.n64, SessionSummary{ID: "n-1"})
+	answer(t, g.pi)
+	g.mute.expect(t, TypeListSessions)
+	got := readFrame(t, g.c)
+	if got.ID != "again" || got.Error != nil || len(got.Sessions) != 1 || got.Sessions[0].ID != "n-1" {
+		t.Fatalf("listing after a client left = %+v (error %v)", got, got.Error)
+	}
+	awaitGatherGone(t, g.origin)
+}
+
+func TestListAllSessionsFitsOneFrame(t *testing.T) {
+	shortenGather(t, 300*time.Millisecond)
+	local := make([]SessionSummary, MaxListedSessions)
+	for i := range local {
+		local[i] = SessionSummary{ID: fmt.Sprint(i), LastModified: fmt.Sprintf("2026-11-01T00:%02d:%02dZ", i/60, i%60), CWD: "/" + strings.Repeat("d", maxTextBytes-1)}
+	}
+	g := gatherNodes(t, local)
+	mustSend(t, g.c, g.listAll("all"))
+	answer(t, g.n64, SessionSummary{ID: "newest", LastModified: "2026-12-01T00:00:00Z"})
+	answer(t, g.pi)
+	g.mute.expect(t, TypeListSessions)
+	got := readFrame(t, g.c)
+	if got.Error != nil || len(got.Sessions) == 0 || len(got.Sessions) >= MaxListedSessions || got.Sessions[0].ID != "newest" || len(got.SessionSources) != 5 {
+		t.Fatalf("reply = %d sessions starting %+v with %d sources (error %v), want the newest that fit", len(got.Sessions), got.Sessions, len(got.SessionSources), got.Error)
+	}
+}
+
+func TestPlainSessionListsCarryNoNodes(t *testing.T) {
+	local := []SessionSummary{{ID: "l-1", ParentNode: "n64", Node: "bogus"}}
+	g := gatherNodes(t, local)
+	if got := request(t, g.c, Frame{Type: TypeListSessions, ID: "plain", CWD: g.r.origin.cwd}); got.Error != nil || !reflect.DeepEqual(got.Sessions, []SessionSummary{{ID: "l-1"}}) {
+		t.Fatalf("plain list = %+v (error %v), want l-1 without nodes", got.Sessions, got.Error)
+	}
+
+	mustSend(t, g.c, Frame{Type: TypeListSessions, ID: "on-node", CWD: g.r.origin.cwd, Node: "n64"})
+	if ask := answer(t, g.n64, SessionSummary{ID: "n-1", ParentNode: LocalNodeName, Node: "n64"}); ask.AllNodes {
+		t.Fatalf("n64 asked %+v, want no all_nodes", ask)
+	}
+	if got := readFrame(t, g.c); got.Error != nil || !reflect.DeepEqual(got.Sessions, []SessionSummary{{ID: "n-1"}}) {
+		t.Fatalf("list on n64 = %+v (error %v), want n-1 without nodes", got.Sessions, got.Error)
+	}
+
+	p := dialPeer(t, g.r.origin)
+	if got := p.request(Frame{Type: TypeListSessions, ID: "peer", CWD: g.r.origin.cwd}); got.Error != nil || !reflect.DeepEqual(got.Sessions, []SessionSummary{{ID: "l-1"}}) {
+		t.Fatalf("peer list = %+v (error %v), want l-1 without nodes", got.Sessions, got.Error)
+	}
+	got := p.request(Frame{Type: TypeListSessions, ID: "peer-all", CWD: g.r.origin.cwd, AllNodes: true})
+	if got.Error != nil || !reflect.DeepEqual(got.Sessions, []SessionSummary{{ID: "l-1", ParentNode: "n64"}}) || got.SessionSources != nil {
+		t.Fatalf("peer all_nodes list = %+v (sources %+v, error %v), want only this machine's with parent_node", got.Sessions, got.SessionSources, got.Error)
+	}
+
+	plain := g.r.client()
+	wantMessage(t, request(t, plain, g.listAll("all")), "all", CodeInvalidFrame, "all_nodes is only for a client that sees other nodes")
+}
+
+func TestNodeSessionsWelcome(t *testing.T) {
+	copies := WithSessionCopy(fakeCopy(make(chan *copyCall, 1)))
+	nodes := WithPeers(staticPeers(Peer{Name: "n64"}), func(ctx context.Context, _ Peer) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	for name, tc := range map[string]struct {
+		opts []RecoverableOption
+		ops  []string
+		want bool
+	}{
+		"everything configured": {opts: []RecoverableOption{nodes, WithSessionList(noSessions), copies}, ops: []string{OperationInstanceNodes}, want: true},
+		"without the opt-in":    {opts: []RecoverableOption{nodes, WithSessionList(noSessions), copies}},
+		"without a copy":        {opts: []RecoverableOption{nodes, WithSessionList(noSessions)}, ops: []string{OperationInstanceNodes}},
+		"without a list":        {opts: []RecoverableOption{nodes, copies}, ops: []string{OperationInstanceNodes}},
+		"without nodes":         {opts: []RecoverableOption{WithSessionList(noSessions), copies}, ops: []string{OperationInstanceNodes}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startCoordinator(t, nil, launchTimeout, tc.opts...)
+			h.client()
+			link, welcome, err := Dial(t.Context(), h.path, Frame{Role: RoleClient, Operations: tc.ops})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = link.Close() })
+			if got := slices.Contains(welcome.Operations, OperationNodeSessions); got != tc.want {
+				t.Fatalf("welcome operations = %q, want %s: %t", welcome.Operations, OperationNodeSessions, tc.want)
+			}
+		})
+	}
+}
+
+// copyHere is an origin with the fake session copy, linked to n64, whose
+// instance busy works in session.
+func copyHere(t *testing.T, session string) (*nodeRig, chan *copyCall, *Link, *coordinator) {
+	t.Helper()
+	copies := make(chan *copyCall, 4)
+	coordinators := make(chan *coordinator, 1)
+	n := newScriptNode("first", TypeListNodes, TypeWatchInstances)
+	r := newNodeRig(t, pipeDialer(n.serve), WithSessionCopy(fakeCopy(copies)), WithSessionList(noSessions), func(co *coordinator) { coordinators <- co })
+	n.next(t).list(t, Instance{ID: "busy", SessionID: session, CWD: "/elsewhere", LinkState: LinkConnected})
+	origin := <-coordinators
+	awaitNodeListed(t, origin, "n64")
+	return r, copies, r.client(OperationInstanceNodes), origin
+}
+
+func TestStartHereCopiesFromANode(t *testing.T) {
+	session := uuid.NewString()
+	r, copies, c, origin := copyHere(t, session)
+	launchID := newLaunchID()
+	f := Frame{Type: TypeStartInstance, ID: "here", RequestID: launchID, CWD: r.origin.cwd, SessionID: session, SessionNode: "n64", Name: "picked"}
+	mustSend(t, c, f)
+	call := nextCopy(t, copies)
+	if call.req.From == nil || *call.req.From != n64Peer || call.req.To != nil || call.req.SessionID != session || call.req.CWD != r.origin.cwd {
+		t.Fatalf("copy request = %+v (from %+v), want %s from n64 to this machine in %s", call.req, call.req.From, session, r.origin.cwd)
+	}
+	noneWithin(t, r.origin.workers, "launch before the copy ended")
+	copyID := uuid.NewString()
+	call.finish(SessionCopied{Session: copyID, Bytes: 7}, nil)
+
+	w := r.origin.nextWorker()
+	if w.req.SessionID != copyID || w.req.LaunchRequestID != launchID || w.req.Name != "picked" || w.req.Linked {
+		t.Fatalf("launch = %+v, want a resume of %s under %s", w.req, copyID, launchID)
+	}
+	got := readFrame(t, c)
+	if got.ID != "here" || got.Error != nil || got.RequestID != launchID || got.Instance == nil || got.Instance.SessionID != copyID || got.Instance.Node != "" {
+		t.Fatalf("start = %+v (error %v), want the copy resumed here", got, got.Error)
+	}
+	wantPull(t, got, SessionPull{From: "n64", Session: session, Copy: copyID, Running: true, Bytes: 7})
+	// The launch releases its ID just after it replies.
+	awaitNothingHeld(t, origin)
+
+	mustSend(t, c, Frame{Type: TypeStartInstance, ID: "fails", RequestID: newLaunchID(), CWD: r.origin.cwd, SessionID: session, SessionNode: "n64"})
+	nextCopy(t, copies).finish(SessionCopied{}, errors.New("node disk full"))
+	got = readFrame(t, c)
+	wantMessage(t, got, "fails", CodeCopyFailed, "node disk full")
+	if got.Pull != nil {
+		t.Fatalf("failed copy reported %+v", got.Pull)
+	}
+	noneWithin(t, r.origin.workers, "launch after a failed copy")
+	awaitNothingHeld(t, origin)
+}
+
+func TestStartHereRefusals(t *testing.T) {
+	session := uuid.NewString()
+	r, copies, c, _ := copyHere(t, session)
+	start := func(id, from string) Frame {
+		return Frame{Type: TypeStartInstance, ID: id, RequestID: newLaunchID(), CWD: r.origin.cwd, SessionID: session, SessionNode: from}
+	}
+	wantMessage(t, request(t, c, start("local", LocalNodeName)), "local", CodeInvalidFrame, "the saved session is already on local; resume it without session_node")
+	wantMessage(t, request(t, c, start("elsewhere", "elsewhere")), "elsewhere", CodeNotFound, "node not found")
+	wantMessage(t, request(t, r.client(), start("plain", "n64")), "plain", CodeNotFound, "node not found")
+	unclean := start("unclean", "n64")
+	unclean.CWD += "/../" + filepath.Base(r.origin.cwd)
+	wantMessage(t, request(t, c, unclean), "unclean", CodeInvalidFrame, "clean absolute project directory required")
+	noCopies(t, copies)
+}
+
+func TestStartHereClientLeavingDuringTheCopy(t *testing.T) {
+	session := uuid.NewString()
+	r, copies, _, origin := copyHere(t, session)
+	leaving := r.client(OperationInstanceNodes)
+	mustSend(t, leaving, Frame{Type: TypeStartInstance, ID: "here", RequestID: newLaunchID(), CWD: r.origin.cwd, SessionID: session, SessionNode: "n64"})
+	call := nextCopy(t, copies)
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitContextDone(t, call.ctx, "copy for a departed client")
+	awaitNothingHeld(t, origin)
+	noneWithin(t, r.origin.workers, "launch for a departed client")
 }

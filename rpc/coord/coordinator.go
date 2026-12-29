@@ -140,6 +140,7 @@ type coordinator struct {
 
 	projectSync ProjectSyncFunc
 	syncTimeout time.Duration
+	sessionCopy SessionCopyFunc
 
 	nodeLease   NodeLeaseFunc
 	nodeCommand NodeCommandFunc
@@ -181,6 +182,8 @@ type coordinator struct {
 	// validating counts starts whose directory check holds a launch slot.
 	validating int
 	stopping   int
+	// copies counts the starts holding a session copy slot.
+	copies int
 }
 
 type client struct {
@@ -223,6 +226,8 @@ type pendingRef struct {
 	routeID    string
 	// node names the node a request was routed to.
 	node string
+	// gather collects an all_nodes list_sessions.
+	gather *sessionGather
 }
 
 type route struct {
@@ -668,7 +673,7 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 			TypeStopInstance, OperationSavedSessionLaunch,
 		)
 		if co.sessionList != nil {
-			ops = append(ops, TypeListSessions)
+			ops = append(ops, TypeListSessions, OperationNodeSessions)
 		}
 		if co.isolated && !co.unsandboxed && co.peerStarts != nil {
 			ops = append(ops, OperationNodeStart)
@@ -700,6 +705,9 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		}
 		if co.sessionList != nil {
 			ops = append(ops, TypeListSessions)
+		}
+		if co.peers != nil && co.sessionList != nil && co.sessionCopy != nil {
+			ops = append(ops, OperationNodeSessions)
 		}
 	}
 	return ops
@@ -1444,6 +1452,9 @@ func (co *coordinator) authorizePeer(f Frame) *Error {
 	if f.NoSync {
 		return &Error{Code: CodeInvalidFrame, Message: "a node link never sends no_sync"}
 	}
+	if f.SessionNode != "" {
+		return &Error{Code: CodeInvalidFrame, Message: "a node link never sends session_node"}
+	}
 	controls := f.Type == TypeAttach || f.Type == TypeCommand || f.Type == TypeStopInstance || f.Type == TypeStartInstance
 	if controls && !co.isolated {
 		return &Error{Code: CodeUnauthorized, Message: "this node can't isolate its instances; control them on that machine"}
@@ -1512,8 +1523,19 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 		co.startOnNode(c, f)
 		return
 	}
+	if f.SessionNode != "" {
+		co.startCopyHere(c, f)
+		return
+	}
+	co.startLocal(c, f)
+}
+
+// startLocal starts f on this machine, or answers it with the worker that
+// already serves its launch request ID or session. Every reply carries
+// f.Pull. It requires co.mu.
+func (co *coordinator) startLocal(c *client, f Frame) {
 	if e := admit(c, f.ID); e != nil {
-		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e})
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e, Pull: f.Pull})
 		return
 	}
 	// A registered worker answers a retry even while its launch is still
@@ -1548,7 +1570,7 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 				return
 			}
 			inst := co.instanceSummary(c, w)
-			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: inst.ID, SessionID: inst.SessionID, Instance: &inst})
+			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: inst.ID, SessionID: inst.SessionID, Instance: &inst, Pull: f.Pull})
 			return
 		}
 		if _, starting := co.startingSessions[f.SessionID]; starting {
@@ -1578,7 +1600,7 @@ func (co *coordinator) reconcileLaunch(c *client, f Frame, w *worker) {
 		return
 	}
 	inst := w.instance
-	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: inst.ID, SessionID: inst.SessionID, Instance: &inst})
+	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: inst.ID, SessionID: inst.SessionID, Instance: &inst, Pull: f.Pull})
 }
 
 // projectDir validates dir off the coordinator lock. The caller holds a
@@ -1635,7 +1657,7 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 			refusal = co.settleTrust(cwd, answer)
 		}
 	}
-	reply := Frame{ID: requestID, RequestID: f.RequestID}
+	reply := Frame{ID: requestID, RequestID: f.RequestID, Pull: f.Pull}
 
 	co.mu.Lock()
 	co.validating--
@@ -1690,10 +1712,10 @@ func (co *coordinator) runLaunch(c *client, f Frame, id string) {
 	}
 	if err != nil {
 		msg := boundedText(strings.ReplaceAll(err.Error(), pl.token, "[redacted]"))
-		send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, Error: &Error{Code: CodeLaunchFailed, Message: msg}})
+		send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, Error: &Error{Code: CodeLaunchFailed, Message: msg}, Pull: f.Pull})
 		return
 	}
-	send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, SessionID: inst.SessionID, Instance: &inst})
+	send(c.link, Frame{Type: TypeResponse, ID: requestID, RequestID: f.RequestID, InstanceID: id, SessionID: inst.SessionID, Instance: &inst, Pull: f.Pull})
 }
 
 // checkPeerStart decides, off the coordinator lock, whether a peer may
@@ -2119,8 +2141,10 @@ func admit(c *client, requestID string) *Error {
 	return nil
 }
 
+// replyError refuses f. A start that continues a copied session carries the
+// copy in f.Pull, so every refusal of it reports the copy.
 func replyError(c *client, f Frame, code, msg string) {
-	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}})
+	send(c.link, errorReply(f, code, msg))
 }
 
 // send queues f on link. A frame that outgrew MaxFrameBytes in transit, such

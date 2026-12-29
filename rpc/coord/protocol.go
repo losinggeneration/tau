@@ -114,6 +114,18 @@ const OperationInstanceNodes = "instance_nodes"
 // carries no trust is launched as if it had answered TrustNo.
 const OperationNodeStart = "start_on_node"
 
+// OperationNodeSessions advertises saved sessions across nodes. A
+// coordinator sends it to a client that opted into instance_nodes: it
+// answers list_sessions with all_nodes from this machine and every node,
+// and copies a saved session for a start_instance with session_node. A node
+// sends it to a peer: it answers the peer's list_sessions with all_nodes,
+// adding parent_node to each summary.
+const OperationNodeSessions = "node_sessions"
+
+// LocalNodeName names, wherever a node name is accepted, the machine of the
+// coordinator that reads it. No configured node may use it.
+const LocalNodeName = "local"
+
 // Answers to a trust_required refusal.
 const (
 	TrustYes = "yes"
@@ -208,6 +220,9 @@ const (
 	// was launched. Send the start again with trust set. Only a client or
 	// peer whose hello listed start_on_node is ever refused with it.
 	CodeTrustRequired = "trust_required"
+	// CodeCopyFailed reports a saved session that couldn't be copied to the
+	// machine a start_instance with session_node continues it on.
+	CodeCopyFailed = "copy_failed"
 )
 
 // Stages a command_update may report.
@@ -369,6 +384,53 @@ type Frame struct {
 	// Trust answers a trust_required refusal: TrustYes or TrustNo. Only on a
 	// start_instance that names a node, or from a peer.
 	Trust string `json:"trust,omitempty"`
+	// AllNodes asks a list_sessions without node for every machine's
+	// sessions: from a client, this machine's and every node's; from a peer,
+	// this machine's with ParentNode filled. Without it a reply's summaries
+	// never carry Node or ParentNode.
+	AllNodes bool `json:"all_nodes,omitempty"`
+	// SessionSources reports, on the reply to a client's all_nodes
+	// list_sessions, each machine asked: LocalNodeName first, then the
+	// nodes by name.
+	SessionSources []SessionSource `json:"session_sources,omitempty"`
+	// SessionNode names where the saved session a start_instance resumes is:
+	// LocalNodeName or a configured node, other than where the instance
+	// starts. The session is copied there first and the copy resumed. Only
+	// on a start_instance with session_id, and never from a peer.
+	SessionNode string `json:"session_node,omitempty"`
+	// Pull reports the copy a start with session_node made, on every reply
+	// once the copy exists, also when the start then failed.
+	Pull *SessionPull `json:"pull,omitempty"`
+}
+
+// SessionSource is one machine an all_nodes list_sessions asked. Error says
+// why it contributed no sessions.
+type SessionSource struct {
+	Node  string `json:"node"`
+	Error *Error `json:"error,omitempty"`
+}
+
+// SessionPull describes the copy of a saved session that a start continued.
+type SessionPull struct {
+	// From is where the session was: LocalNodeName or a configured node.
+	From string `json:"from"`
+	// Session is the copied session's ID and Copy the new session's.
+	Session string `json:"session"`
+	Copy    string `json:"copy"`
+	// Running says an instance was working in the session, so the copy holds
+	// what it had saved when the copy was made.
+	Running bool  `json:"running,omitempty"`
+	Bytes   int64 `json:"bytes,omitempty"`
+}
+
+func (p *SessionPull) validate() error {
+	if len(p.From) > maxIDBytes || len(p.Session) > maxIDBytes || len(p.Copy) > maxIDBytes {
+		return fmt.Errorf("%w: session copy field exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
+	}
+	if p.Bytes < 0 {
+		return fmt.Errorf("%w: negative session copy size", ErrInvalidFrame)
+	}
+	return nil
 }
 
 // SessionSummary describes one saved session.
@@ -388,6 +450,12 @@ type SessionSummary struct {
 	PinnedAt     string        `json:"pinned_at,omitempty"`
 	Tokens       SessionTokens `json:"tokens,omitzero"`
 	ParentID     string        `json:"parent_id,omitempty"`
+	// Node is where the session is saved: LocalNodeName or a configured
+	// node. Only a reply to a client's all_nodes list_sessions sets it.
+	Node string `json:"node,omitempty"`
+	// ParentNode is the machine a copied session came from, as the machine
+	// that made the copy names it. Only an all_nodes reply carries it.
+	ParentNode string `json:"parent_node,omitempty"`
 }
 
 // SessionTokens counts the tokens a saved session used.
@@ -416,7 +484,7 @@ func (s *SessionSummary) validate() error {
 }
 
 func (s *SessionSummary) idFields() []*string {
-	return []*string{&s.ID, &s.Model, &s.Status, &s.ParentID, &s.Created, &s.LastModified, &s.PinnedAt}
+	return []*string{&s.ID, &s.Model, &s.Status, &s.ParentID, &s.Created, &s.LastModified, &s.PinnedAt, &s.Node, &s.ParentNode}
 }
 
 // BoundSessions returns the MaxListedSessions most recently modified of
@@ -836,7 +904,7 @@ func (f *Frame) validate() error {
 	if !isFrameType(f.Type) {
 		return fmt.Errorf("%w: unknown type %.32q", ErrInvalidFrame, f.Type)
 	}
-	for _, s := range []string{f.ID, f.Role, f.Generation, f.InstanceID, f.SessionID, f.ClientID, f.Token, f.RequestID, f.Node, f.Action} {
+	for _, s := range []string{f.ID, f.Role, f.Generation, f.InstanceID, f.SessionID, f.ClientID, f.Token, f.RequestID, f.Node, f.Action, f.SessionNode} {
 		if len(s) > maxIDBytes {
 			return fmt.Errorf("%w: identifier exceeds %d bytes", ErrInvalidFrame, maxIDBytes)
 		}
@@ -849,6 +917,28 @@ func (f *Frame) validate() error {
 	}
 	if (f.NoSync || f.Trust != "") && f.Type != TypeStartInstance {
 		return fmt.Errorf("%w: no_sync and trust are only for start_instance", ErrInvalidFrame)
+	}
+	if f.AllNodes && (f.Type != TypeListSessions || f.Node != "") {
+		return fmt.Errorf("%w: all_nodes is only for list_sessions without node", ErrInvalidFrame)
+	}
+	if f.SessionNode != "" && (f.Type != TypeStartInstance || f.SessionID == "") {
+		return fmt.Errorf("%w: session_node is only for start_instance with session_id", ErrInvalidFrame)
+	}
+	if (f.Pull != nil || len(f.SessionSources) > 0) && f.Type != TypeResponse {
+		return fmt.Errorf("%w: pull and session_sources are only for responses", ErrInvalidFrame)
+	}
+	if f.Pull != nil {
+		if err := f.Pull.validate(); err != nil {
+			return err
+		}
+	}
+	if len(f.SessionSources) > maxNodes {
+		return fmt.Errorf("%w: more than %d session sources", ErrInvalidFrame, maxNodes)
+	}
+	for _, s := range f.SessionSources {
+		if len(s.Node) > maxIDBytes || (s.Error != nil && (len(s.Error.Code) > maxIDBytes || len(s.Error.Message) > maxTextBytes)) {
+			return fmt.Errorf("%w: session source exceeds limits", ErrInvalidFrame)
+		}
 	}
 	if f.Position != nil && (len(f.Position.InstanceID) > maxIDBytes || len(f.Position.Epoch) > maxIDBytes) {
 		return fmt.Errorf("%w: event position exceeds limits", ErrInvalidFrame)

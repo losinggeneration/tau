@@ -2218,9 +2218,9 @@ func TestNodeStartRetryAnsweredInconclusivelyStaysLost(t *testing.T) {
 func TestLostStartsAreBounded(t *testing.T) {
 	co := &coordinator{}
 	for i := range maxLostStarts + 1 {
-		co.rememberLostStart(Peer{Name: "n64"}, fmt.Sprintf("launch-%d", i))
+		co.rememberLostStart(Peer{Name: "n64"}, fmt.Sprintf("launch-%d", i), nil)
 	}
-	co.rememberLostStart(Peer{Name: "pi"}, "launch-pi")
+	co.rememberLostStart(Peer{Name: "pi"}, "launch-pi", nil)
 	if len(co.lostStarts) != maxLostStarts {
 		t.Fatalf("%d lost starts remembered, want %d", len(co.lostStarts), maxLostStarts)
 	}
@@ -2233,8 +2233,406 @@ func TestLostStartsAreBounded(t *testing.T) {
 	if !slices.Equal(co.lostStarts, kept) {
 		t.Fatalf("lost starts after forgetting n64 = %+v, want %+v kept", co.lostStarts, kept)
 	}
-	co.rememberLostStart(Peer{Name: "n64"}, "launch-later")
+	co.rememberLostStart(Peer{Name: "n64"}, "launch-later", nil)
 	if len(co.lostStarts) != maxLostStarts || !co.startLost("n64", "launch-later") || co.startLost("n64", "launch-2") {
 		t.Fatalf("lost starts = %+v, want the newest %d", co.lostStarts, maxLostStarts)
+	}
+}
+
+// copyCall is one call of the fake session copy. The test ends it with
+// finish, or the call ends with its context.
+type copyCall struct {
+	ctx  context.Context
+	req  SessionCopy
+	done chan copyResult
+}
+
+type copyResult struct {
+	copied SessionCopied
+	err    error
+}
+
+func (c *copyCall) finish(copied SessionCopied, err error) {
+	c.done <- copyResult{copied, err}
+}
+
+// fakeCopy hands each call to calls and waits for the test to finish it.
+func fakeCopy(calls chan<- *copyCall) SessionCopyFunc {
+	return func(ctx context.Context, req SessionCopy) (SessionCopied, error) {
+		call := &copyCall{ctx: ctx, req: req, done: make(chan copyResult, 1)}
+		calls <- call
+		select {
+		case r := <-call.done:
+			return r.copied, r.err
+		case <-ctx.Done():
+			return SessionCopied{}, ctx.Err()
+		}
+	}
+}
+
+func nextCopy(t *testing.T, calls <-chan *copyCall) *copyCall {
+	t.Helper()
+	select {
+	case call := <-calls:
+		return call
+	case <-time.After(testTimeout):
+		t.Fatal("session copy was not called")
+		return nil
+	}
+}
+
+func noCopies(t *testing.T, calls <-chan *copyCall) {
+	t.Helper()
+	select {
+	case call := <-calls:
+		t.Fatalf("session copy called with %+v", call.req)
+	default:
+	}
+}
+
+func wantPull(t *testing.T, got Frame, want SessionPull) {
+	t.Helper()
+	if got.Pull == nil || *got.Pull != want {
+		t.Fatalf("reply pull = %+v, want %+v", got.Pull, want)
+	}
+}
+
+// awaitNodeListed returns once co applied the first listing of the node
+// named name.
+func awaitNodeListed(t *testing.T, co *coordinator, name string) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		co.mu.Lock()
+		r := co.nodeRoutes[name]
+		listed := r != nil && r.listed
+		co.mu.Unlock()
+		if listed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("origin never applied %s's listing", name)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// copyRig is an origin with the fake sync and session copy, linked to n64,
+// which starts instances for it, to pi, and to down, which is unreachable.
+type copyRig struct {
+	r      *nodeRig
+	n64    *scriptNode
+	s      *scriptLink
+	syncs  chan *syncCall
+	copies chan *copyCall
+	c      *Link
+	origin *coordinator
+}
+
+var (
+	n64Peer = Peer{Name: "n64", Destination: "n64.local"}
+	piPeer  = Peer{Name: "pi", Destination: "pi.local"}
+)
+
+func copyableNode(t *testing.T, n64Listed, piListed []Instance, opts ...RecoverableOption) *copyRig {
+	t.Helper()
+	n64 := newScriptNode("first", nodeStartOps...)
+	pi := newScriptNode("pi", TypeListNodes, TypeWatchInstances)
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		switch p.Name {
+		case "pi":
+			return pipeDialer(pi.serve)(ctx, p)
+		case "down":
+			return nil, &PeerDialError{State: NodeUnreachable, Err: errors.New("SSH couldn't reach the node")}
+		}
+		return pipeDialer(n64.serve)(ctx, p)
+	}
+	cr := &copyRig{n64: n64, syncs: make(chan *syncCall, 16), copies: make(chan *copyCall, 16)}
+	coordinators := make(chan *coordinator, 1)
+	base := []RecoverableOption{
+		WithProjectSync(fakeSync(cr.syncs)), WithSessionCopy(fakeCopy(cr.copies)), WithSessionList(noSessions),
+		func(co *coordinator) { coordinators <- co },
+	}
+	cr.r = newNodeRig(t, dial, append(base, opts...)...)
+	cr.r.config.mu.Lock()
+	cr.r.config.peers = append(cr.r.config.peers, piPeer, Peer{Name: "down", Destination: "down.local"})
+	cr.r.config.mu.Unlock()
+	cr.origin = <-coordinators
+	cr.s = n64.next(t)
+	cr.s.list(t, n64Listed...)
+	pi.next(t).list(t, piListed...)
+	awaitNodeListed(t, cr.origin, "n64")
+	awaitNodeListed(t, cr.origin, "pi")
+	cr.c = cr.r.client(OperationInstanceNodes, OperationNodeStart)
+	return cr
+}
+
+// copyStart is a start on n64 that continues session from the machine
+// named from.
+func copyStart(id, launchID, session, from string) Frame {
+	return Frame{Type: TypeStartInstance, ID: id, RequestID: launchID, CWD: "/work/a", Node: "n64", SessionID: session, SessionNode: from}
+}
+
+// wantNoCopyHeld fails unless co holds nothing for a start: no gate entry,
+// launch ID or copy slot.
+func wantNoCopyHeld(t *testing.T, co *coordinator) {
+	t.Helper()
+	wantNothingHeld(t, co)
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	if co.copies != 0 {
+		t.Fatalf("%d copy slots held, want none", co.copies)
+	}
+}
+
+func TestNodeStartCopiesThenSyncsThenResumes(t *testing.T) {
+	cr := copyableNode(t, nil, nil, WithNodeDirectory(func(_ Peer, dir string) string { return filepath.Join("/mirror", dir) }))
+	session, launchID := uuid.NewString(), newLaunchID()
+	f := copyStart("start", launchID, session, LocalNodeName)
+	f.Name = "picked"
+	mustSend(t, cr.c, f)
+	call := nextCopy(t, cr.copies)
+	if call.req.From != nil || call.req.To == nil || *call.req.To != n64Peer || call.req.SessionID != session || call.req.CWD != "/work/a" {
+		t.Fatalf("copy request = %+v (to %+v), want %s from this machine to n64 in /work/a", call.req, call.req.To, session)
+	}
+	noCalls(t, cr.syncs)
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts before the copy ended", n)
+	}
+	copyID := uuid.NewString()
+	call.finish(SessionCopied{Session: copyID, Bytes: 42}, nil)
+
+	push := nextCall(t, cr.syncs)
+	if want := (SyncRequest{Peer: n64Peer, Action: SyncPush, Directory: "/work/a"}); push.req != want {
+		t.Fatalf("sync request = %+v, want %+v", push.req, want)
+	}
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts before the push ended", n)
+	}
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/mirror/work/a"}}, DurationMS: 3}
+	push.finish(report, nil)
+
+	start := cr.s.expect(t, TypeStartInstance)
+	if start.SessionID != copyID || start.SessionNode != "" || start.CWD != "/mirror/work/a" || start.RequestID != launchID || start.Name != "picked" {
+		t.Fatalf("relayed start = %+v, want a resume of %s in /mirror/work/a", start, copyID)
+	}
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: start.CWD, LinkState: LinkConnected, LaunchRequestID: launchID}
+	cr.s.answerStart(t, start, inst)
+	got := readFrame(t, cr.c)
+	wantStarted(t, got, "start", inst)
+	wantReport(t, got, report)
+	wantPull(t, got, SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 42})
+	noCopies(t, cr.copies)
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestNodeStartCopyWithoutAPush(t *testing.T) {
+	session := uuid.NewString()
+	for name, tc := range map[string]struct {
+		n64Listed []Instance
+		noSync    bool
+	}{
+		"no_sync": {noSync: true},
+		"an instance of the node in the directory": {n64Listed: []Instance{{ID: "there", SessionID: "other", CWD: "/work/a", LinkState: LinkConnected}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cr := copyableNode(t, tc.n64Listed, []Instance{{ID: "busy", SessionID: session, CWD: "/work/a", LinkState: LinkConnected}})
+			f := copyStart("start", newLaunchID(), session, "pi")
+			f.NoSync = tc.noSync
+			mustSend(t, cr.c, f)
+			call := nextCopy(t, cr.copies)
+			if call.req.From == nil || *call.req.From != piPeer || call.req.To == nil || *call.req.To != n64Peer {
+				t.Fatalf("copy request from %+v to %+v, want pi to n64", call.req.From, call.req.To)
+			}
+			copyID := uuid.NewString()
+			call.finish(SessionCopied{Session: copyID}, nil)
+			start := cr.s.expect(t, TypeStartInstance)
+			if start.SessionID != copyID || start.NoSync {
+				t.Fatalf("relayed start = %+v, want a resume of %s", start, copyID)
+			}
+			noCalls(t, cr.syncs)
+			inst := Instance{ID: "resumed", SessionID: copyID, CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: f.RequestID}
+			cr.s.answerStart(t, start, inst)
+			got := readFrame(t, cr.c)
+			wantStarted(t, got, "start", inst)
+			if got.Sync != nil {
+				t.Fatalf("reply carries sync %+v without a push", got.Sync)
+			}
+			wantPull(t, got, SessionPull{From: "pi", Session: session, Copy: copyID, Running: true})
+			wantNoCopyHeld(t, cr.origin)
+		})
+	}
+}
+
+func TestNodeStartCopyFailureStartsNothing(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	for name, tc := range map[string]struct {
+		err  error
+		code string
+		msg  string
+	}{
+		"plain error":       {err: errors.New("disk full"), code: CodeCopyFailed, msg: "disk full"},
+		"coordinator error": {err: &Error{Code: CodeNotFound, Message: "no such session"}, code: CodeNotFound, msg: "no such session"},
+		"no new ID":         {code: CodeCopyFailed, msg: "the copy returned no new canonical session ID"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustSend(t, cr.c, copyStart("start", newLaunchID(), uuid.NewString(), LocalNodeName))
+			nextCopy(t, cr.copies).finish(SessionCopied{}, tc.err)
+			got := readFrame(t, cr.c)
+			wantMessage(t, got, "start", tc.code, tc.msg)
+			if got.Pull != nil || got.Sync != nil {
+				t.Fatalf("failed copy reported pull %+v and sync %+v", got.Pull, got.Sync)
+			}
+			noCalls(t, cr.syncs)
+			if n := cr.r.count(TypeStartInstance); n != 0 {
+				t.Fatalf("origin relayed %d starts after a failed copy", n)
+			}
+			wantNoCopyHeld(t, cr.origin)
+		})
+	}
+}
+
+func TestNodeStartTrustRefusalAfterACopyCarriesIt(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	session, launchID := uuid.NewString(), newLaunchID()
+	f := copyStart("start", launchID, session, LocalNodeName)
+	f.NoSync = true
+	mustSend(t, cr.c, f)
+	copyID := uuid.NewString()
+	nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID, Bytes: 5}, nil)
+	start := cr.s.expect(t, TypeStartInstance)
+	refusal := Error{Code: CodeTrustRequired, Message: "/work/a holds project settings or extensions that this machine hasn't been told to trust"}
+	mustSend(t, cr.s.link, Frame{Type: TypeResponse, ID: start.ID, RequestID: launchID, Error: &refusal})
+	got := readFrame(t, cr.c)
+	wantMessage(t, got, "start", refusal.Code, refusal.Message)
+	pull := SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 5}
+	wantPull(t, got, pull)
+	wantNoCopyHeld(t, cr.origin)
+
+	again := Frame{Type: TypeStartInstance, ID: "again", RequestID: launchID, CWD: "/work/a", Node: "n64", SessionID: copyID, Trust: TrustYes}
+	mustSend(t, cr.c, again)
+	trusted := cr.s.expect(t, TypeStartInstance)
+	if trusted.SessionID != copyID || trusted.Trust != TrustYes || trusted.RequestID != launchID {
+		t.Fatalf("relayed retry = %+v, want a trusted resume of %s", trusted, copyID)
+	}
+	noCopies(t, cr.copies)
+	noCalls(t, cr.syncs)
+	inst := Instance{ID: "resumed", SessionID: copyID, LinkState: LinkConnected, LaunchRequestID: launchID}
+	cr.s.answerStart(t, trusted, inst)
+	wantStarted(t, readFrame(t, cr.c), "again", inst)
+}
+
+func TestNodeStartCopyRefusals(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	session := uuid.NewString()
+	for _, tc := range []struct {
+		from, code, msg string
+	}{
+		{from: "elsewhere", code: CodeNotFound, msg: "node not found"},
+		{from: "down", code: CodeUnavailable, msg: "node down is unreachable"},
+		{from: "n64", code: CodeInvalidFrame, msg: "the saved session is already on n64; resume it without session_node"},
+	} {
+		wantMessage(t, request(t, cr.c, copyStart(tc.from, newLaunchID(), session, tc.from)), tc.from, tc.code, tc.msg)
+	}
+	noCopies(t, cr.copies)
+
+	held := make([]*copyCall, 0, maxCopies)
+	for i := range maxCopies {
+		f := copyStart(fmt.Sprintf("held-%d", i), newLaunchID(), session, LocalNodeName)
+		f.CWD = fmt.Sprintf("/work/%d", i)
+		mustSend(t, cr.c, f)
+		held = append(held, nextCopy(t, cr.copies))
+	}
+	over := copyStart("over", newLaunchID(), session, LocalNodeName)
+	over.CWD = "/work/over"
+	wantMessage(t, request(t, cr.c, over), "over", CodeLimitExceeded, fmt.Sprintf("at most %d saved sessions may be copied at once", maxCopies))
+	for i, call := range held {
+		call.finish(SessionCopied{}, errors.New("stopped by the test"))
+		wantError(t, readFrame(t, cr.c), fmt.Sprintf("held-%d", i), CodeCopyFailed)
+	}
+	noCalls(t, cr.syncs)
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d refused starts", n)
+	}
+	wantNoCopyHeld(t, cr.origin)
+
+	plain := copyableNode(t, nil, nil, WithSessionCopy(nil))
+	wantMessage(t, request(t, plain.c, copyStart("off", newLaunchID(), session, LocalNodeName)), "off", CodeUnavailable,
+		"copying saved sessions between machines is unavailable here")
+}
+
+func TestNodeStartCopyRetryAfterALostLinkResumesTheCopy(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	session, launchID := uuid.NewString(), newLaunchID()
+	mustSend(t, cr.c, copyStart("start", launchID, session, LocalNodeName))
+	copyID := uuid.NewString()
+	nextCopy(t, cr.copies).finish(SessionCopied{Session: copyID, Bytes: 9}, nil)
+	report := SyncReport{Roots: []SyncRoot{{Directory: "/work/a", Target: "/work/a"}}, DurationMS: 1}
+	nextCall(t, cr.syncs).finish(report, nil)
+	cr.s.expect(t, TypeStartInstance)
+	if err := cr.s.link.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pull := SessionPull{From: LocalNodeName, Session: session, Copy: copyID, Bytes: 9}
+	lost := readFrame(t, cr.c)
+	wantError(t, lost, "start", CodeOutcomeUnknown)
+	wantPull(t, lost, pull)
+	s := cr.n64.next(t)
+	s.list(t)
+	awaitNodeListed(t, cr.origin, "n64")
+
+	mustSend(t, cr.c, copyStart("retry", launchID, session, LocalNodeName))
+	retry := s.expect(t, TypeStartInstance)
+	if retry.SessionID != copyID || retry.RequestID != launchID || retry.SessionNode != "" {
+		t.Fatalf("relayed retry = %+v, want a resume of %s under %s", retry, copyID, launchID)
+	}
+	noCopies(t, cr.copies)
+	noCalls(t, cr.syncs)
+	inst := Instance{ID: "resumed", SessionID: copyID, CWD: "/work/a", LinkState: LinkConnected, LaunchRequestID: launchID}
+	s.answerStart(t, retry, inst)
+	got := readFrame(t, cr.c)
+	wantStarted(t, got, "retry", inst)
+	wantPull(t, got, pull)
+	cr.origin.mu.Lock()
+	stillLost := cr.origin.startLost("n64", launchID)
+	cr.origin.mu.Unlock()
+	if stillLost {
+		t.Fatal("start still recorded as lost after the node answered")
+	}
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestNodeStartCopyOfADepartedClientStartsNothing(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	leaving := cr.r.client(OperationInstanceNodes, OperationNodeStart)
+	mustSend(t, leaving, copyStart("start", newLaunchID(), uuid.NewString(), LocalNodeName))
+	call := nextCopy(t, cr.copies)
+	if err := leaving.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitContextDone(t, call.ctx, "copy for a departed client")
+	awaitNothingHeld(t, cr.origin)
+	noCalls(t, cr.syncs)
+	if n := cr.r.count(TypeStartInstance); n != 0 {
+		t.Fatalf("origin relayed %d starts for a departed client", n)
+	}
+}
+
+// awaitNothingHeld polls until co holds nothing for a start, as
+// wantNoCopyHeld checks.
+func awaitNothingHeld(t *testing.T, co *coordinator) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		co.mu.Lock()
+		held := co.copies != 0 || len(co.gate.dirs) != 0 || co.gate.syncs != 0 || len(co.startingIDs) != 0
+		co.mu.Unlock()
+		if !held {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("origin still holds a copy slot, gate entry or launch ID")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

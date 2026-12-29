@@ -421,6 +421,42 @@ func (c *CoordinatedClient) ListSessions(ctx context.Context, node, cwd string) 
 	return reply.Sessions, nil
 }
 
+// CanListAllSessions reports whether the coordinator lists the saved
+// sessions of every node at once and continues a saved session of another
+// machine (it advertised node_sessions).
+func (c *CoordinatedClient) CanListAllSessions() bool {
+	return slices.Contains(c.welcome.Operations, coord.OperationNodeSessions)
+}
+
+// AllSessions is the saved sessions of a project on every machine.
+type AllSessions struct {
+	// Sessions is newest first, each with Node set to coord.LocalNodeName or
+	// the node it is saved on.
+	Sessions []coord.SessionSummary
+	// Sources reports each machine asked, coord.LocalNodeName first, with
+	// an error for one that contributed no sessions.
+	Sources []coord.SessionSource
+}
+
+// ListAllSessions lists the sessions saved for the project at cwd, a
+// directory on the coordinator's machine, there and on every node.
+func (c *CoordinatedClient) ListAllSessions(ctx context.Context, cwd string) (AllSessions, error) {
+	if !c.CanListAllSessions() {
+		return AllSessions{}, errors.New("this coordinator can't list the saved sessions of other nodes; update the daemon")
+	}
+	switch {
+	case len(cwd) > maxFrameTextBytes:
+		return AllSessions{}, fmt.Errorf("list sessions: %w: directory exceeds %d bytes", coord.ErrInvalidFrame, maxFrameTextBytes)
+	case !filepath.IsAbs(cwd):
+		return AllSessions{}, fmt.Errorf("list sessions: directory %.80q must be absolute", cwd)
+	}
+	reply, err := c.request(ctx, coord.Frame{Type: coord.TypeListSessions, CWD: cwd, AllNodes: true})
+	if err != nil {
+		return AllSessions{}, err
+	}
+	return AllSessions{Sessions: reply.Sessions, Sources: reply.SessionSources}, nil
+}
+
 // LocateSession asks the coordinator which project owns a session ID or
 // unique prefix. hint is the client's directory and may be empty.
 func (c *CoordinatedClient) LocateSession(ctx context.Context, ref, hint string) (id, project string, err error) {
@@ -981,15 +1017,25 @@ func (c *CoordinatedClient) NewStartRequestID() string {
 	return id.String()
 }
 
-// NodeStart describes an instance to start on another node.
+// NodeStart describes an instance to start on another node, or on this
+// machine from a saved session of another node.
 type NodeStart struct {
-	// Node is the node's configured name.
+	// Node is the node's configured name. It may be empty with SessionNode,
+	// to start on the coordinator's own machine.
 	Node string
 	// Directory is the project directory: on this machine when the start
-	// syncs it first, on the node with NoSync or SessionID.
+	// syncs it first or sets SessionNode, on the node with NoSync or
+	// SessionID.
 	Directory string
-	// SessionID resumes a saved session of the node. A resume never syncs.
+	// SessionID resumes a saved session of the node. A resume never syncs,
+	// unless SessionNode is set.
 	SessionID string
+	// SessionNode is where the saved session SessionID is:
+	// coord.LocalNodeName or a configured node other than Node. The session
+	// is copied to Node, the project synced there unless NoSync, and the
+	// copy resumed. Send the same RequestID again after a trust_required
+	// refusal with SessionID set to the copy and SessionNode empty.
+	SessionNode string
 	// Name labels the instance.
 	Name string
 	// RequestID is the launch ID, from NewStartRequestID; empty generates
@@ -1013,6 +1059,9 @@ type NodeStarted struct {
 	// this request: an instance on the node already works in the directory,
 	// or the request repeats a launch ID the node was already asked to start.
 	Joined bool
+	// Pull reports the copy a start with SessionNode resumed. It is also set
+	// when the start failed after the copy.
+	Pull *coord.SessionPull
 }
 
 // CanStartOnNodes reports whether the coordinator starts new instances on
@@ -1025,7 +1074,8 @@ func (c *CoordinatedClient) CanStartOnNodes() bool {
 // register there. Unless the start resumes a saved session or sets NoSync,
 // the coordinator first syncs Directory to the node, which can take as long
 // as a sync does. A *coord.Error with Code coord.CodeTrustRequired means the
-// node needs a trust answer.
+// node needs a trust answer. With SessionNode set, the saved session is
+// copied first, and Node may be empty to start on the coordinator's machine.
 func (c *CoordinatedClient) StartOnNode(ctx context.Context, start NodeStart) (NodeStarted, error) {
 	f, err := c.nodeStartFrame(start)
 	if err != nil {
@@ -1033,7 +1083,8 @@ func (c *CoordinatedClient) StartOnNode(ctx context.Context, start NodeStart) (N
 	}
 	for {
 		started, err := c.startOnNode(ctx, f)
-		if start.SessionID == "" {
+		// A start that copies would copy again.
+		if start.SessionID == "" || start.SessionNode != "" {
 			return started, err
 		}
 		retry, waitErr := retryAfterBusy(ctx, err)
@@ -1054,10 +1105,16 @@ func (c *CoordinatedClient) nodeStartFrame(start NodeStart) (coord.Frame, error)
 	switch {
 	case !c.ShowsNodeInstances():
 		return coord.Frame{}, errors.New("this connection does not support instances on other nodes; start the instance on this machine instead")
+	case start.SessionNode != "":
+		if err := c.checkSessionNode(start); err != nil {
+			return coord.Frame{}, err
+		}
 	case (start.SessionID == "" || start.NoSync || start.Trust != "") && !c.CanStartOnNodes():
 		return coord.Frame{}, errors.New("this coordinator can only resume saved sessions on other nodes; update the daemon")
 	case start.Node == "":
 		return coord.Frame{}, errors.New("start on node: node name required; name one of the configured nodes")
+	}
+	switch {
 	case len(start.Node) > maxFrameIDBytes:
 		return coord.Frame{}, fmt.Errorf("start on node: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
 	case start.Trust != "" && start.Trust != coord.TrustYes && start.Trust != coord.TrustNo:
@@ -1070,33 +1127,64 @@ func (c *CoordinatedClient) nodeStartFrame(start NodeStart) (coord.Frame, error)
 		return coord.Frame{}, ErrInvalidRequestID
 	}
 	return coord.Frame{
-		Type:      coord.TypeStartInstance,
-		Node:      start.Node,
-		CWD:       start.Directory,
-		SessionID: start.SessionID,
-		Name:      start.Name,
-		RequestID: requestID,
-		NoSync:    start.NoSync,
-		Trust:     start.Trust,
+		Type:        coord.TypeStartInstance,
+		Node:        start.Node,
+		CWD:         start.Directory,
+		SessionID:   start.SessionID,
+		SessionNode: start.SessionNode,
+		Name:        start.Name,
+		RequestID:   requestID,
+		NoSync:      start.NoSync,
+		Trust:       start.Trust,
 	}, nil
+}
+
+// checkSessionNode refuses a start from a saved session of another machine
+// that the coordinator can't serve or would refuse.
+func (c *CoordinatedClient) checkSessionNode(start NodeStart) error {
+	target := start.Node
+	if target == "" {
+		target = coord.LocalNodeName
+	}
+	switch {
+	case !c.CanListAllSessions():
+		return errors.New("this coordinator can't continue a saved session of another machine; update the daemon")
+	case start.SessionID == "":
+		return errors.New("start from another node: saved session ID required")
+	case len(start.SessionNode) > maxFrameIDBytes:
+		return fmt.Errorf("start from another node: %w: node name exceeds %d bytes", coord.ErrInvalidFrame, maxFrameIDBytes)
+	case start.SessionNode == target:
+		return fmt.Errorf("start from another node: the saved session is already on %.64s; resume it without SessionNode", target)
+	case start.Node == "" && (start.NoSync || start.Trust != ""):
+		return errors.New("start from another node: NoSync and Trust are only for a start on another node")
+	}
+	return nil
 }
 
 // startOnNode sends one attempt of a start on a node. The sync report is
 // returned with any error the coordinator answered with.
 func (c *CoordinatedClient) startOnNode(ctx context.Context, f coord.Frame) (NodeStarted, error) {
 	reply, err := c.exchange(ctx, f)
-	started := NodeStarted{Sync: reply.Sync}
+	started := NodeStarted{Sync: reply.Sync, Pull: reply.Pull}
 	if err != nil {
 		return started, err
 	}
 	if reply.Instance == nil {
 		return started, fmt.Errorf("start on node: %w: reply missing instance", coord.ErrInvalidFrame)
 	}
-	if f.SessionID != "" && reply.Instance.SessionID != f.SessionID {
+	session := f.SessionID
+	if f.SessionNode != "" {
+		if reply.Pull == nil {
+			return started, fmt.Errorf("start from another node: %w: reply missing the copy", coord.ErrInvalidFrame)
+		}
+		session = reply.Pull.Copy
+	}
+	if session != "" && reply.Instance.SessionID != session {
 		return started, fmt.Errorf("start saved session: %w: reply names a different session", coord.ErrInvalidFrame)
 	}
 	started.Instance = reply.Instance
-	started.Joined = f.SessionID == "" && !f.NoSync && reply.Sync == nil
+	syncs := f.SessionID == "" || (f.SessionNode != "" && f.Node != "")
+	started.Joined = syncs && !f.NoSync && reply.Sync == nil
 	return started, nil
 }
 

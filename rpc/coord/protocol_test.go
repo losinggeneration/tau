@@ -113,6 +113,77 @@ func TestNodeStartFieldRules(t *testing.T) {
 	}
 }
 
+func TestSavedSessionFieldRules(t *testing.T) {
+	long := strings.Repeat("x", maxIDBytes+1)
+	for name, line := range map[string]string{
+		"all_nodes on another type":       `{"type":"list_instances","id":"1","all_nodes":true}`,
+		"all_nodes with a node":           `{"type":"list_sessions","id":"1","cwd":"/w","node":"n","all_nodes":true}`,
+		"session_node without session_id": `{"type":"start_instance","id":"1","node":"n","session_node":"pi"}`,
+		"session_node on another type":    `{"type":"start_unsafe_instance","id":"1","session_id":"s","session_node":"pi"}`,
+		"long session_node":               `{"type":"start_instance","id":"1","session_id":"s","session_node":"` + long + `"}`,
+		"pull on a request":               `{"type":"start_instance","id":"1","pull":{"from":"pi","session":"s","copy":"c"}}`,
+		"long pull copy":                  `{"type":"response","id":"1","pull":{"from":"pi","session":"s","copy":"` + long + `"}}`,
+		"negative pull bytes":             `{"type":"response","id":"1","pull":{"from":"pi","session":"s","copy":"c","bytes":-1}}`,
+		"unknown pull key":                `{"type":"response","id":"1","pull":{"from":"pi","session":"s","copy":"c","path":"/x"}}`,
+		"sources on a request":            `{"type":"list_sessions","id":"1","cwd":"/w","session_sources":[{"node":"local"}]}`,
+		"long source node":                `{"type":"response","id":"1","session_sources":[{"node":"` + long + `"}]}`,
+		"too many sources":                `{"type":"response","id":"1","session_sources":[` + strings.Repeat(`{"node":"n"},`, maxNodes) + `{"node":"n"}]}`,
+		"long session node":               `{"type":"response","id":"1","sessions":[{"id":"s","node":"` + long + `"}]}`,
+		"long session parent node":        `{"type":"response","id":"1","sessions":[{"id":"s","parent_node":"` + long + `"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%.80s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		line string
+		want Frame
+	}{
+		"all_nodes": {`{"type":"list_sessions","id":"1","cwd":"/w","all_nodes":true}`, Frame{Type: TypeListSessions, ID: "1", CWD: "/w", AllNodes: true}},
+		"session_node": {
+			`{"type":"start_instance","id":"1","session_id":"s","session_node":"local","node":"n"}`,
+			Frame{Type: TypeStartInstance, ID: "1", SessionID: "s", SessionNode: LocalNodeName, Node: "n"},
+		},
+		"reply": {
+			`{"type":"response","id":"1","sessions":[{"id":"s","node":"pi","parent_node":"local"}],"session_sources":[{"node":"local"},{"node":"pi","error":{"code":"unavailable"}}],"pull":{"from":"pi","session":"s","copy":"c","running":true,"bytes":9}}`,
+			Frame{
+				Type: TypeResponse, ID: "1", Sessions: []SessionSummary{{ID: "s", Node: "pi", ParentNode: LocalNodeName}},
+				SessionSources: []SessionSource{{Node: LocalNodeName}, {Node: "pi", Error: &Error{Code: CodeUnavailable}}},
+				Pull:           &SessionPull{From: "pi", Session: "s", Copy: "c", Running: true, Bytes: 9},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := decodeFrame([]byte(tc.line))
+			if err != nil {
+				t.Fatalf("decodeFrame(%s): %v", tc.line, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("decoded %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	data, err := json.Marshal(Frame{Type: TypeResponse, ID: "1", Sessions: []SessionSummary{{ID: "s"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"all_nodes", "session_node", "session_sources", "pull", `"node"`, "parent_node"} {
+		if strings.Contains(string(data), field) {
+			t.Fatalf("encoded frame %s includes empty field %s", data, field)
+		}
+	}
+}
+
+func TestBoundSessionsClipsNodes(t *testing.T) {
+	long := strings.Repeat("n", 2*maxIDBytes)
+	got := BoundSessions([]SessionSummary{{ID: "s", Node: long, ParentNode: long}})
+	if len(got[0].Node) != maxIDBytes || len(got[0].ParentNode) != maxIDBytes {
+		t.Fatalf("bounded node %d bytes, parent node %d bytes, want %d", len(got[0].Node), len(got[0].ParentNode), maxIDBytes)
+	}
+}
+
 func TestListNodesFrameRoundTrip(t *testing.T) {
 	if _, err := decodeFrame([]byte(`{"type":"list_nodes","id":"1"}`)); err != nil {
 		t.Fatalf("decode list_nodes: %v", err)

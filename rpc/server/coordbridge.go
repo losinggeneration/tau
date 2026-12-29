@@ -241,9 +241,11 @@ func (b *CoordinatedBridge) relay(conn *websocket.Conn, link *coord.Link, welcom
 			sock.closeWith(websocket.ClosePolicyViolation, "token revoked")
 			return
 		}
+		// Saved sessions don't cross the bridge, so neither does listing or
+		// copying them across nodes.
 		welcome.Operations = slices.DeleteFunc(welcome.Operations, func(op string) bool {
 			return op == coord.TypeSessionDirectory || op == coord.TypeLocateSession || op == coord.OperationSavedSessionLaunch ||
-				op == coord.TypeListSessions || op == coord.TypeStartUnsafeInstance
+				op == coord.TypeListSessions || op == coord.OperationNodeSessions || op == coord.TypeStartUnsafeInstance
 		})
 		if err := sock.send(welcome); err != nil {
 			return

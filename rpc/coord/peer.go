@@ -450,6 +450,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 	if slices.Contains(welcome.Operations, TypeWatchInstances) {
 		route = newInstanceRoute(l.peer, link, welcome.Generation)
 		route.nodeStart = slices.Contains(welcome.Operations, OperationNodeStart)
+		route.nodeSessions = slices.Contains(welcome.Operations, OperationNodeSessions)
 		defer m.co.closeNodeRoute(route)
 	}
 

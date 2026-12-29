@@ -49,11 +49,13 @@ type lostStart struct {
 	// peer is the configuration the link that carried the start was dialed
 	// with. It isn't part of the record's identity.
 	peer Peer
+	// pull is the copy the start resumed, when it copied a saved session.
+	pull *SessionPull
 }
 
 // instanceRoute is a node's long-lived link while it carries instance
-// traffic. name, peer, link, generation, nodeStart and done never change
-// once the route opens; the other fields are guarded by co.mu.
+// traffic. name, peer, link, generation, nodeStart, nodeSessions and done
+// never change once the route opens; the other fields are guarded by co.mu.
 type instanceRoute struct {
 	name string
 	// peer is the configuration the link was dialed with.
@@ -64,6 +66,9 @@ type instanceRoute struct {
 	// nodeStart reports that the node's welcome listed start_on_node: it
 	// starts new instances for this coordinator and reads trust.
 	nodeStart bool
+	// nodeSessions reports that the node's welcome listed node_sessions: it
+	// answers list_sessions with all_nodes.
+	nodeSessions bool
 	// done is closed when the route closes.
 	done chan struct{}
 	// watchID is the ID of the watch_instances request until it is answered.
@@ -92,9 +97,10 @@ type nodeRequest struct {
 	kind       string
 	instanceID string
 	waiters    []nodeWaiter
-	// sync reports the push that preceded a start_instance. Every reply to
-	// the start carries it.
+	// sync reports the push that preceded a start_instance, and pull the
+	// copy it resumes. Every reply to the start carries them.
 	sync *SyncReport
+	pull *SessionPull
 	// launchID is a start_instance's launch request ID.
 	launchID string
 	// gateKey is the project gate entry a start that pushed holds, together
@@ -109,6 +115,9 @@ type nodeWaiter struct {
 	// id is the client's frame ID and requestID its request_id.
 	id        string
 	requestID string
+	// collect, when set, takes the node's reply under co.mu instead of a
+	// client, which is then nil. A lost link hands it a refusal.
+	collect func(Frame)
 }
 
 // remoteInstance is an instance on another node, as that node last reported
@@ -294,12 +303,16 @@ func (co *coordinator) closeRouteLocked(r *instanceRoute) bool {
 			e = nodeUnreachable(r.name)
 		}
 		for _, w := range rq.waiters {
+			if w.collect != nil {
+				w.collect(Frame{Type: TypeResponse, Error: e})
+				continue
+			}
 			if takeWaiter(routeID, w) {
-				send(w.client.link, Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: rq.instanceID, Error: e, Sync: rq.sync})
+				send(w.client.link, Frame{Type: TypeResponse, ID: w.id, RequestID: w.requestID, InstanceID: rq.instanceID, Error: e, Sync: rq.sync, Pull: rq.pull})
 			}
 		}
 		if rq.kind == TypeStartInstance && rq.launchID != "" {
-			co.rememberLostStart(r.peer, rq.launchID)
+			co.rememberLostStart(r.peer, rq.launchID, rq.pull)
 		}
 		co.releaseStart(rq)
 	}
@@ -321,13 +334,13 @@ func (co *coordinator) releaseStart(rq *nodeRequest) {
 
 // rememberLostStart records that the start under launchID, relayed over a
 // link dialed with peer, lost its link before the node answered, dropping
-// the oldest record when full.
-func (co *coordinator) rememberLostStart(peer Peer, launchID string) {
+// the oldest record when full. pull is the copy the start resumed, or nil.
+func (co *coordinator) rememberLostStart(peer Peer, launchID string, pull *SessionPull) {
 	co.forgetLostStart(peer.Name, launchID)
 	if len(co.lostStarts) >= maxLostStarts {
 		co.lostStarts = slices.Delete(co.lostStarts, 0, 1)
 	}
-	co.lostStarts = append(co.lostStarts, lostStart{node: peer.Name, launchID: launchID, peer: peer})
+	co.lostStarts = append(co.lostStarts, lostStart{node: peer.Name, launchID: launchID, peer: peer, pull: pull})
 }
 
 func (co *coordinator) forgetLostStart(node, launchID string) {
@@ -387,6 +400,10 @@ func (co *coordinator) nodeResponse(r *instanceRoute, f Frame) bool {
 		co.started(r, f.ID, rq, f)
 	case TypeListSessions:
 		for _, w := range rq.waiters {
+			if w.collect != nil {
+				w.collect(f)
+				continue
+			}
 			if !takeWaiter(f.ID, w) {
 				continue
 			}
@@ -394,7 +411,7 @@ func (co *coordinator) nodeResponse(r *instanceRoute, f Frame) bool {
 				send(w.client.link, Frame{Type: TypeResponse, ID: w.id, Error: f.Error})
 				continue
 			}
-			send(w.client.link, sessionsReply(w.id, BoundSessions(f.Sessions)))
+			send(w.client.link, sessionsReply(w.id, plainSessions(BoundSessions(f.Sessions))))
 		}
 	default:
 		for _, w := range rq.waiters {
@@ -814,17 +831,17 @@ func (co *coordinator) relayToNode(c *client, f Frame, r *instanceRoute, out Fra
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: e})
 		return ""
 	}
-	return co.sendToNode(c, f, r, out, failure, nil)
+	return co.sendToNode(c, f, r, out, failure, nil, nil)
 }
 
 // sendToNode sends out to r's node for c's admitted request f and records
 // it as routed, replacing whatever pending entry f had. Every reply to f,
-// including a refusal here, carries report. It returns the route ID, or ""
-// when it already answered c.
-func (co *coordinator) sendToNode(c *client, f Frame, r *instanceRoute, out Frame, failure string, report *SyncReport) string {
+// including a refusal here, carries report and pull. It returns the route
+// ID, or "" when it already answered c.
+func (co *coordinator) sendToNode(c *client, f Frame, r *instanceRoute, out Frame, failure string, report *SyncReport, pull *SessionPull) string {
 	refuse := func(code, msg string) string {
 		delete(c.pending, f.ID)
-		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}, Sync: report})
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}, Sync: report, Pull: pull})
 		return ""
 	}
 	if len(r.requests) >= maxRouteRequests {
@@ -839,7 +856,7 @@ func (co *coordinator) sendToNode(c *client, f Frame, r *instanceRoute, out Fram
 		}
 		return refuse(code, failure)
 	}
-	rq := &nodeRequest{kind: out.Type, instanceID: f.InstanceID, waiters: []nodeWaiter{{client: c, id: f.ID, requestID: f.RequestID}}, sync: report}
+	rq := &nodeRequest{kind: out.Type, instanceID: f.InstanceID, waiters: []nodeWaiter{{client: c, id: f.ID, requestID: f.RequestID}}, sync: report, pull: pull}
 	if out.Type == TypeStartInstance {
 		rq.launchID = out.RequestID
 	}
@@ -872,6 +889,8 @@ func (co *coordinator) nodeRouteFor(c *client, name string) (*instanceRoute, *Er
 // node reconciles any other retry under the same ID against its receipt.
 // A retry of a lost start is refused once the node's endpoint changed since
 // the start was relayed, since the start may have reached another machine.
+// A start with session_node continues a copy of a saved session of another
+// machine; see startCopyOnNode.
 func (co *coordinator) startOnNode(c *client, f Frame) {
 	if f.Type == TypeStartUnsafeInstance {
 		replyError(c, f, CodeUnauthorized, "an instance outside the sandbox can't be started on another node")
@@ -883,7 +902,8 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 		return
 	}
 	fresh := f.SessionID == ""
-	if (fresh || f.Trust != "") && !r.nodeStart {
+	copies := f.SessionNode != ""
+	if (fresh || f.Trust != "" || copies) && !r.nodeStart {
 		e = cannotStartNew(f.Node)
 	} else {
 		e = co.nodeClockRefusal(f.Node)
@@ -892,11 +912,12 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 		replyError(c, f, e.Code, e.Message)
 		return
 	}
-	syncs := fresh && !f.NoSync
+	syncs := (fresh || copies) && !f.NoSync
 	target := f.CWD
 	var peer Peer
-	if syncs {
-		if co.projectSync == nil {
+	// A copy's directory is this machine's, as the session list's is.
+	if syncs || copies {
+		if syncs && co.projectSync == nil {
 			replyError(c, f, CodeUnavailable, "project sync is unavailable here; start with no_sync to use the node's own copy")
 			return
 		}
@@ -929,6 +950,10 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 		replyError(c, f, e.Code, e.Message)
 		return
 	}
+	if copies {
+		co.startCopyOnNode(c, f, r, peer, target)
+		return
+	}
 	if !syncs || co.startLost(f.Node, f.RequestID) {
 		co.relayToNode(c, f, r, nodeStartFrame(c, r, f, target), "start_instance not delivered")
 		return
@@ -951,7 +976,43 @@ func (co *coordinator) startOnNode(c *client, f Frame) {
 	co.startingIDs[f.RequestID] = struct{}{}
 	c.pending[f.ID] = pendingRef{node: f.Node}
 	req := SyncRequest{Peer: peer, Action: SyncPush, Directory: f.CWD}
-	co.wg.Go(func() { co.syncAndStart(c, f, target, req) })
+	co.wg.Go(func() { co.syncAndStart(c, f, target, req, nil) })
+}
+
+// startCopyOnNode serves c's start on r's node, in the node's directory
+// target, that continues a saved session of another machine: syncAndStart
+// copies the session to the node, pushes the project unless the start asks
+// for no_sync or joins an instance there, then resumes the copy. A retry of
+// a lost start that recorded its copy resumes that copy without copying or
+// pushing again.
+func (co *coordinator) startCopyOnNode(c *client, f Frame, r *instanceRoute, peer Peer, target string) {
+	if lost, ok := co.lostStartFor(f.Node, f.RequestID); ok && lost.pull != nil {
+		if e := admit(c, f.ID); e != nil {
+			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e, Pull: lost.pull})
+			return
+		}
+		out := nodeStartFrame(c, r, f, target)
+		out.SessionID = lost.pull.Copy
+		co.sendToNode(c, f, r, out, "start_instance not delivered", nil, lost.pull)
+		return
+	}
+	plan, e := co.planCopy(c, f, &peer)
+	if e == nil && !f.NoSync && !r.listed {
+		e = instancesNotListed(f.Node)
+	}
+	if e != nil {
+		replyError(c, f, e.Code, e.Message)
+		return
+	}
+	if e = admit(c, f.ID); e != nil {
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e})
+		return
+	}
+	co.startingIDs[f.RequestID] = struct{}{}
+	co.copies++
+	c.pending[f.ID] = pendingRef{node: f.Node}
+	req := SyncRequest{Peer: peer, Action: SyncPush, Directory: f.CWD}
+	co.wg.Go(func() { co.syncAndStart(c, f, target, req, plan) })
 }
 
 // nodeStartFrame is the start_instance relayed to r's node for c's start f
@@ -1045,8 +1106,17 @@ func pathWithin(path, dir string) bool {
 // node has no route then, or another endpoint than when the start arrived,
 // is refused without one. A start that pushed is relayed only to the
 // endpoint the push went to.
-func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncRequest) {
+//
+// A start with plan, which holds a copy slot, takes the gate entry whatever
+// it then finds there, copies the session to the node, and only then checks
+// for an instance to join and pushes, unless it asked for no_sync. It
+// resumes the copy, and every reply after the copy carries it.
+func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncRequest, plan *sessionCopyPlan) {
 	key := gateKey(f.Node, f.CWD)
+	nothing := "nothing was synced or started"
+	if plan != nil {
+		nothing = "nothing was copied, synced or started"
+	}
 	var (
 		refused *Error
 		joined  bool
@@ -1057,9 +1127,11 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 		}
 		switch r := co.nodeRoutes[f.Node]; {
 		case co.endpointChanged(f.Node, req.Peer, r):
-			refused = nodeReconfigured(f.Node, "nothing was synced or started")
+			refused = nodeReconfigured(f.Node, nothing)
 		case r == nil:
 			refused = nodeUnreachable(f.Node)
+		case plan != nil:
+			co.gate.startSync(key)
 		case !r.listed:
 			refused = instancesNotListed(f.Node)
 		case co.joinsNodeInstance(f.Node, target, f.RequestID):
@@ -1072,18 +1144,29 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 		return true
 	})
 	entered := waitErr == nil && refused == nil && !joined
+	ctx, cancel := startContext(c.ctx, plan)
+	defer cancel()
 	var (
 		report *SyncReport
+		pull   *SessionPull
 		e      = refused
+		pushes = entered && plan == nil
 	)
-	if entered {
-		ctx, cancel := context.WithTimeoutCause(c.ctx, co.syncTimeout, errSyncTimeout)
-		report, e = co.callSync(ctx, req)
-		cancel()
+	if entered && plan != nil {
+		pull, e = co.copySession(ctx, f, plan)
+		pushes, e = co.afterCopy(c, f, target, req, e)
+	}
+	if pushes {
+		syncCtx, stop := context.WithTimeoutCause(ctx, co.syncTimeout, errSyncTimeout)
+		report, e = co.callSync(syncCtx, req)
+		stop()
 	}
 
 	co.mu.Lock()
 	defer co.mu.Unlock()
+	if plan != nil && !entered {
+		co.copies--
+	}
 	release := func() {
 		if entered {
 			co.gate.endSync(key)
@@ -1104,14 +1187,20 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 		switch {
 		case entered && co.endpointChanged(f.Node, req.Peer, r):
 			e = nodeReconfigured(f.Node, "nothing was started")
-		case lost != nil && entered:
+		case lost != nil && pushes:
 			e = &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s became unreachable after the sync; nothing was started", f.Node))}
+		case lost != nil && pull != nil:
+			e = &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s became unreachable after the copy; nothing was started", f.Node))}
 		case lost != nil:
 			e = lost
 		case !r.nodeStart:
 			e = cannotStartNew(f.Node)
 		default:
-			routeID := co.sendToNode(c, f, r, nodeStartFrame(c, r, f, target), "start_instance not delivered", report)
+			out := nodeStartFrame(c, r, f, target)
+			if pull != nil {
+				out.SessionID = pull.Copy
+			}
+			routeID := co.sendToNode(c, f, r, out, "start_instance not delivered", report, pull)
 			if routeID != "" && entered {
 				r.requests[routeID].gateKey = key
 				return
@@ -1122,7 +1211,32 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 	}
 	release()
 	delete(c.pending, f.ID)
-	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e, Sync: report})
+	send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e, Sync: report, Pull: pull})
+}
+
+// afterCopy gives up the copy slot of c's start f, whose copy ended with e,
+// and decides whether the start pushes: unless it asked for no_sync or an
+// instance on the node already works in target. A start whose node has no
+// route now, or another endpoint than the copy began with, is refused.
+func (co *coordinator) afterCopy(c *client, f Frame, target string, req SyncRequest, e *Error) (bool, *Error) {
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	co.copies--
+	if _, waiting := c.pending[f.ID]; !waiting || e != nil {
+		return false, e
+	}
+	r := co.nodeRoutes[f.Node]
+	switch {
+	case co.endpointChanged(f.Node, req.Peer, r):
+		return false, &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s was reconfigured during the copy; nothing was synced or started", f.Node))}
+	case r == nil:
+		return false, &Error{Code: CodeUnavailable, Message: boundedText(fmt.Sprintf("node %s became unreachable after the copy; nothing was started", f.Node))}
+	case f.NoSync:
+		return false, nil
+	case !r.listed:
+		return false, instancesNotListed(f.Node)
+	}
+	return !co.joinsNodeInstance(f.Node, target, f.RequestID), nil
 }
 
 // started answers the start_instance that routeID sent, adding the
@@ -1132,7 +1246,7 @@ func (co *coordinator) syncAndStart(c *client, f Frame, target string, req SyncR
 // the instance is added, so the next start in the directory joins it.
 func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest, f Frame) {
 	var ri *remoteInstance
-	reply := Frame{InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error, Sync: rq.sync}
+	reply := Frame{InstanceID: f.InstanceID, SessionID: f.SessionID, Error: f.Error, Sync: rq.sync, Pull: rq.pull}
 	if f.Error == nil && f.Instance != nil {
 		ri = co.remotes[f.Instance.ID]
 		switch {
@@ -1142,7 +1256,7 @@ func (co *coordinator) started(r *instanceRoute, routeID string, rq *nodeRequest
 			ri = nil
 		}
 		if ri == nil {
-			reply = Frame{Error: &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s started the instance, but this coordinator can't track it", r.name)}, Sync: rq.sync}
+			reply = Frame{Error: &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s started the instance, but this coordinator can't track it", r.name)}, Sync: rq.sync, Pull: rq.pull}
 		}
 	}
 	for _, w := range rq.waiters {
@@ -1181,6 +1295,10 @@ func (co *coordinator) listSessionsOnNode(c *client, f Frame) {
 // disconnects. A routed request stays recorded so that its reply is dropped.
 func (co *coordinator) leaveRemotes(c *client) {
 	for id, ref := range c.pending {
+		if ref.gather != nil {
+			co.endGather(ref.gather)
+			continue
+		}
 		if ref.node == "" {
 			continue
 		}

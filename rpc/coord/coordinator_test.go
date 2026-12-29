@@ -1928,7 +1928,7 @@ func TestPeerWelcomeOperations(t *testing.T) {
 	}{
 		"with a local node":    {append(sessionOptions(), withNode(Node{NodeID: "node"})), peerOperations(TypeListNodes)},
 		"without a local node": {sessionOptions(), peerOperations()},
-		"with saved sessions":  {append(sessionOptions(), WithSessionList(noSessions)), append(peerOperations(), TypeListSessions)},
+		"with saved sessions":  {append(sessionOptions(), WithSessionList(noSessions)), append(peerOperations(), TypeListSessions, OperationNodeSessions)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := startCoordinator(t, nil, launchTimeout, tc.opts...)

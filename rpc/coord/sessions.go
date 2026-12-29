@@ -1,10 +1,15 @@
 package coord
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // SessionListFunc lists the sessions saved for the project at cwd on this
@@ -16,10 +21,57 @@ func WithSessionList(fn SessionListFunc) RecoverableOption {
 	return func(co *coordinator) { co.sessionList = fn }
 }
 
+// SessionCopy is one saved session to copy from one machine to another. A
+// nil From or To is this machine.
+type SessionCopy struct {
+	From, To  *Peer
+	SessionID string
+	// CWD is the session's project directory as this machine names it. A
+	// node end uses its own directory for the project, as a sync does.
+	CWD string
+}
+
+// SessionCopied is the new session a copy made.
+type SessionCopied struct {
+	Session string
+	Bytes   int64
+}
+
+// SessionCopyFunc copies a saved session as a new one that records the
+// session and machine it came from.
+type SessionCopyFunc func(ctx context.Context, req SessionCopy) (SessionCopied, error)
+
+// WithSessionCopy lets a client that sees other nodes continue a saved
+// session of another machine: fn copies it to the machine the instance
+// starts on, and the copy is resumed. It is offered with WithPeers and
+// WithSessionList. fn runs off the registry lock for at most maxCopies starts
+// at once, and its context ends when the requesting client disconnects, the
+// coordinator stops, or the start runs longer than copyTimeout. An *Error
+// it returns reaches the client as it is; any other error is reported as
+// copy_failed with its text.
+func WithSessionCopy(fn SessionCopyFunc) RecoverableOption {
+	return func(co *coordinator) { co.sessionCopy = fn }
+}
+
+// maxCopies bounds the starts that hold a session copy slot, apart from
+// maxSyncs.
+const maxCopies = 2
+
+// copyTimeout bounds a start that copies a session, from the copy to the
+// relay of the resume. Tests shorten it.
+var copyTimeout = 10 * time.Minute
+
+var errCopyTimeout = errors.New("session copy timed out")
+
+// sessionGatherTimeout bounds how long an all_nodes list_sessions waits for
+// the nodes. Tests shorten it.
+var sessionGatherTimeout = 10 * time.Second
+
 // listSessions answers list_sessions from this machine's disk, or relays it
-// to the node it names. Like a directory lookup, the read is bounded and off
-// the registry lock. A local client's read is serialized on its link; a
-// peer's runs beside its link, which carries every request from the peer's
+// to the node it names, or, for a client's all_nodes, gathers every
+// machine's. Like a directory lookup, the read is bounded and off the
+// registry lock. A local client's read is serialized on its link; a peer's
+// runs beside its link, which carries every request from the peer's
 // clients.
 func (co *coordinator) listSessions(c *client, f Frame) {
 	if f.ID == "" || f.RequestID != "" || !filepath.IsAbs(f.CWD) {
@@ -40,6 +92,10 @@ func (co *coordinator) listSessions(c *client, f Frame) {
 	}
 	if c.peer {
 		co.listSessionsForPeer(c, f)
+		return
+	}
+	if f.AllNodes {
+		co.listAllSessions(c, f)
 		return
 	}
 	co.mu.Lock()
@@ -90,10 +146,24 @@ func (co *coordinator) listSessionsForPeer(c *client, f Frame) {
 	})
 }
 
-// readSessions lists the sessions saved for f's project within the time
-// limit and returns the reply to f. The caller took a directoryReads slot,
-// which is released when the read ends.
+// readSessions lists the sessions saved for f's project and returns the
+// reply to f. Only an all_nodes request gets ParentNode. The caller took a
+// directoryReads slot, which is released when the read ends.
 func (co *coordinator) readSessions(f Frame) Frame {
+	sessions, e := co.readLocalSessions(f.CWD)
+	if e != nil {
+		return errorReply(f, e.Code, e.Message)
+	}
+	if !f.AllNodes {
+		sessions = plainSessions(sessions)
+	}
+	return sessionsReply(f.ID, sessions)
+}
+
+// readLocalSessions lists, bounded, the sessions saved for the project at
+// dir on this machine within the time limit. The caller took a
+// directoryReads slot, which is released when the read ends.
+func (co *coordinator) readLocalSessions(dir string) ([]SessionSummary, *Error) {
 	ctx, cancel := context.WithTimeout(co.ctx, 5*time.Second)
 	defer cancel()
 	type result struct {
@@ -103,7 +173,7 @@ func (co *coordinator) readSessions(f Frame) Frame {
 	done := make(chan result, 1)
 	go func() {
 		defer func() { <-co.directoryReads }()
-		cwd, err := co.resolveDir(f.CWD)
+		cwd, err := co.resolveDir(dir)
 		var sessions []SessionSummary
 		if err == nil {
 			sessions, err = co.sessionList(ctx, cwd)
@@ -113,23 +183,353 @@ func (co *coordinator) readSessions(f Frame) Frame {
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return errorReply(f, CodeUnavailable, boundedText(r.err.Error()))
+			return nil, &Error{Code: CodeUnavailable, Message: boundedText(r.err.Error())}
 		}
-		return sessionsReply(f.ID, BoundSessions(r.sessions))
+		sessions := BoundSessions(r.sessions)
+		for i := range sessions {
+			sessions[i].Node = ""
+		}
+		return sessions, nil
 	case <-ctx.Done():
-		return errorReply(f, CodeUnavailable, "saved session listing timed out")
+		return nil, &Error{Code: CodeUnavailable, Message: "saved session listing timed out"}
 	}
+}
+
+// plainSessions drops from sessions what only an all_nodes reply carries:
+// a client or peer that didn't ask for it may refuse the fields.
+func plainSessions(sessions []SessionSummary) []SessionSummary {
+	for i := range sessions {
+		sessions[i].Node, sessions[i].ParentNode = "", ""
+	}
+	return sessions
+}
+
+// sessionGather collects a client's all_nodes list_sessions from this
+// machine and every configured node. It is guarded by co.mu.
+type sessionGather struct {
+	client *client
+	id     string
+	// names lists the machines asked, LocalNodeName first, then the nodes
+	// by name.
+	names []string
+	// answers holds each machine that answered or failed, with its error.
+	answers  map[string]*Error
+	sessions []SessionSummary
+	// routes holds the route ID of each node's request not yet answered.
+	routes map[string]string
+	timer  *time.Timer
+	done   bool
+}
+
+// listAllSessions asks this machine and every node with a route for the
+// sessions saved for c's project, all at once, and answers when all have
+// answered or sessionGatherTimeout passed. A node without a route is
+// reported unavailable without being asked. The request stays pending until
+// it is answered or c leaves.
+func (co *coordinator) listAllSessions(c *client, f Frame) {
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	if !c.instanceNodes || co.peers == nil {
+		replyError(c, f, CodeInvalidFrame, "all_nodes is only for a client that sees other nodes")
+		return
+	}
+	if e := admit(c, f.ID); e != nil {
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e})
+		return
+	}
+	var nodes []string
+	for _, n := range co.peers.snapshot() {
+		nodes = append(nodes, n.Name)
+	}
+	slices.Sort(nodes)
+	g := &sessionGather{
+		client: c, id: f.ID, names: append([]string{LocalNodeName}, nodes...),
+		answers: make(map[string]*Error), routes: make(map[string]string),
+	}
+	c.pending[f.ID] = pendingRef{gather: g}
+	select {
+	case co.directoryReads <- struct{}{}:
+		co.wg.Go(func() {
+			sessions, e := co.readLocalSessions(f.CWD)
+			co.mu.Lock()
+			defer co.mu.Unlock()
+			co.gathered(g, LocalNodeName, sessions, e)
+		})
+	default:
+		g.answers[LocalNodeName] = &Error{Code: CodeLimitExceeded, Message: "too many saved session lookups"}
+	}
+	for _, name := range nodes {
+		if e := co.askForSessions(g, name, f.CWD); e != nil {
+			g.answers[name] = e
+		}
+	}
+	if len(g.answers) == len(g.names) {
+		co.finishGather(g)
+		return
+	}
+	g.timer = time.AfterFunc(sessionGatherTimeout, func() {
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		co.finishGather(g)
+	})
+}
+
+// askForSessions relays g's list_sessions to the node named name, in the
+// node's directory for the project at dir, or says why it can't. A node
+// whose welcome listed node_sessions is asked for parent_node too.
+func (co *coordinator) askForSessions(g *sessionGather, name, dir string) *Error {
+	r := co.nodeRoutes[name]
+	if r == nil {
+		return nodeUnreachable(name)
+	}
+	if co.nodeDir != nil {
+		peer, _, ok := co.peers.lookup(name)
+		if !ok {
+			return nodeNotFound()
+		}
+		dir = co.nodeDir(peer, dir)
+	}
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || len(dir) > maxTextBytes {
+		return &Error{Code: CodeInvalidFrame, Message: boundedText(fmt.Sprintf("node %s has no clean absolute directory for this project", name))}
+	}
+	if len(r.requests) >= maxRouteRequests {
+		r.link.fail(errNodeUnanswered)
+		return &Error{Code: CodeUnavailable, Message: fmt.Sprintf("node %s isn't answering requests", name)}
+	}
+	out := Frame{Type: TypeListSessions, ID: uuid.NewString(), CWD: dir, AllNodes: r.nodeSessions}
+	if err := r.link.Send(out); err != nil {
+		return nodeUnreachable(name)
+	}
+	collect := func(reply Frame) { co.gathered(g, name, reply.Sessions, reply.Error) }
+	r.requests[out.ID] = &nodeRequest{kind: TypeListSessions, waiters: []nodeWaiter{{collect: collect}}}
+	g.routes[name] = out.ID
+	return nil
+}
+
+// gathered records the answer of the machine named name to g, and answers
+// g once every machine has.
+func (co *coordinator) gathered(g *sessionGather, name string, sessions []SessionSummary, e *Error) {
+	if g.done {
+		return
+	}
+	delete(g.routes, name)
+	if _, answered := g.answers[name]; answered {
+		return
+	}
+	g.answers[name] = e
+	if e == nil {
+		for _, s := range BoundSessions(sessions) {
+			s.Node = name
+			g.sessions = append(g.sessions, s)
+		}
+	}
+	if len(g.answers) == len(g.names) {
+		co.finishGather(g)
+	}
+}
+
+// endGather stops g and forgets its requests to nodes, whose replies are
+// then dropped.
+func (co *coordinator) endGather(g *sessionGather) {
+	if g.done {
+		return
+	}
+	g.done = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	for name, routeID := range g.routes {
+		if r := co.nodeRoutes[name]; r != nil {
+			delete(r.requests, routeID)
+		}
+	}
+	clear(g.routes)
+}
+
+// finishGather answers g's client, if it is still there, with what g
+// gathered. A machine that hasn't answered is reported unavailable.
+func (co *coordinator) finishGather(g *sessionGather) {
+	if g.done {
+		return
+	}
+	co.endGather(g)
+	c := g.client
+	if c.pending[g.id].gather != g {
+		return
+	}
+	delete(c.pending, g.id)
+	sources := make([]SessionSource, 0, len(g.names))
+	for _, name := range g.names {
+		e, answered := g.answers[name]
+		if !answered {
+			e = &Error{Code: CodeUnavailable, Message: boundedText(name + " didn't answer in time")}
+		}
+		sources = append(sources, SessionSource{Node: name, Error: e})
+	}
+	send(c.link, fitSessions(Frame{Type: TypeResponse, ID: g.id, Sessions: BoundSessions(g.sessions), SessionSources: sources}))
+}
+
+// sessionCopyPlan is the copy a start makes before it resumes.
+type sessionCopyPlan struct {
+	req SessionCopy
+	// from is where the session is: LocalNodeName or a configured node.
+	from    string
+	running bool
+}
+
+// planCopy checks where c's start f finds its saved session, and returns the
+// copy of it to to, nil for this machine. It requires co.mu.
+func (co *coordinator) planCopy(c *client, f Frame, to *Peer) (*sessionCopyPlan, *Error) {
+	where := cmp.Or(f.Node, LocalNodeName)
+	switch {
+	case co.sessionCopy == nil || co.peers == nil:
+		return nil, &Error{Code: CodeUnavailable, Message: "copying saved sessions between machines is unavailable here"}
+	case f.SessionNode == where:
+		return nil, &Error{Code: CodeInvalidFrame, Message: boundedText(fmt.Sprintf("the saved session is already on %s; resume it without session_node", where))}
+	case filepath.Clean(f.CWD) != f.CWD:
+		return nil, &Error{Code: CodeInvalidFrame, Message: "clean absolute project directory required"}
+	}
+	plan := &sessionCopyPlan{from: f.SessionNode, req: SessionCopy{To: to, SessionID: f.SessionID, CWD: f.CWD}}
+	if f.SessionNode != LocalNodeName {
+		if _, e := co.nodeRouteFor(c, f.SessionNode); e != nil {
+			return nil, e
+		}
+		peer, _, _ := co.peers.lookup(f.SessionNode)
+		plan.req.From = &peer
+	}
+	if co.copies >= maxCopies {
+		return nil, &Error{Code: CodeLimitExceeded, Message: fmt.Sprintf("at most %d saved sessions may be copied at once", maxCopies)}
+	}
+	plan.running = co.sessionRunning(f.SessionNode, f.SessionID)
+	return plan, nil
+}
+
+// sessionRunning reports whether a live instance on the machine named node
+// works in the session id, as far as this coordinator knows. It requires
+// co.mu.
+func (co *coordinator) sessionRunning(node, id string) bool {
+	if node == LocalNodeName {
+		for _, w := range co.workers {
+			if w.instance.SessionID == id && w.instance.LinkState != LinkExited {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ri := range co.remotes {
+		if ri.node == node && ri.instance.SessionID == id && ri.instance.LinkState != LinkExited {
+			return true
+		}
+	}
+	return false
+}
+
+// startContext is the context of c's start that copies under plan, or of
+// one that doesn't when plan is nil.
+func startContext(ctx context.Context, plan *sessionCopyPlan) (context.Context, context.CancelFunc) {
+	if plan == nil {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeoutCause(ctx, copyTimeout, errCopyTimeout)
+}
+
+// copySession runs plan's copy for the start f off the registry lock.
+func (co *coordinator) copySession(ctx context.Context, f Frame, plan *sessionCopyPlan) (*SessionPull, *Error) {
+	copied, err := co.sessionCopy(ctx, plan.req)
+	if err != nil {
+		return nil, co.copyError(ctx, err)
+	}
+	if id, parseErr := uuid.Parse(copied.Session); parseErr != nil || id.String() != copied.Session || copied.Session == f.SessionID {
+		return nil, &Error{Code: CodeCopyFailed, Message: "the copy returned no new canonical session ID"}
+	}
+	return &SessionPull{From: plan.from, Session: f.SessionID, Copy: copied.Session, Running: plan.running, Bytes: max(copied.Bytes, 0)}, nil
+}
+
+// copyError turns a failed copy into the error its client sees.
+func (co *coordinator) copyError(ctx context.Context, err error) *Error {
+	switch {
+	case ctx.Err() != nil && errors.Is(context.Cause(ctx), errCopyTimeout):
+		return &Error{Code: CodeUnavailable, Message: errCopyTimeout.Error()}
+	case co.ctx.Err() != nil:
+		return &Error{Code: CodeUnavailable, Message: "coordinator is shutting down"}
+	}
+	if e, ok := errors.AsType[*Error](err); ok && e.Code != "" && len(e.Code) <= maxIDBytes {
+		return &Error{Code: e.Code, Message: boundedText(e.Message)}
+	}
+	return &Error{Code: CodeCopyFailed, Message: boundedText(err.Error())}
+}
+
+// startCopyHere serves c's start_instance that continues on this machine a
+// saved session of the node f.SessionNode names. It copies the session here
+// off the registry lock, with the frame ID pending and the launch request
+// ID in progress, then starts the copy as the ordinary resume of f, whose
+// every reply reports the copy. A client that left by then gets nothing. It
+// requires co.mu.
+func (co *coordinator) startCopyHere(c *client, f Frame) {
+	// A retry of a start that already launched is answered without a copy.
+	for _, w := range co.workers {
+		if w.instance.LaunchRequestID == f.RequestID {
+			co.startLocal(c, f)
+			return
+		}
+	}
+	if _, ok := co.startingIDs[f.RequestID]; ok {
+		replyError(c, f, CodeOutcomeUnknown, "launch intent already in progress; check the registry")
+		return
+	}
+	plan, e := co.planCopy(c, f, nil)
+	if e != nil {
+		replyError(c, f, e.Code, e.Message)
+		return
+	}
+	if e = admit(c, f.ID); e != nil {
+		send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: e})
+		return
+	}
+	c.pending[f.ID] = pendingRef{}
+	co.startingIDs[f.RequestID] = struct{}{}
+	co.copies++
+	co.wg.Go(func() {
+		ctx, cancel := startContext(c.ctx, plan)
+		pull, refusal := co.copySession(ctx, f, plan)
+		cancel()
+
+		co.mu.Lock()
+		defer co.mu.Unlock()
+		co.copies--
+		delete(co.startingIDs, f.RequestID)
+		// dropClient clears pending, so a client that left gets no reply.
+		if _, waiting := c.pending[f.ID]; !waiting {
+			return
+		}
+		delete(c.pending, f.ID)
+		if refusal == nil && co.ctx.Err() != nil {
+			refusal = &Error{Code: CodeUnavailable, Message: "coordinator is shutting down"}
+		}
+		if refusal != nil {
+			send(c.link, Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, Error: refusal, Pull: pull})
+			return
+		}
+		resume := f
+		resume.SessionID, resume.SessionNode, resume.Pull = pull.Copy, "", pull
+		co.startLocal(c, resume)
+	})
 }
 
 // errorReply is the refusal replyError sends for f.
 func errorReply(f Frame, code, msg string) Frame {
-	return Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}}
+	return Frame{Type: TypeResponse, ID: f.ID, RequestID: f.RequestID, InstanceID: f.InstanceID, Error: &Error{Code: code, Message: msg}, Pull: f.Pull}
 }
 
 // sessionsReply answers request id with as many of sessions, newest first,
 // as fit in one frame.
 func sessionsReply(id string, sessions []SessionSummary) Frame {
-	reply := Frame{Type: TypeResponse, ID: id, Sessions: sessions}
+	return fitSessions(Frame{Type: TypeResponse, ID: id, Sessions: sessions})
+}
+
+// fitSessions drops the oldest of reply's sessions until it fits in one
+// frame.
+func fitSessions(reply Frame) Frame {
 	for len(reply.Sessions) > 0 {
 		if _, err := encodeFrame(reply); !errors.Is(err, ErrFrameTooLarge) {
 			break
