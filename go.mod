@@ -20,7 +20,7 @@ require (
 	github.com/hashicorp/go-hclog v0.14.1
 	github.com/hashicorp/go-plugin v1.6.0
 	github.com/losinggeneration/claude-agent-sdk-go v0.0.0-20260913031048-005b7bd4027c
-	github.com/losinggeneration/rovel v0.0.0-20261023202732-6374a7fc485d
+	github.com/losinggeneration/rovel v0.0.0-20261224040131-d7ee664ba3c0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/pelletier/go-toml/v2 v2.3.1
 	github.com/pmezard/go-difflib v1.0.0
@@ -30,7 +30,7 @@ require (
 	github.com/yuin/goldmark v1.8.5
 	golang.org/x/net v0.60.0
 	golang.org/x/oauth2 v0.36.0
-	golang.org/x/sys v0.48.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.46.0
 	golang.org/x/text v0.43.0
 	google.golang.org/genai v1.54.0
