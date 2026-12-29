@@ -36,6 +36,9 @@ type harness struct {
 	path    string
 	workers chan *fakeWorker
 	cwd     string
+	// stopping is closed once the coordinator starts shutting down, when a
+	// worker that dials late is turned away.
+	stopping <-chan struct{}
 }
 
 func startCoordinator(t *testing.T, launch func(*harness) LaunchFunc, timeout time.Duration, opts ...RecoverableOption) *harness {
@@ -45,6 +48,7 @@ func startCoordinator(t *testing.T, launch func(*harness) LaunchFunc, timeout ti
 		launch = (*harness).spawnWorker
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	h.stopping = ctx.Done()
 	done := make(chan error, 1)
 	go func() { done <- runWithReceipts(ctx, h.path, launch(h), timeout, "", opts...) }()
 	t.Cleanup(func() {
@@ -72,7 +76,11 @@ func (h *harness) spawnWorker() LaunchFunc {
 			}}
 			link, welcome, err := Dial(context.Background(), WorkerSocketPath(h.path), hello)
 			if err != nil {
-				h.t.Errorf("worker dial: %v", err)
+				select {
+				case <-h.stopping:
+				default:
+					h.t.Errorf("worker dial: %v", err)
+				}
 				return
 			}
 			w := &fakeWorker{req: req, link: link, welcome: welcome, frames: make(chan Frame, 2*MaxPending)}
