@@ -160,19 +160,28 @@ func cmdTree(app *App, _ string) {
 	app.refreshChat()
 }
 
-// formatSessionTree draws sessions under their parents. A merged list can
-// hold the same ID on two machines, so sessions are keyed by SessionKey.
-// activeID is the active session, which is saved on the list's own machine.
-// A session whose parents form a cycle is drawn as a root.
+// sessionTreeKey names a session in the tree by its machine, empty for the
+// list's own, and its ID. A merged list can hold the same ID on two
+// machines.
+type sessionTreeKey struct {
+	node, id string
+}
+
+// formatSessionTree draws sessions under their parents. activeID is the
+// active session, which is saved on the list's own machine. A session whose
+// parents form a cycle is drawn as a root.
 func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 	if len(sessions) == 0 {
 		return "Session tree: no sessions found"
 	}
-	var keys []string
-	byKey := make(map[string]sdk.SessionInfo, len(sessions))
-	holders := make(map[string][]string)
+	var (
+		keys []sessionTreeKey
+		root sessionTreeKey
+	)
+	byKey := make(map[sessionTreeKey]sdk.SessionInfo, len(sessions))
+	holders := make(map[string][]sessionTreeKey)
 	for _, sess := range sessions {
-		key := SessionKey(sess)
+		key := sessionTreeKey{node: sess.Node, id: sess.ID}
 		if _, dup := byKey[key]; dup {
 			continue
 		}
@@ -180,23 +189,23 @@ func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 		byKey[key] = sess
 		holders[sess.ID] = append(holders[sess.ID], key)
 	}
-	byCreated := func(a, b string) int {
+	byCreated := func(a, b sessionTreeKey) int {
 		return strings.Compare(byKey[a].Created, byKey[b].Created)
 	}
 	slices.SortStableFunc(keys, byCreated)
-	parentOf := make(map[string]string, len(keys))
-	byParent := make(map[string][]string)
+	parentOf := make(map[sessionTreeKey]sessionTreeKey, len(keys))
+	byParent := make(map[sessionTreeKey][]sessionTreeKey)
 	for _, key := range keys {
 		parent := sessionTreeParent(byKey[key], byKey, holders)
 		if parent == key {
-			parent = ""
+			parent = root
 		}
 		parentOf[key] = parent
 		byParent[parent] = append(byParent[parent], key)
 	}
-	reached := make(map[string]bool, len(keys))
-	var reach func(key string)
-	reach = func(key string) {
+	reached := make(map[sessionTreeKey]bool, len(keys))
+	var reach func(key sessionTreeKey)
+	reach = func(key sessionTreeKey) {
 		for _, child := range byParent[key] {
 			if !reached[child] {
 				reached[child] = true
@@ -204,25 +213,25 @@ func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 			}
 		}
 	}
-	reach("")
+	reach(root)
 	for _, key := range keys {
 		if reached[key] {
 			continue
 		}
 		old := parentOf[key]
-		byParent[old] = slices.DeleteFunc(byParent[old], func(k string) bool { return k == key })
-		parentOf[key] = ""
-		byParent[""] = append(byParent[""], key)
+		byParent[old] = slices.DeleteFunc(byParent[old], func(k sessionTreeKey) bool { return k == key })
+		parentOf[key] = root
+		byParent[root] = append(byParent[root], key)
 		reached[key] = true
 		reach(key)
 	}
-	slices.SortStableFunc(byParent[""], byCreated)
-	activeKey := SessionKey(sdk.SessionInfo{ID: activeID})
+	slices.SortStableFunc(byParent[root], byCreated)
+	activeKey := sessionTreeKey{id: activeID}
 	var b strings.Builder
 	b.WriteString("Session tree:")
-	visited := make(map[string]bool, len(keys))
-	var walk func(parent, prefix string)
-	walk = func(parent, prefix string) {
+	visited := make(map[sessionTreeKey]bool, len(keys))
+	var walk func(parent sessionTreeKey, prefix string)
+	walk = func(parent sessionTreeKey, prefix string) {
 		children := byParent[parent]
 		for i, key := range children {
 			if visited[key] {
@@ -244,27 +253,27 @@ func formatSessionTree(sessions []sdk.SessionInfo, activeID string) string {
 			walk(key, nextPrefix)
 		}
 	}
-	walk("", "")
+	walk(root, "")
 	return b.String()
 }
 
-// sessionTreeParent returns the key of sess's parent among byKey, or ""
-// when it has none listed. The parent is looked for on sess's own machine,
-// except for a copy, whose parent can be on another machine: it is used
-// only when exactly one machine holds the parent's ID.
-func sessionTreeParent(sess sdk.SessionInfo, byKey map[string]sdk.SessionInfo, holders map[string][]string) string {
+// sessionTreeParent returns the key of sess's parent among byKey, or the
+// zero key when it has none listed. The parent is looked for on sess's own
+// machine, except for a copy, whose parent can be on another machine: it is
+// used only when exactly one machine holds the parent's ID.
+func sessionTreeParent(sess sdk.SessionInfo, byKey map[sessionTreeKey]sdk.SessionInfo, holders map[string][]sessionTreeKey) sessionTreeKey {
 	if sess.ParentID == nil || *sess.ParentID == "" {
-		return ""
+		return sessionTreeKey{}
 	}
 	if sess.ParentNode != "" {
 		if found := holders[*sess.ParentID]; len(found) == 1 {
 			return found[0]
 		}
-		return ""
+		return sessionTreeKey{}
 	}
-	key := SessionKey(sdk.SessionInfo{ID: *sess.ParentID, Node: sess.Node})
+	key := sessionTreeKey{node: sess.Node, id: *sess.ParentID}
 	if _, ok := byKey[key]; !ok {
-		return ""
+		return sessionTreeKey{}
 	}
 	return key
 }

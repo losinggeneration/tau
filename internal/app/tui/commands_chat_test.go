@@ -195,6 +195,15 @@ func TestFormatSessionTreeCopyUnderParentOnOtherMachine(t *testing.T) {
 	})
 }
 
+func TestFormatSessionTreeKeepsColonIDApartFromOtherMachine(t *testing.T) {
+	const id = "0d9a1c2e-0000-4000-8000-000000000001"
+	tree := sessionTreeWithin(t, []sdk.SessionInfo{
+		{ID: "n64:" + id, Name: "mine", Created: "2026-01-01T00:00:00Z"},
+		{ID: id, Node: "n64", Name: "theirs", Created: "2026-01-02T00:00:00Z"},
+	}, "")
+	assert.Equal(t, "Session tree:\n├─   n64:0d9a  mine\n└─   0d9a1c2e  n64 · theirs", tree)
+}
+
 func TestFormatSessionTreeCleansOtherMachinesText(t *testing.T) {
 	tree := sessionTreeWithin(t, []sdk.SessionInfo{
 		{ID: "named", Node: hostileSessionText, Name: hostileSessionText, Created: "2026-01-01T00:00:00Z"},
