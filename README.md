@@ -348,6 +348,32 @@ The node checks the time of the start it receives, so its clock must agree
 with this machine's within a few minutes. Tau refuses the start and says
 which way the node's clock is off when it doesn't.
 
+### Continuing a session from another machine
+
+When the daemon has nodes, `/resume` and the session picker list the
+project's saved sessions from this machine and from every node, each one
+from another machine labeled with its name, such as `n64 · fix the build`.
+A node that's unreachable, or doesn't answer within ten seconds, is named in
+a line above the list, and the list opens with the rest.
+
+Picking a session from another machine continues a copy of it where you
+are. Tau copies it, with its subagent logs, to the machine the view is on,
+syncs the project there first when that machine is a node, and resumes the
+copy. The copy gets a new ID and records the session and machine it came
+from, and the original stays where it was, so both can go on separately. A
+session that's still running is copied up to its last complete entry, and
+Tau says so. From the command line:
+
+```
+tau --resume 01a2c011-43a7 --from-node n64
+tau --node n64 --resume 01a2c011-43a7 --from-node local
+```
+
+The first continues a session saved on `n64` on this machine; the second
+continues one of this machine's sessions on `n64`. A copy runs `tau node
+session --stdio` over its own SSH connection, like a sync, so a key limited
+to node links can't copy.
+
 ## Packages
 
 tau can install skills, prompts, themes, and extensions:
