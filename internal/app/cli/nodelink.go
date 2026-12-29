@@ -252,6 +252,11 @@ func remoteMirrorCommand(command string) string {
 	return remoteTauCommand(command, "node", "mirror", "--stdio")
 }
 
+// remoteSessionCommand runs the node's end of a saved session copy.
+func remoteSessionCommand(command string) string {
+	return remoteTauCommand(command, "node", "session", "--stdio")
+}
+
 // sshEnvironment returns ssh's environment: env without the WebSocket
 // bridge's token, and with SSH_ASKPASS_REQUIRE=never so that a child of ssh
 // that doesn't inherit BatchMode, such as a ProxyJump connection, can't open
@@ -374,6 +379,17 @@ func dialNode(ctx context.Context, peer coord.Peer) (net.Conn, error) {
 // connection over its standard input and output. Closing it stops ssh.
 func dialMirror(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error) {
 	c, err := startNodeSession(ctx, peer, remoteMirrorCommand(peer.Command))
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// dialSessionNode runs the node's end of a saved session copy over ssh and
+// returns a connection over its standard input and output. Closing it stops
+// ssh.
+func dialSessionNode(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error) {
+	c, err := startNodeSession(ctx, peer, remoteSessionCommand(peer.Command))
 	if err != nil {
 		return nil, err
 	}

@@ -62,6 +62,7 @@ func (s *Storage) CleanupEmpty(ctx context.Context, opts CleanupEmptyOptions) (C
 			MessageCount: r.MessageCount(),
 			Tokens:       r.TotalTokens(),
 			ParentID:     r.header.ParentSession,
+			ParentNode:   r.header.ParentNode,
 		}
 		result.Matched = append(result.Matched, summary)
 		if opts.DryRun {

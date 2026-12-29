@@ -394,6 +394,17 @@ func TestMirrorSessionSSHArgs(t *testing.T) {
 	}
 }
 
+func TestRemoteSessionCommand(t *testing.T) {
+	for _, tc := range []struct{ command, want string }{
+		{"", `'tau' node session --stdio`},
+		{"/opt/my tau/it's tau", `'/opt/my tau/it'\''s tau' node session --stdio`},
+		{"~/.local/bin/tau", `~/'.local/bin/tau' node session --stdio`},
+		{"$(reboot); tau", `'$(reboot); tau' node session --stdio`},
+	} {
+		assert.Equal(t, tc.want, remoteSessionCommand(tc.command), "command %q", tc.command)
+	}
+}
+
 func TestSSHEnvironment(t *testing.T) {
 	got := sshEnvironment([]string{
 		"HOME=/home/user",

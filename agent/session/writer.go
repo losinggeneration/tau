@@ -219,25 +219,8 @@ func (w *Writer) Path() string {
 // CreateSessionFile creates a new session JSONL file with the given header
 // and returns the Writer, which owns the session until Close.
 func CreateSessionFile(dir string, header Header) (*Writer, error) {
-	slug := slugFromHeader(header)
-	var baseFilename string
-	if slug != "" {
-		baseFilename = fmt.Sprintf("%s-%s-%s.jsonl",
-			header.Timestamp[:10],
-			header.ID[:8],
-			slug,
-		)
-	} else {
-		// No display name yet; use ID-only format (slug will be derived
-		// from first user message later via RenameSession)
-		baseFilename = fmt.Sprintf("%s-%s.jsonl",
-			header.Timestamp[:10],
-			header.ID[:8],
-		)
-	}
-
 	// Ensure filename is unique to avoid overwriting existing sessions
-	filename, err := uniqueFilename(dir, baseFilename)
+	filename, err := uniqueFilename(dir, sessionFilename(header))
 	if err != nil {
 		return nil, fmt.Errorf("generate unique filename: %w", err)
 	}
@@ -257,6 +240,17 @@ func CreateSessionFile(dir string, header Header) (*Writer, error) {
 	}
 
 	return w, nil
+}
+
+// sessionFilename is the file name a session with header is created under,
+// before uniqueFilename makes it unique.
+func sessionFilename(header Header) string {
+	if slug := slugFromHeader(header); slug != "" {
+		return fmt.Sprintf("%s-%s-%s.jsonl", header.Timestamp[:10], header.ID[:8], slug)
+	}
+	// No display name yet; use ID-only format (slug will be derived
+	// from first user message later via RenameSession)
+	return fmt.Sprintf("%s-%s.jsonl", header.Timestamp[:10], header.ID[:8])
 }
 
 // ClaimOwner claims a session for this process without opening a writer.

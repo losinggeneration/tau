@@ -579,6 +579,15 @@ var nodeCmd = &cli.Command{
 			},
 			Action: runNodeMirror,
 		},
+		{
+			Name:   "session",
+			Usage:  "Send or receive a saved session on standard input and output, for another node's daemon",
+			Hidden: true,
+			Flags: []cli.Flag{
+				&cli.BoolFlag{Name: "stdio", Usage: "Required: speak the session protocol on standard input and output"},
+			},
+			Action: runNodeSession,
+		},
 	},
 }
 

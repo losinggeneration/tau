@@ -69,6 +69,9 @@ type Header struct {
 	CWD           string    `json:"cwd"`
 	ParentSession *string   `json:"parent_session,omitempty"`
 	ParentEntry   *string   `json:"parent_entry,omitempty"`
+	// ParentNode names the machine a copied session came from, as the
+	// machine that made the copy names it.
+	ParentNode string `json:"parent_node,omitempty"`
 }
 
 // Entry is the common envelope for all session entries after the header.

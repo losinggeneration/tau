@@ -1,0 +1,246 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	sessionpkg "github.com/losinggeneration/tau/agent/session"
+	"github.com/losinggeneration/tau/internal/nodesession"
+	"github.com/losinggeneration/tau/rpc/coord"
+)
+
+const copyProject = "/work/app"
+
+func TestNodeSessionRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "without --stdio", args: []string{"session"}, want: "usage: tau node session --stdio"},
+		{name: "with a positional argument", args: []string{"session", "--stdio", "extra"}, want: "usage: tau node session --stdio"},
+		// The package's TestMain marks every test as sandboxed.
+		{name: "inside a sandbox", args: []string{"session", "--stdio"}, want: "inside a sandbox"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withStdin(t, `{"tau_session":1}`+"\n")
+			out, err := runNodeCommand(t, tc.args...)
+			require.Error(t, err)
+			assert.Equal(t, ExitUserError, nodeExitCode(t, err))
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Empty(t, out, "the session end answered on standard output")
+		})
+	}
+}
+
+// sessionNodes serves a session store per node name over pipes, as each
+// node's `tau node session --stdio` would over SSH.
+type sessionNodes struct {
+	t      *testing.T
+	stores map[string]*sessionpkg.Storage
+	served sync.WaitGroup
+}
+
+func newSessionNodes(t *testing.T, stores map[string]*sessionpkg.Storage) *sessionNodes {
+	t.Helper()
+	n := &sessionNodes{t: t, stores: stores}
+	t.Cleanup(n.served.Wait)
+	return n
+}
+
+func (n *sessionNodes) dial(_ context.Context, peer coord.Peer) (io.ReadWriteCloser, error) {
+	storage, ok := n.stores[peer.Name]
+	if !ok {
+		return nil, fmt.Errorf("no node %s", peer.Name)
+	}
+	client, server := net.Pipe()
+	srv := &nodesession.Server{Storage: func(context.Context, string) (*sessionpkg.Storage, error) { return storage, nil }}
+	n.served.Go(func() {
+		if err := srv.Serve(context.Background(), server, server); err != nil {
+			n.t.Logf("node %s: %v", peer.Name, err)
+		}
+		assert.NoError(n.t, server.Close())
+	})
+	return client, nil
+}
+
+func newCopyStorage(t *testing.T) *sessionpkg.Storage {
+	t.Helper()
+	storage, err := sessionpkg.NewStorageAt(t.TempDir())
+	require.NoError(t, err)
+	return storage
+}
+
+// saveCopySession stores a session of copyProject with messages entries of
+// about 1.5 KB each and returns its header.
+func saveCopySession(t *testing.T, storage *sessionpkg.Storage, messages int) sessionpkg.Header {
+	t.Helper()
+	header := sessionpkg.NewHeader(copyProject, nil, nil, "fixer")
+	w, err := storage.Create(header)
+	require.NoError(t, err)
+	content, err := json.Marshal(strings.Repeat("x", 1500))
+	require.NoError(t, err)
+	var parent *string
+	for range messages {
+		entry := sessionpkg.NewMessageEntry(parent, json.RawMessage(`{"role":"user","content":`+string(content)+`}`), nil)
+		require.NoError(t, w.Append(entry))
+		parent = &entry.ID
+	}
+	require.NoError(t, w.Close())
+	return header
+}
+
+func localStore(storage *sessionpkg.Storage) func(context.Context, string) (*sessionpkg.Storage, error) {
+	return func(context.Context, string) (*sessionpkg.Storage, error) { return storage, nil }
+}
+
+// requireCopied checks that target holds the copy of source's session
+// header as a resumable session that came from parentNode.
+func requireCopied(t *testing.T, target *sessionpkg.Storage, imported sessionpkg.Imported, source sessionpkg.Header, parentNode string) {
+	t.Helper()
+	require.NotEqual(t, source.ID, imported.ID)
+	list, err := target.ListCWD(copyProject)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, imported.ID, list[0].ID)
+	require.NotNil(t, list[0].ParentID)
+	assert.Equal(t, source.ID, *list[0].ParentID)
+	assert.Equal(t, parentNode, list[0].ParentNode)
+	r, err := target.Open(imported.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 3, r.MessageCount())
+}
+
+// assertNoCopy fails when storage holds a session or a staging directory.
+func assertNoCopy(t *testing.T, storage *sessionpkg.Storage) {
+	t.Helper()
+	list, err := storage.List()
+	require.NoError(t, err)
+	assert.Empty(t, list, "a failed copy stored a session")
+	entries, err := os.ReadDir(storage.Dir())
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), ".incoming-"), "a failed copy left %s", e.Name())
+	}
+}
+
+func TestCopySavedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to *coord.Peer
+	}{
+		{name: "to a node", to: &coord.Peer{Name: "build"}},
+		{name: "from a node", from: &coord.Peer{Name: "build"}},
+		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t), "web": newCopyStorage(t)}
+			local := newCopyStorage(t)
+			source, target := local, local
+			if tc.from != nil {
+				source = stores[tc.from.Name]
+			}
+			if tc.to != nil {
+				target = stores[tc.to.Name]
+			}
+			header := saveCopySession(t, source, 3)
+			nodes := newSessionNodes(t, stores)
+
+			imported, err := copySavedSession(t.Context(), sessionCopyRequest{
+				From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject, ParentNode: "laptop",
+				Storage: localStore(local), Dial: nodes.dial,
+			})
+			require.NoError(t, err)
+			nodes.served.Wait()
+			requireCopied(t, target, imported, header, "laptop")
+		})
+	}
+}
+
+func TestCopySavedSessionRefusesLocalToLocal(t *testing.T) {
+	local := newCopyStorage(t)
+	header := saveCopySession(t, local, 1)
+	nodes := newSessionNodes(t, nil)
+	_, err := copySavedSession(t.Context(), sessionCopyRequest{
+		SessionID: header.ID, CWD: copyProject, Storage: localStore(local), Dial: nodes.dial,
+	})
+	require.ErrorContains(t, err, "both this machine")
+}
+
+func TestCopySavedSessionNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to *coord.Peer
+	}{
+		{name: "to a node", to: &coord.Peer{Name: "build"}},
+		{name: "from a node", from: &coord.Peer{Name: "build"}},
+		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t), "web": newCopyStorage(t)}
+			local := newCopyStorage(t)
+			nodes := newSessionNodes(t, stores)
+			_, err := copySavedSession(t.Context(), sessionCopyRequest{
+				From: tc.from, To: tc.to, SessionID: sessionpkg.NewID(), CWD: copyProject, ParentNode: "laptop",
+				Storage: localStore(local), Dial: nodes.dial,
+			})
+			require.ErrorIs(t, err, sessionpkg.ErrSessionNotFound)
+			nodes.served.Wait()
+			for _, storage := range []*sessionpkg.Storage{local, stores["build"], stores["web"]} {
+				assertNoCopy(t, storage)
+			}
+		})
+	}
+}
+
+func TestCopySavedSessionSourceFailsMidway(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file without read permission")
+	}
+	for _, tc := range []struct {
+		name     string
+		from, to *coord.Peer
+	}{
+		{name: "to a node", to: &coord.Peer{Name: "build"}},
+		{name: "from a node", from: &coord.Peer{Name: "build"}},
+		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := map[string]*sessionpkg.Storage{"build": newCopyStorage(t), "web": newCopyStorage(t)}
+			local := newCopyStorage(t)
+			source, target := local, local
+			if tc.from != nil {
+				source = stores[tc.from.Name]
+			}
+			if tc.to != nil {
+				target = stores[tc.to.Name]
+			}
+			// The session file is larger than one buffered write, so the
+			// archive is under way when the data file can't be opened.
+			header := saveCopySession(t, source, 100)
+			data := filepath.Join(source.Dir(), ".data", header.ID)
+			require.NoError(t, os.MkdirAll(data, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(data, "locked"), []byte("secret"), 0o000))
+			nodes := newSessionNodes(t, stores)
+
+			_, err := copySavedSession(t.Context(), sessionCopyRequest{
+				From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject, ParentNode: "laptop",
+				Storage: localStore(local), Dial: nodes.dial,
+			})
+			require.Error(t, err)
+			nodes.served.Wait()
+			assertNoCopy(t, target)
+		})
+	}
+}

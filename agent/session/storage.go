@@ -669,14 +669,35 @@ func (s *Storage) resolveID(id string) (string, error) {
 }
 
 func (s *Storage) findByID(id string) (string, error) {
+	matches, exactMatches, err := s.matchID(id)
+	if err != nil {
+		return "", err
+	}
+	if len(exactMatches) > 0 {
+		matches = exactMatches
+	}
+	return onlyMatch(id, matches)
+}
+
+// findExactID is findByID without prefix matching.
+func (s *Storage) findExactID(id string) (string, error) {
+	_, exactMatches, err := s.matchID(id)
+	if err != nil {
+		return "", err
+	}
+	return onlyMatch(id, exactMatches)
+}
+
+// matchID returns the session files whose ID starts with id, and those whose
+// ID is id.
+func (s *Storage) matchID(id string) (matches, exactMatches []string, err error) {
 	if id == "" {
-		return "", errors.New("session ID must not be empty")
+		return nil, nil, errors.New("session ID must not be empty")
 	}
 	files, err := s.findSessionFiles("*.jsonl")
 	if err != nil {
-		return "", fmt.Errorf("search session: %w", err)
+		return nil, nil, fmt.Errorf("search session: %w", err)
 	}
-	var matches, exactMatches []string
 	for _, path := range files {
 		header, err := ReadHeader(path)
 		if err != nil {
@@ -689,9 +710,10 @@ func (s *Storage) findByID(id string) (string, error) {
 			matches = append(matches, path)
 		}
 	}
-	if len(exactMatches) > 0 {
-		matches = exactMatches
-	}
+	return matches, exactMatches, nil
+}
+
+func onlyMatch(id string, matches []string) (string, error) {
 	if len(matches) == 0 {
 		return "", fmt.Errorf("session %q %w", id, ErrSessionNotFound)
 	}
@@ -836,7 +858,7 @@ func (s *Storage) globFiles(pattern string, recursive bool) ([]string, error) {
 			return fmt.Errorf("walk session path %s: %w", path, err)
 		}
 		if d.IsDir() {
-			if filepath.Base(path) == trashDirName {
+			if name := filepath.Base(path); name == trashDirName || strings.HasPrefix(name, incomingDirPrefix) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -869,6 +891,7 @@ type SessionSummary struct {
 	MessageCount int         `json:"message_count"`
 	Tokens       TokenCounts `json:"tokens"`
 	ParentID     *string     `json:"parent_id,omitempty"`
+	ParentNode   string      `json:"parent_node,omitempty"`
 	FirstPrompt  string      `json:"first_prompt,omitempty"`
 	Pinned       bool        `json:"pinned,omitempty"`
 	PinnedAt     string      `json:"pinned_at,omitempty"`

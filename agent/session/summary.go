@@ -78,6 +78,7 @@ func ReadSummary(path string) (summary SessionSummary, err error) {
 		LastModified: header.Timestamp,
 		Status:       "waiting",
 		ParentID:     header.ParentSession,
+		ParentNode:   header.ParentNode,
 	}
 
 	for {
@@ -149,6 +150,7 @@ func summaryFromReader(path string, reader *Reader) SessionSummary {
 		MessageCount: reader.MessageCount(),
 		Tokens:       reader.TotalTokens(),
 		ParentID:     reader.header.ParentSession,
+		ParentNode:   reader.header.ParentNode,
 		FirstPrompt:  reader.FirstPrompt(),
 	}
 	for _, entry := range reader.Entries() {
