@@ -1537,8 +1537,23 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 
 // startLocal starts f on this machine, or answers it with the worker that
 // already serves its launch request ID or session. Every reply carries
-// f.Pull. It requires co.mu.
+// f.Pull. A start without f.Pull under the launch ID of a start that copied
+// a session here may only resume that copy in the same project directory,
+// as a client does after trust_required; it then reports the copy too. A
+// start that resumes a copy isn't answered by a worker that carries its
+// launch ID but works in another session now. It requires co.mu.
 func (co *coordinator) startLocal(c *client, f Frame) {
+	if f.Pull == nil {
+		if rec, ok := co.copyRecordFor(f.RequestID); ok {
+			if !rec.resumes(f, "") {
+				e := launchIDReused()
+				replyError(c, f, e.Code, e.Message)
+				return
+			}
+			pull := rec.pull
+			f.Pull = &pull
+		}
+	}
 	if e := admit(c, f.ID); e != nil {
 		send(c.link, Frame{Type: TypeResponse, ID: f.ID, Error: e, Pull: f.Pull})
 		return
@@ -1547,6 +1562,11 @@ func (co *coordinator) startLocal(c *client, f Frame) {
 	// winding down.
 	for _, w := range co.workers {
 		if w.instance.LaunchRequestID == f.RequestID {
+			if f.Pull != nil && leftCopy(w.instance, *f.Pull) {
+				e := copyReplaced()
+				replyError(c, f, e.Code, e.Message)
+				return
+			}
 			co.reconcileLaunch(c, f, w)
 			return
 		}

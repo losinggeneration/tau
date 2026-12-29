@@ -50,8 +50,9 @@ type SessionCopyFunc func(ctx context.Context, req SessionCopy) (SessionCopied, 
 // session of another machine: fn copies it to the machine the instance
 // starts on, and the copy is resumed. It is offered with WithPeers and
 // WithSessionList. fn runs off the registry lock for at most maxCopies starts
-// at once, and its context ends when the requesting client disconnects, the
-// coordinator stops, or the start runs longer than copyTimeout. An *Error
+// at once, and its context ends when the coordinator stops or the copy runs
+// longer than copyTimeout. A requesting client that disconnects doesn't end
+// it: the copy is recorded for the client's retry. An *Error
 // it returns reaches the client as it is; any other error is reported as
 // copy_failed with its text.
 func WithSessionCopy(fn SessionCopyFunc) RecoverableOption {
@@ -62,8 +63,7 @@ func WithSessionCopy(fn SessionCopyFunc) RecoverableOption {
 // maxSyncs.
 const maxCopies = 2
 
-// copyTimeout bounds a start that copies a session, from the copy to the
-// relay of the resume. Tests shorten it.
+// copyTimeout bounds a session copy. Tests shorten it.
 var copyTimeout = 10 * time.Minute
 
 var errCopyTimeout = errors.New("session copy timed out")
@@ -436,6 +436,9 @@ func (co *coordinator) planCopy(c *client, f Frame, to *Peer) (*sessionCopyPlan,
 	if co.copies >= maxCopies {
 		return nil, &Error{Code: CodeLimitExceeded, Message: fmt.Sprintf("at most %d saved sessions may be copied at once", maxCopies)}
 	}
+	if co.copyRecordsFull() {
+		return nil, &Error{Code: CodeLimitExceeded, Message: "too many session copies are still starting; try again when one finishes"}
+	}
 	plan.running = co.sessionRunning(f.SessionNode, f.SessionID)
 	return plan, nil
 }
@@ -460,13 +463,19 @@ func (co *coordinator) sessionRunning(node, id string) bool {
 	return false
 }
 
-// startContext is the context of c's start that copies under plan, or of
-// one that doesn't when plan is nil.
-func startContext(ctx context.Context, plan *sessionCopyPlan) (context.Context, context.CancelFunc) {
-	if plan == nil {
-		return context.WithCancel(ctx)
+// copyContext is the context of the copy c's start makes. It doesn't end
+// when c leaves, so that a copy already placed on its target is recorded
+// for c's retry, but it ends when the coordinator stops or the copy runs
+// longer than copyTimeout.
+func (co *coordinator) copyContext(c *client) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(c.ctx))
+	stop := context.AfterFunc(co.ctx, func() { cancel(context.Cause(co.ctx)) })
+	ctx, cancelTimeout := context.WithTimeoutCause(ctx, copyTimeout, errCopyTimeout)
+	return ctx, func() {
+		cancelTimeout()
+		stop()
+		cancel(context.Canceled)
 	}
-	return context.WithTimeoutCause(ctx, copyTimeout, errCopyTimeout)
 }
 
 // copySession runs plan's copy for the start f off the registry lock. When
@@ -510,14 +519,15 @@ func (co *coordinator) copyError(ctx context.Context, err error) *Error {
 // saved session of the node f.SessionNode names. It copies the session here
 // off the registry lock, with the frame ID pending and the launch request
 // ID in progress, records the copy, then starts it as the ordinary resume
-// of f, whose every reply reports the copy. A client that left by then gets
-// nothing.
+// of f, whose every reply reports the copy. The copy runs on when the
+// client leaves, but a client that left by then gets nothing.
 //
 // A retry of a start that made a copy resumes the copy without copying
 // again, answered by the worker that already carries the launch ID if there
-// is one; a retry for another saved session, source or target is refused.
-// One of a start whose copy isn't recorded, but whose worker runs here, is
-// refused, since its copy is unknown. It requires co.mu.
+// is one; a retry for another saved session, source, target or project
+// directory is refused. One of a start whose copy isn't recorded, but whose
+// worker runs here, is refused, since its copy is unknown. It requires
+// co.mu.
 func (co *coordinator) startCopyHere(c *client, f Frame) {
 	if rec, ok := co.copyRecordFor(f.RequestID); ok {
 		if e := rec.refusal(f, ""); e != nil {
@@ -554,7 +564,7 @@ func (co *coordinator) startCopyHere(c *client, f Frame) {
 	co.startingIDs[f.RequestID] = struct{}{}
 	co.copies++
 	co.wg.Go(func() {
-		ctx, cancel := startContext(c.ctx, plan)
+		ctx, cancel := co.copyContext(c)
 		pull, refusal := co.copySession(ctx, f, plan)
 		cancel()
 
@@ -563,7 +573,7 @@ func (co *coordinator) startCopyHere(c *client, f Frame) {
 		co.copies--
 		delete(co.startingIDs, f.RequestID)
 		if pull != nil {
-			co.rememberCopy(copyRecord{launchID: f.RequestID, pull: *pull})
+			co.rememberCopy(copyRecord{launchID: f.RequestID, cwd: f.CWD, pull: *pull})
 		}
 		// dropClient clears pending, so a client that left gets no reply.
 		if _, waiting := c.pending[f.ID]; !waiting {
