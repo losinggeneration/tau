@@ -4,12 +4,17 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,7 +73,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 	assert.Equal(t, written, imported.Bytes)
 	assert.NotEqual(t, header.ID, imported.ID, "the copy kept the source's ID")
 
-	dstPath, err := dst.findExactID(imported.ID)
+	dstPath, err := dst.findExactID(t.Context(), imported.ID)
 	require.NoError(t, err)
 	assert.Equal(t, dst.DirForCWD("/home/u/app"), filepath.Dir(dstPath))
 	got, err := ReadHeader(dstPath)
@@ -200,11 +205,306 @@ func assertNoStaging(t *testing.T, storage *Storage) {
 	}
 }
 
+// assertStoresNothing fails when storage holds a file other than an index,
+// a subagent directory or a session's data directory, or lists a session.
+// Symlinks a test made are allowed.
+func assertStoresNothing(t *testing.T, storage *Storage) {
+	t.Helper()
+	dataDir := filepath.Join(storage.Dir(), dataDirName)
+	err := filepath.WalkDir(storage.Dir(), func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.Type()&fs.ModeSymlink != 0, !d.IsDir() && d.Name() == indexFileName:
+		case !d.IsDir(), strings.HasSuffix(d.Name(), subagentsDirSuffix), filepath.Dir(p) == dataDir:
+			assert.Failf(t, "an import that failed stored a file", "stored %s", p)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	list, err := storage.List()
+	require.NoError(t, err)
+	assert.Empty(t, list)
+}
+
+// exportArchivedSession returns the archive of a session writeArchivedSession
+// stored.
+func exportArchivedSession(t *testing.T) []byte {
+	t.Helper()
+	src := newArchiveStorage(t)
+	header, _ := writeArchivedSession(t, src, "/work/app")
+	var archive bytes.Buffer
+	_, err := src.ExportArchive(t.Context(), header.ID, "/work/app", &archive)
+	require.NoError(t, err)
+	return archive.Bytes()
+}
+
+// swapDir replaces dir with a symlink to target and puts it back, over and
+// over until stop is closed.
+func swapDir(dir, target string, stop <-chan struct{}) error {
+	aside := dir + ".aside"
+	for {
+		select {
+		case <-stop:
+			return nil
+		default:
+		}
+		if err := os.Rename(dir, aside); err != nil {
+			return err
+		}
+		if err := os.Symlink(target, dir); err != nil {
+			return err
+		}
+		runtime.Gosched()
+		if err := os.Remove(dir); err != nil {
+			return err
+		}
+		if err := os.Rename(aside, dir); err != nil {
+			return err
+		}
+	}
+}
+
+func TestExportArchiveNeverLeavesTheStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dir  func(storage *Storage, header Header, sessionPath string) string
+	}{
+		{name: "subagents", dir: func(_ *Storage, header Header, sessionPath string) string {
+			return filepath.Join(filepath.Dir(sessionPath), header.ID+subagentsDirSuffix, "nested")
+		}},
+		{name: "data", dir: func(storage *Storage, header Header, _ string) string {
+			return filepath.Join(storage.Dir(), dataDirName, header.ID, "a")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newArchiveStorage(t)
+			header, sessionPath := writeArchivedSession(t, storage, "/work/app")
+			const secret = "outside-the-storage"
+			outside := t.TempDir()
+			for _, name := range []string{"child.jsonl", "b.txt", "secret.bin"} {
+				require.NoError(t, os.WriteFile(filepath.Join(outside, name), []byte(secret+"\n"), 0o600))
+			}
+
+			stop := make(chan struct{})
+			swapped := make(chan error, 1)
+			go func() { swapped <- swapDir(tc.dir(storage, header, sessionPath), outside, stop) }()
+			var leaked string
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for i := 0; i < 300 && leaked == "" && time.Now().Before(deadline); i++ {
+				var archive bytes.Buffer
+				_, err := storage.ExportArchive(t.Context(), header.ID, "/work/app", &archive)
+				if bytes.Contains(archive.Bytes(), []byte(secret)) {
+					leaked = fmt.Sprintf("export %d (error %v) archived a file outside the storage", i, err)
+				}
+			}
+			close(stop)
+			require.NoError(t, <-swapped)
+			assert.Empty(t, leaked)
+		})
+	}
+}
+
+func TestExportArchiveSkipsAFIFOWithoutBlocking(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, _ := writeArchivedSession(t, storage, "/work/app")
+	for _, dir := range []string{
+		filepath.Join(storage.Dir(), dataDirName, header.ID),
+		filepath.Join(storage.DirForCWD("/work/app"), header.ID+subagentsDirSuffix),
+	} {
+		require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "pipe.jsonl"), 0o600))
+	}
+	root, err := os.OpenRoot(storage.Dir())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, root.Close()) })
+
+	var archive bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		// As if the walk had listed a regular file that became a FIFO.
+		n, err := addArchiveFile(t.Context(), tar.NewWriter(io.Discard), root, dataDirName+"/"+header.ID+"/pipe.jsonl", "data/pipe.jsonl")
+		if err == nil && n != 0 {
+			err = fmt.Errorf("a FIFO gave %d bytes", n)
+		}
+		if err == nil {
+			_, err = storage.ExportArchive(t.Context(), header.ID, "/work/app", &archive)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("a FIFO blocked the export")
+	}
+	tr := tar.NewReader(&archive)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		assert.NotContains(t, hdr.Name, "pipe", "a FIFO was archived")
+	}
+}
+
+func TestSessionLookupSkipsAFIFO(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, sessionPath := writeArchivedSession(t, storage, "/work/app")
+	fifo := filepath.Join(filepath.Dir(sessionPath), header.Timestamp[:10]+"-"+header.ID[:8]+"-pipe.jsonl")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := storage.ExportArchive(t.Context(), header.ID, "/work/app", io.Discard)
+		if err != nil {
+			done <- fmt.Errorf("export: %w", err)
+			return
+		}
+		for _, id := range []string{header.ID, header.ID[:8]} {
+			r, err := storage.Open(id)
+			if err != nil {
+				done <- fmt.Errorf("open %s: %w", id, err)
+				return
+			}
+			if r.Header().ID != header.ID {
+				done <- fmt.Errorf("open %s opened %s", id, r.Header().ID)
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("a FIFO named like a session blocked the lookup")
+	}
+}
+
+func TestImportArchiveRefusesASymlinkedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		link   func(storage *Storage) string
+		inside bool
+	}{
+		{name: "data outside", link: func(s *Storage) string { return filepath.Join(s.Dir(), dataDirName) }},
+		{name: "data inside", link: func(s *Storage) string { return filepath.Join(s.Dir(), dataDirName) }, inside: true},
+		{name: "project outside", link: func(s *Storage) string { return s.DirForCWD("/home/u/app") }},
+		{name: "project inside", link: func(s *Storage) string { return s.DirForCWD("/home/u/app") }, inside: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := exportArchivedSession(t)
+			dst := newArchiveStorage(t)
+			target := t.TempDir()
+			if tc.inside {
+				target = filepath.Join(dst.Dir(), "elsewhere")
+				require.NoError(t, os.Mkdir(target, 0o700))
+			}
+			require.NoError(t, os.Symlink(target, tc.link(dst)))
+
+			_, err := dst.ImportArchive(t.Context(), "/home/u/app", "build", bytes.NewReader(archive))
+			require.ErrorContains(t, err, "isn't a directory")
+			entries, err := os.ReadDir(target)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "the import wrote through a symlink")
+			assertNoStaging(t, dst)
+			assertStoresNothing(t, dst)
+		})
+	}
+}
+
+func TestImportArchiveRemovesAllOnPlacementFailure(t *testing.T) {
+	for _, failAt := range []string{archiveSessionName, archiveSubagentsDir, archiveDataDir} {
+		t.Run(failAt, func(t *testing.T) {
+			archive := exportArchivedSession(t)
+			dst := newArchiveStorage(t)
+			saved := afterPlaced
+			t.Cleanup(func() { afterPlaced = saved })
+			var placed []string
+			afterPlaced = func(part string) error {
+				placed = append(placed, part)
+				if part == failAt {
+					return errors.New("placement failed")
+				}
+				return nil
+			}
+
+			_, err := dst.ImportArchive(t.Context(), "/home/u/app", "build", bytes.NewReader(archive))
+			require.ErrorContains(t, err, "placement failed")
+			require.NotEmpty(t, placed)
+			assert.Equal(t, archiveSessionName, placed[0], "the session file wasn't placed first")
+			assertNoStaging(t, dst)
+			assertStoresNothing(t, dst)
+		})
+	}
+}
+
+func TestImportArchiveRemovesStaleStaging(t *testing.T) {
+	storage := newArchiveStorage(t)
+	stale := filepath.Join(storage.Dir(), incomingDirPrefix+"stale")
+	fresh := filepath.Join(storage.Dir(), incomingDirPrefix+"fresh")
+	for _, dir := range []string{stale, fresh} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, archiveDataDir), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, archiveDataDir, "x"), []byte("x"), 0o600))
+	}
+	old := time.Now().Add(-staleStagingAge - time.Hour)
+	require.NoError(t, os.Chtimes(stale, old, old))
+
+	_, err := storage.ImportArchive(t.Context(), "/work/app", "build", bytes.NewReader(nil))
+	require.ErrorContains(t, err, "empty")
+	_, err = os.Lstat(stale)
+	require.ErrorIs(t, err, fs.ErrNotExist, "a stale staging directory was kept")
+	_, err = os.Lstat(filepath.Join(fresh, archiveDataDir, "x"))
+	require.NoError(t, err, "a fresh staging directory was removed")
+}
+
+func TestImportedFilesNeverHideASession(t *testing.T) {
+	storage := newArchiveStorage(t)
+	existing := NewHeader("/elsewhere", nil, nil, "existing")
+	w, err := storage.Create(existing)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	sessionHeader := func(id, cwd string) string {
+		return fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-01-01T00:00:00Z","cwd":%q}`+"\n", id, cwd)
+	}
+	// Sessions made the same moment share an ID prefix, so the subagent
+	// session gets one of its own.
+	only, data := "5ab0c0de-0000-7000-8000-000000000001", NewID()
+	existingPrefix := existing.ID[:len(existing.ID)-2]
+	archive := tarEntries(t,
+		testEntry{name: archiveSessionName, body: sessionHeader("source", "/work/app")},
+		testEntry{name: "subagents/child.jsonl", body: sessionHeader(existing.ID, "/copied")},
+		testEntry{name: "subagents/only.jsonl", body: sessionHeader(only, "/subagent")},
+		testEntry{name: "data/copy.jsonl", body: sessionHeader(data, "/data")},
+	)
+	_, err = storage.ImportArchive(t.Context(), "/work/app", "build", bytes.NewReader(archive))
+	require.NoError(t, err)
+
+	for id, cwd := range map[string]string{
+		existing.ID:    "/elsewhere",
+		existingPrefix: "/elsewhere",
+		only:           "/subagent",
+		only[:8]:       "/subagent",
+	} {
+		r, err := storage.Open(id)
+		require.NoError(t, err, id)
+		assert.Equal(t, cwd, r.Header().CWD, id)
+	}
+	_, err = storage.Open(data)
+	require.ErrorIs(t, err, ErrSessionNotFound, "a data file opened as a session")
+}
+
 func TestImportArchiveRefuses(t *testing.T) {
 	const header = `{"type":"session","version":3,"id":"source","name":"fixer","timestamp":"2026-01-01T00:00:00Z","cwd":"/work/app"}` + "\n"
 	session := testEntry{name: archiveSessionName, body: header + "{\"type\":\"message\",\"id\":\"m1\"}\n"}
 	data := testEntry{name: "data/x", body: "x"}
 	valid := tarEntries(t, session, data)
+	long := testEntry{name: "data/long", body: strings.Repeat("y", tarBlockSize+100)}
+	withLong := tarEntries(t, session, long)
+	longEnd := len(withLong) - 2*tarBlockSize - (tarBlockSize-len(long.body)%tarBlockSize)%tarBlockSize
 	for _, tc := range []struct {
 		name    string
 		archive []byte
@@ -229,7 +529,7 @@ func TestImportArchiveRefuses(t *testing.T) {
 		{name: "duplicate", archive: tarEntries(t, session, data, data), want: "appears twice"},
 		{name: "unexpected entry", archive: tarEntries(t, session, testEntry{name: "other/x", body: "x"}), want: "unexpected entry"},
 		{name: "cut off between entries", archive: valid[:len(valid)-2*tarBlockSize], want: "ends early"},
-		{name: "cut off inside an entry", archive: valid[:len(valid)-2*tarBlockSize-tarBlockSize/2], want: "ends early"},
+		{name: "cut off inside an entry", archive: withLong[:longEnd-1], want: "unexpected EOF"},
 		{name: "data after the end", archive: append(append([]byte{}, valid...), "more"...), want: "data after its end"},
 		{name: "too many entries", archive: tarEntries(t, session, data, testEntry{name: "data/y", body: "y"}), limit: func() { maxArchiveEntries = 2 }, want: "more than 2 entries"},
 		{name: "too many bytes", archive: valid, limit: func() { maxArchiveBytes = int64(len(session.body)) }, want: "holds more than"},
@@ -244,17 +544,7 @@ func TestImportArchiveRefuses(t *testing.T) {
 			_, err := storage.ImportArchive(t.Context(), "/work/app", "build", bytes.NewReader(tc.archive))
 			require.ErrorContains(t, err, tc.want)
 			assertNoStaging(t, storage)
-			err = filepath.WalkDir(storage.Dir(), func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				assert.True(t, d.IsDir() || d.Name() == indexFileName, "a refused archive stored %s", p)
-				return nil
-			})
-			require.NoError(t, err)
-			list, err := storage.List()
-			require.NoError(t, err)
-			assert.Empty(t, list)
+			assertStoresNothing(t, storage)
 		})
 	}
 }

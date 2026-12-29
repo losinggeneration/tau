@@ -1,11 +1,14 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -157,7 +160,7 @@ func (s *Storage) Import(src, cwd string) (id string, err error) {
 		return "", fmt.Errorf("search sessions: %w", err)
 	}
 	for _, path := range files {
-		if stored, err := ReadHeader(path); err == nil && stored.ID == header.ID {
+		if stored, err := readCandidateHeader(path); err == nil && stored.ID == header.ID {
 			if path == src {
 				return header.ID, nil
 			}
@@ -669,7 +672,7 @@ func (s *Storage) resolveID(id string) (string, error) {
 }
 
 func (s *Storage) findByID(id string) (string, error) {
-	matches, exactMatches, err := s.matchID(id)
+	matches, exactMatches, err := s.matchID(context.Background(), id)
 	if err != nil {
 		return "", err
 	}
@@ -679,9 +682,10 @@ func (s *Storage) findByID(id string) (string, error) {
 	return onlyMatch(id, matches)
 }
 
-// findExactID is findByID without prefix matching.
-func (s *Storage) findExactID(id string) (string, error) {
-	_, exactMatches, err := s.matchID(id)
+// findExactID is findByID without prefix matching. It stops when ctx is
+// done.
+func (s *Storage) findExactID(ctx context.Context, id string) (string, error) {
+	_, exactMatches, err := s.matchID(ctx, id)
 	if err != nil {
 		return "", err
 	}
@@ -689,8 +693,10 @@ func (s *Storage) findExactID(id string) (string, error) {
 }
 
 // matchID returns the session files whose ID starts with id, and those whose
-// ID is id.
-func (s *Storage) matchID(id string) (matches, exactMatches []string, err error) {
+// ID is id. Subagent sessions, under a *.subagents directory, count in each
+// list only when no other session does, so a subagent log copied from
+// another machine never hides a session with the same ID.
+func (s *Storage) matchID(ctx context.Context, id string) (matches, exactMatches []string, err error) {
 	if id == "" {
 		return nil, nil, errors.New("session ID must not be empty")
 	}
@@ -698,19 +704,91 @@ func (s *Storage) matchID(id string) (matches, exactMatches []string, err error)
 	if err != nil {
 		return nil, nil, fmt.Errorf("search session: %w", err)
 	}
+	var subMatches, subExactMatches []string
 	for _, path := range files {
-		header, err := ReadHeader(path)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		header, err := readCandidateHeader(path)
+		if err != nil || !strings.HasPrefix(header.ID, id) {
 			continue
 		}
+		if s.inSubagentsDir(path) {
+			subMatches = append(subMatches, path)
+			if header.ID == id {
+				subExactMatches = append(subExactMatches, path)
+			}
+			continue
+		}
+		matches = append(matches, path)
 		if header.ID == id {
 			exactMatches = append(exactMatches, path)
 		}
-		if strings.HasPrefix(header.ID, id) {
-			matches = append(matches, path)
-		}
+	}
+	if len(matches) == 0 {
+		matches = subMatches
+	}
+	if len(exactMatches) == 0 {
+		exactMatches = subExactMatches
 	}
 	return matches, exactMatches, nil
+}
+
+// inSubagentsDir reports whether the file at path is under a *.subagents
+// directory of the storage.
+func (s *Storage) inSubagentsDir(path string) bool {
+	rel, err := filepath.Rel(s.baseDir, filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if strings.HasSuffix(part, subagentsDirSuffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// readCandidateHeader reads the header of a file found while searching the
+// storage. Unlike ReadHeader it never follows a symlink in the last
+// component, never blocks on a FIFO, refuses anything that isn't a regular
+// file and reads no further than the first line.
+func readCandidateHeader(path string) (header Header, err error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return Header{}, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", path, closeErr))
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return Header{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Header{}, fmt.Errorf("%s isn't a regular file", path)
+	}
+	return readHeaderAt(f, info.Size())
+}
+
+// readHeaderAt decodes the first line of the first size bytes of r, which
+// may end at size without a newline. It reads at most maxArchiveHeaderLine
+// bytes.
+func readHeaderAt(r io.ReaderAt, size int64) (Header, error) {
+	line, err := bufio.NewReader(io.NewSectionReader(r, 0, min(size, maxArchiveHeaderLine))).ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return Header{}, fmt.Errorf("read header: %w", err)
+	}
+	if err != nil && size > maxArchiveHeaderLine {
+		return Header{}, fmt.Errorf("the header exceeds %d bytes", maxArchiveHeaderLine)
+	}
+	var h Header
+	if err := json.Unmarshal(line, &h); err != nil {
+		return Header{}, fmt.Errorf("decode header: %w", err)
+	}
+	return h, nil
 }
 
 func onlyMatch(id string, matches []string) (string, error) {
@@ -853,12 +931,14 @@ func (s *Storage) globFiles(pattern string, recursive bool) ([]string, error) {
 	}
 
 	var matches []string
+	// Session data is never a session, though it may be JSONL.
+	dataDir := filepath.Join(s.baseDir, dataDirName)
 	err := filepath.WalkDir(s.baseDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("walk session path %s: %w", path, err)
 		}
 		if d.IsDir() {
-			if name := filepath.Base(path); name == trashDirName || strings.HasPrefix(name, incomingDirPrefix) {
+			if name := filepath.Base(path); path == dataDir || name == trashDirName || strings.HasPrefix(name, incomingDirPrefix) {
 				return filepath.SkipDir
 			}
 			return nil

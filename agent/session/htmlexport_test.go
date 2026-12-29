@@ -296,12 +296,6 @@ func TestRenderHTML_MetadataAndTitle(t *testing.T) {
 }
 
 // min is a helper for older Go compatibility in tests.
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
 
 func TestRenderHTML_AbandonedBranchesCollapsedByDefault(t *testing.T) {
 	// Build a two-branch session:

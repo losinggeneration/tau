@@ -13,8 +13,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -34,6 +36,9 @@ const (
 	// marker: tar programs pad an archive to a record of 10240 bytes.
 	maxArchivePadding = 10240
 	tarBlockSize      = 512
+	// staleStagingAge is how old a staging directory must be before an
+	// import takes it for one a killed import left behind.
+	staleStagingAge = 24 * time.Hour
 )
 
 // Limits of an archive ImportArchive accepts. They are variables so that
@@ -42,6 +47,10 @@ var (
 	maxArchiveEntries       = 20000
 	maxArchiveBytes   int64 = 4 << 30
 )
+
+// afterPlaced runs after each part of an imported session is in place.
+// Tests replace it to make placement fail there.
+var afterPlaced = func(string) error { return nil }
 
 // Imported is a session ImportArchive stored.
 type Imported struct {
@@ -63,31 +72,43 @@ type Imported struct {
 // records cwd, or, for an older header with a relative directory, when it
 // is filed under DirForCWD(cwd). An unknown ID is an error wrapping
 // ErrSessionNotFound; another project's session is ErrOtherProject.
+//
+// Every file is read through the storage directory, never through a path
+// that leads out of it.
 func (s *Storage) ExportArchive(ctx context.Context, id, cwd string, w io.Writer) (written int64, err error) {
 	if err := checkArchiveCWD(cwd); err != nil {
 		return 0, err
 	}
-	sessionPath, err := s.findExactID(id)
+	if id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
+	sessionPath, err := s.findExactID(ctx, id)
 	if err != nil {
 		return 0, err
 	}
-	header, err := ReadHeader(sessionPath)
+	rel, err := filepath.Rel(s.baseDir, sessionPath)
 	if err != nil {
-		return 0, fmt.Errorf("read session %s: %w", id, err)
+		return 0, fmt.Errorf("locate session %s: %w", id, err)
 	}
-	if !s.belongsTo(sessionPath, header, cwd) {
-		return 0, fmt.Errorf("session %s: %w", id, ErrOtherProject)
+	root, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		return 0, fmt.Errorf("open the session storage: %w", err)
 	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close the session storage: %w", closeErr))
+		}
+	}()
 	tw := tar.NewWriter(w)
-	written, err = addArchiveFile(ctx, tw, sessionPath, archiveSessionName)
+	written, err = s.addArchiveSession(ctx, tw, root, filepath.ToSlash(rel), id, cwd)
 	if err != nil {
 		return written, err
 	}
 	for _, tree := range []struct{ dir, prefix string }{
-		{filepath.Join(filepath.Dir(sessionPath), id+subagentsDirSuffix), archiveSubagentsDir},
-		{filepath.Join(s.baseDir, dataDirName, id), archiveDataDir},
+		{path.Join(path.Dir(filepath.ToSlash(rel)), id+subagentsDirSuffix), archiveSubagentsDir},
+		{dataDirName + "/" + id, archiveDataDir},
 	} {
-		n, err := addArchiveTree(ctx, tw, tree.dir, tree.prefix)
+		n, err := addArchiveTree(ctx, tw, root, tree.dir, tree.prefix)
 		written += n
 		if err != nil {
 			return written, err
@@ -113,11 +134,54 @@ func checkArchiveCWD(cwd string) error {
 	return nil
 }
 
-// addArchiveTree adds every regular file under dir, which may be missing,
-// as prefix/<path relative to dir>.
-func addArchiveTree(ctx context.Context, tw *tar.Writer, dir, prefix string) (int64, error) {
+// addArchiveSession adds the session file at name, a slash-separated path
+// under root, as session.jsonl. The header that shows the file is id's and
+// belongs to cwd is read from the same open file that is copied.
+func (s *Storage) addArchiveSession(ctx context.Context, tw *tar.Writer, root *os.Root, name, id, cwd string) (n int64, err error) {
+	f, info, err := openArchiveFile(ctx, root, name)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
+		}
+	}()
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
+	size, err := completeLinesSize(f, info.Size())
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", name, err)
+	}
+	header, err := readHeaderAt(f, size)
+	if err != nil {
+		return 0, fmt.Errorf("read session %s: %w", id, err)
+	}
+	if header.ID != id {
+		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
+	if !s.belongsTo(filepath.Join(s.baseDir, filepath.FromSlash(name)), header, cwd) {
+		return 0, fmt.Errorf("session %s: %w", id, ErrOtherProject)
+	}
+	return writeArchiveEntry(tw, f, info, size, name, archiveSessionName)
+}
+
+// addArchiveTree adds every regular file under dir, a slash-separated path
+// under root that may be missing, as prefix/<path relative to dir>.
+func addArchiveTree(ctx context.Context, tw *tar.Writer, root *os.Root, dir, prefix string) (int64, error) {
+	info, err := root.Lstat(filepath.FromSlash(dir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return 0, nil
+	}
 	var written int64
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == dir && errors.Is(err, fs.ErrNotExist) {
 				return fs.SkipDir
@@ -130,37 +194,27 @@ func addArchiveTree(ctx context.Context, tw *tar.Writer, dir, prefix string) (in
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return fmt.Errorf("name %s in the session archive: %w", p, err)
-		}
-		n, err := addArchiveFile(ctx, tw, p, prefix+"/"+filepath.ToSlash(rel))
+		n, err := addArchiveFile(ctx, tw, root, p, prefix+"/"+strings.TrimPrefix(p, dir+"/"))
 		written += n
 		return err
 	})
 	return written, err
 }
 
-// addArchiveFile adds the file at name as entry. The size is fixed when the
-// file is opened, cut back to the last complete line for a JSONL file.
-func addArchiveFile(ctx context.Context, tw *tar.Writer, name, entry string) (n int64, err error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	// O_NONBLOCK keeps a FIFO swapped in after the walk from blocking the open.
-	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// addArchiveFile adds the file at name, a slash-separated path under root,
+// as entry. One that isn't a regular file once open is left out. The size
+// is fixed when the file is opened, cut back to the last complete line for
+// a JSONL file.
+func addArchiveFile(ctx context.Context, tw *tar.Writer, root *os.Root, name, entry string) (n int64, err error) {
+	f, info, err := openArchiveFile(ctx, root, name)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", name, err)
+		return 0, err
 	}
 	defer func() {
 		if closeErr := f.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
 		}
 	}()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("stat %s: %w", name, err)
-	}
 	if !info.Mode().IsRegular() {
 		return 0, nil
 	}
@@ -170,11 +224,40 @@ func addArchiveFile(ctx context.Context, tw *tar.Writer, name, entry string) (n 
 			return 0, fmt.Errorf("read %s: %w", name, err)
 		}
 	}
+	return writeArchiveEntry(tw, f, info, size, name, entry)
+}
+
+// openArchiveFile opens name, a slash-separated path under root, without
+// following a symlink in its last component, and returns it with what it
+// is once open.
+func openArchiveFile(ctx context.Context, root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	// O_NONBLOCK keeps a FIFO swapped in after the walk from blocking the open.
+	f, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", name, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		err = fmt.Errorf("stat %s: %w", name, err)
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
+		}
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// writeArchiveEntry adds the first size bytes of f, opened as name, as
+// entry.
+func writeArchiveEntry(tw *tar.Writer, f *os.File, info fs.FileInfo, size int64, name, entry string) (int64, error) {
 	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: entry, Size: size, Mode: 0o600, ModTime: info.ModTime()}
 	if err := tw.WriteHeader(hdr); err != nil {
 		return 0, fmt.Errorf("add %s to the session archive: %w", entry, err)
 	}
-	n, err = io.Copy(tw, io.NewSectionReader(f, 0, size))
+	n, err := io.Copy(tw, io.NewSectionReader(f, 0, size))
 	if err != nil {
 		return n, fmt.Errorf("copy %s: %w", name, err)
 	}
@@ -212,35 +295,81 @@ func completeLinesSize(f *os.File, size int64) (int64, error) {
 // The archive must start with session.jsonl and hold only regular files
 // with clean relative names under subagents/ or data/. Nothing is stored
 // when it is refused: the files are staged in a directory inside the storage
-// and moved into place only once the whole archive was read.
+// and moved into place only once the whole archive was read. Every file is
+// written through the storage directory, never through a path that leads
+// out of it, and a directory the files go into that is a symlink is
+// refused. Staging directories older than a day, left by an import that
+// was killed, are removed first.
 func (s *Storage) ImportArchive(ctx context.Context, cwd, parentNode string, r io.Reader) (_ Imported, err error) {
 	if err := checkArchiveCWD(cwd); err != nil {
 		return Imported{}, err
 	}
-	staging, err := os.MkdirTemp(s.baseDir, incomingDirPrefix+"*")
+	root, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		return Imported{}, fmt.Errorf("open the session storage: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close the session storage: %w", closeErr))
+		}
+	}()
+	if err := removeStaleStaging(root, time.Now()); err != nil {
+		return Imported{}, err
+	}
+	stagingPath, err := os.MkdirTemp(s.baseDir, incomingDirPrefix+"*")
 	if err != nil {
 		return Imported{}, fmt.Errorf("create a staging directory: %w", err)
 	}
+	staging := filepath.Base(stagingPath)
 	defer func() {
-		if removeErr := os.RemoveAll(staging); removeErr != nil {
+		if removeErr := root.RemoveAll(staging); removeErr != nil {
 			err = errors.Join(err, fmt.Errorf("remove the staging directory: %w", removeErr))
 		}
 	}()
-	header, total, err := stageArchive(ctx, staging, cwd, parentNode, r)
+	header, total, err := stageArchive(ctx, root, staging, cwd, parentNode, r)
 	if err != nil {
 		return Imported{}, err
 	}
-	if err := s.placeArchive(staging, header); err != nil {
+	if err := s.placeArchive(root, staging, header); err != nil {
 		return Imported{}, err
 	}
 	s.invalidateIndex()
 	return Imported{ID: header.ID, Bytes: total}, nil
 }
 
-// stageArchive writes the archive's files into staging and returns the new
-// session's header and the archive's content bytes.
-func stageArchive(ctx context.Context, staging, cwd, parentNode string, r io.Reader) (header Header, total int64, err error) {
-	root, err := os.OpenRoot(staging)
+// removeStaleStaging removes the staging directories in root that are older
+// than staleStagingAge.
+func removeStaleStaging(root *os.Root, now time.Time) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return fmt.Errorf("read the session storage: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !strings.HasPrefix(name, incomingDirPrefix) {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat staging directory %s: %w", name, err)
+		}
+		if !info.IsDir() || now.Sub(info.ModTime()) < staleStagingAge {
+			continue
+		}
+		if err := root.RemoveAll(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove stale staging directory %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// stageArchive writes the archive's files into staging, a directory in base,
+// and returns the new session's header and the archive's content bytes.
+func stageArchive(ctx context.Context, base *os.Root, staging, cwd, parentNode string, r io.Reader) (header Header, total int64, err error) {
+	root, err := base.OpenRoot(staging)
 	if err != nil {
 		return Header{}, 0, fmt.Errorf("open the staging directory: %w", err)
 	}
@@ -435,60 +564,119 @@ func checkArchivePadding(r io.Reader) error {
 	return nil
 }
 
-// placeArchive moves the staged subagent and data directories, then the
-// session file, into place. On failure it removes what it moved.
-func (s *Storage) placeArchive(staging string, header Header) (err error) {
-	dir := s.DirForCWD(header.CWD)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create session dir: %w", err)
+// placeArchive links the staged session file into place, then moves the
+// staged subagent and data directories beside it, all through root, where
+// staging is. The session file goes first so that orphan cleanup never
+// takes the new session's data while it is placed. On failure it removes
+// everything it placed.
+func (s *Storage) placeArchive(root *os.Root, staging string, header Header) (err error) {
+	dir := cwdDirName(header.CWD)
+	type part struct{ staged, dest string }
+	var parts []part
+	parents := []string{dir}
+	for _, p := range []part{
+		{archiveSubagentsDir, filepath.Join(dir, header.ID+subagentsDirSuffix)},
+		{archiveDataDir, filepath.Join(dataDirName, header.ID)},
+	} {
+		if _, err := root.Lstat(filepath.Join(staging, p.staged)); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("stat staged %s: %w", p.staged, err)
+		}
+		parts = append(parts, p)
+		if parent := filepath.Dir(p.dest); !slices.Contains(parents, parent) {
+			parents = append(parents, parent)
+		}
+	}
+	if err := makeTargetDirs(root, parents); err != nil {
+		return err
 	}
 	var placed []string
 	defer func() {
 		if err == nil {
 			return
 		}
-		for _, p := range placed {
-			if removeErr := os.RemoveAll(p); removeErr != nil {
+		for _, p := range slices.Backward(placed) {
+			if removeErr := root.RemoveAll(p); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 				err = errors.Join(err, fmt.Errorf("remove %s: %w", p, removeErr))
 			}
 		}
 	}()
-	for _, part := range []struct{ staged, dest string }{
-		{archiveSubagentsDir, filepath.Join(dir, header.ID+subagentsDirSuffix)},
-		{archiveDataDir, filepath.Join(s.baseDir, dataDirName, header.ID)},
-	} {
-		src := filepath.Join(staging, part.staged)
-		if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return fmt.Errorf("stat staged %s: %w", part.staged, err)
-		}
-		if err := os.MkdirAll(filepath.Dir(part.dest), 0o700); err != nil {
-			return fmt.Errorf("create %s: %w", filepath.Dir(part.dest), err)
-		}
-		if err := os.Rename(src, part.dest); err != nil {
-			return fmt.Errorf("move %s into place: %w", part.staged, err)
-		}
-		placed = append(placed, part.dest)
+	sessionFile, err := s.linkStagedSession(root, staging, dir, header)
+	if err != nil {
+		return err
 	}
+	placed = append(placed, sessionFile)
+	if err := afterPlaced(archiveSessionName); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if err := root.Rename(filepath.Join(staging, p.staged), p.dest); err != nil {
+			return fmt.Errorf("move %s into place: %w", p.staged, err)
+		}
+		placed = append(placed, p.dest)
+		if err := afterPlaced(p.staged); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// makeTargetDirs creates the directories in root that placement moves files
+// into. One that exists must be a directory: a symlink is refused, even one
+// that leads inside the storage. Nothing is created unless all of them pass.
+func makeTargetDirs(root *os.Root, names []string) error {
+	var missing []string
+	for _, name := range names {
+		info, err := root.Lstat(name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			missing = append(missing, name)
+		case err != nil:
+			return fmt.Errorf("stat %s: %w", name, err)
+		case !info.IsDir():
+			return fmt.Errorf("%s in the session storage isn't a directory", name)
+		}
+	}
+	for _, name := range missing {
+		err := root.Mkdir(name, 0o700)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("create %s: %w", name, err)
+		}
+		if info, err := root.Lstat(name); err != nil {
+			return fmt.Errorf("stat %s: %w", name, err)
+		} else if !info.IsDir() {
+			return fmt.Errorf("%s in the session storage isn't a directory", name)
+		}
+	}
+	return nil
+}
+
+// linkStagedSession links the staged session file into dir under the name
+// Create would give it, and returns its path in root.
+func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header Header) (string, error) {
 	// A link, unlike a rename, never replaces a file that took the name
 	// since uniqueFilename looked.
 	src := filepath.Join(staging, archiveSessionName)
 	for range 100 {
-		filename, err := uniqueFilename(dir, sessionFilename(header))
+		filename, err := uniqueFilename(filepath.Join(s.baseDir, dir), sessionFilename(header))
 		if err != nil {
-			return fmt.Errorf("session filename: %w", err)
+			return "", fmt.Errorf("session filename: %w", err)
 		}
-		err = os.Link(src, filepath.Join(dir, filename))
+		dest := filepath.Join(dir, filename)
+		err = root.Link(src, dest)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("move the session file into place: %w", err)
+			return "", fmt.Errorf("move the session file into place: %w", err)
 		}
-		return nil
+		return dest, nil
 	}
-	return fmt.Errorf("no free file name for session %s in %s", header.ID, dir)
+	return "", fmt.Errorf("no free file name for session %s in %s", header.ID, dir)
 }
 
 type countingReader struct {
