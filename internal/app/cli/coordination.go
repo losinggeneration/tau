@@ -380,12 +380,11 @@ func (h *launchHold) launch(ctx context.Context, request coord.LaunchRequest, st
 	return start(mirror)
 }
 
+// daemonSessionDirectory returns the session store the daemon uses for the
+// project at cwd. A cwd that doesn't exist on this machine has no project
+// settings, so only the global settings pick the store.
 func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
-	}
-	settings, err := ai.LoadTrustedSettings(ctx, cfgDir, cwd, home, ai.ProjectTrustOptions{})
+	settings, err := daemonSessionSettings(ctx, cfgDir, cwd)
 	if err != nil {
 		return "", err
 	}
@@ -394,6 +393,27 @@ func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, er
 		dir = filepath.Join(cwd, dir)
 	}
 	return filepath.Clean(dir), nil
+}
+
+// daemonSessionSettings loads the settings that pick the session store for
+// cwd: the trusted settings of an existing directory, or the global ones of
+// a missing directory.
+func daemonSessionSettings(ctx context.Context, cfgDir, cwd string) (*ai.Settings, error) {
+	if _, statErr := os.Stat(cwd); errors.Is(statErr, os.ErrNotExist) {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		settings, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
+		if err != nil {
+			return nil, fmt.Errorf("load user settings: %w", err)
+		}
+		return settings, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	return ai.LoadTrustedSettings(ctx, cfgDir, cwd, home, ai.ProjectTrustOptions{})
 }
 
 // locateDaemonSession searches the storage of the client's directory, when it

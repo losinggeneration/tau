@@ -57,6 +57,49 @@ func TestListSessionsAnswersFromThisMachine(t *testing.T) {
 	}
 }
 
+func TestListSessionsForAMissingDirectory(t *testing.T) {
+	dirs := make(chan string, 2)
+	h := startCoordinator(t, nil, launchTimeout, WithSessionList(func(_ context.Context, cwd string) ([]SessionSummary, error) {
+		dirs <- cwd
+		return nil, nil
+	}))
+	missing := filepath.Join(t.TempDir(), "x", "app")
+	c, _ := h.client()
+	p := dialPeer(t, h)
+	for name, ask := range map[string]func(Frame) Frame{
+		"client": func(f Frame) Frame { return request(t, c, f) },
+		"peer":   p.request,
+	} {
+		got := ask(Frame{Type: TypeListSessions, ID: "list-" + name, CWD: missing + "/"})
+		if got.Type != TypeResponse || got.ID != "list-"+name || got.Error != nil || len(got.Sessions) != 0 {
+			t.Fatalf("%s list = %+v (error %v), want no sessions and no error", name, got.Sessions, got.Error)
+		}
+		select {
+		case dir := <-dirs:
+			if dir != missing {
+				t.Fatalf("%s: lister got %q, want %q", name, dir, missing)
+			}
+		default:
+			t.Fatalf("%s: lister wasn't called", name)
+		}
+	}
+}
+
+func TestListSessionsRefusesAnUnusableDirectory(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout, WithSessionList(func(_ context.Context, cwd string) ([]SessionSummary, error) {
+		t.Errorf("lister called for %s", cwd)
+		return nil, nil
+	}))
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := h.client()
+	for id, dir := range map[string]string{"file": file, "under-a-file": filepath.Join(file, "app")} {
+		wantError(t, request(t, c, Frame{Type: TypeListSessions, ID: id, CWD: dir}), id, CodeUnavailable)
+	}
+}
+
 func TestListSessionsBoundsTheList(t *testing.T) {
 	sessions := make([]SessionSummary, MaxListedSessions+44)
 	for i := range sessions {
@@ -322,6 +365,25 @@ func TestListAllSessionsMergesEveryNode(t *testing.T) {
 	awaitGatherGone(t, g.origin)
 }
 
+func TestListAllSessionsWithoutTheProjectHere(t *testing.T) {
+	shortenGather(t, 300*time.Millisecond)
+	g := gatherNodes(t, nil)
+	missing := filepath.Join(t.TempDir(), "x", "app")
+	mustSend(t, g.c, Frame{Type: TypeListSessions, ID: "all", CWD: missing, AllNodes: true})
+	if ask := answer(t, g.n64, SessionSummary{ID: "n-1"}); ask.CWD != missing {
+		t.Fatalf("n64 asked %+v, want %s", ask, missing)
+	}
+	answer(t, g.pi)
+	g.mute.expect(t, TypeListSessions)
+	got := readFrame(t, g.c)
+	if got.Error != nil || len(got.SessionSources) != 5 || !reflect.DeepEqual(got.SessionSources[0], SessionSource{Node: LocalNodeName}) {
+		t.Fatalf("reply = %+v (sources %+v, error %v), want this machine's source without an error", got, got.SessionSources, got.Error)
+	}
+	if want := []SessionSummary{{ID: "n-1", Node: "n64"}}; !reflect.DeepEqual(got.Sessions, want) {
+		t.Fatalf("sessions = %+v, want %+v", got.Sessions, want)
+	}
+}
+
 func TestListAllSessionsReportsNodeRefusals(t *testing.T) {
 	shortenGather(t, 300*time.Millisecond)
 	g := gatherNodes(t, nil)
@@ -516,4 +578,56 @@ func TestStartHereClientLeavingDuringTheCopy(t *testing.T) {
 	waitContextDone(t, call.ctx, "copy for a departed client")
 	awaitNothingHeld(t, origin)
 	noneWithin(t, r.origin.workers, "launch for a departed client")
+}
+
+func TestSessionCopyResolvesThisMachinesDirectory(t *testing.T) {
+	cr := copyableNode(t, nil, nil, func(co *coordinator) {
+		co.resolveDir = func(dir string) (string, error) {
+			if dir == "/work/a" {
+				return "/real/work/a", nil
+			}
+			return "", errors.New("project directory must be a directory")
+		}
+	})
+	session := uuid.NewString()
+	mustSend(t, cr.c, copyStart("to-n64", newLaunchID(), session, LocalNodeName))
+	call := nextCopy(t, cr.copies)
+	if call.req.CWD != "/work/a" || call.req.LocalCWD != "/real/work/a" {
+		t.Fatalf("copy request = %+v, want /work/a for n64 and /real/work/a here", call.req)
+	}
+	call.finish(SessionCopied{}, errors.New("disk full"))
+	wantMessage(t, readFrame(t, cr.c), "to-n64", CodeCopyFailed, "disk full")
+	wantNoCopyHeld(t, cr.origin)
+
+	mustSend(t, cr.c, copyStart("between-nodes", newLaunchID(), session, "pi"))
+	call = nextCopy(t, cr.copies)
+	if call.req.CWD != "/work/a" || call.req.LocalCWD != "" {
+		t.Fatalf("copy request = %+v, want /work/a and no directory here", call.req)
+	}
+	call.finish(SessionCopied{}, errors.New("disk full"))
+	wantMessage(t, readFrame(t, cr.c), "between-nodes", CodeCopyFailed, "disk full")
+	wantNoCopyHeld(t, cr.origin)
+
+	unusable := copyStart("unusable", newLaunchID(), session, LocalNodeName)
+	unusable.CWD = "/work/file"
+	mustSend(t, cr.c, unusable)
+	wantMessage(t, readFrame(t, cr.c), "unusable", CodeCopyFailed, "project directory must be a directory")
+	noCopies(t, cr.copies)
+	noCalls(t, cr.syncs)
+	wantNoCopyHeld(t, cr.origin)
+}
+
+func TestSessionCopyKeepsAMissingDirectory(t *testing.T) {
+	cr := copyableNode(t, nil, nil)
+	missing := filepath.Join(t.TempDir(), "x", "app")
+	f := copyStart("start", newLaunchID(), uuid.NewString(), LocalNodeName)
+	f.CWD = missing
+	mustSend(t, cr.c, f)
+	call := nextCopy(t, cr.copies)
+	if call.req.CWD != missing || call.req.LocalCWD != missing {
+		t.Fatalf("copy request = %+v, want %s at both ends", call.req, missing)
+	}
+	call.finish(SessionCopied{}, errors.New("disk full"))
+	wantMessage(t, readFrame(t, cr.c), "start", CodeCopyFailed, "disk full")
+	wantNoCopyHeld(t, cr.origin)
 }

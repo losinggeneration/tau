@@ -61,13 +61,14 @@ type daemonSessionCopy struct {
 }
 
 // copySession satisfies coord.SessionCopyFunc. Each node end uses the
-// node's directory for the project. A source without the session is
+// node's directory for the project, and this machine's end the resolved
+// directory the coordinator gave. A source without the session is
 // refused as not_found; any other failure is returned as it is.
 func (d daemonSessionCopy) copySession(ctx context.Context, req coord.SessionCopy) (coord.SessionCopied, error) {
 	source := d.machineName(req.From)
 	imported, err := copySavedSession(ctx, sessionCopyRequest{
 		From: req.From, To: req.To, SessionID: req.SessionID,
-		FromCWD: d.endDir(req.From, req.CWD), ToCWD: d.endDir(req.To, req.CWD),
+		FromCWD: d.endDir(req.From, req), ToCWD: d.endDir(req.To, req),
 		ParentNode: source, Storage: d.storage, Dial: d.dial,
 	})
 	if errors.Is(err, sessionpkg.ErrSessionNotFound) {
@@ -96,13 +97,13 @@ func (d daemonSessionCopy) machineName(peer *coord.Peer) string {
 	return host
 }
 
-// endDir is where the project at cwd lives on the end peer of a copy, nil
-// for this machine.
-func (d daemonSessionCopy) endDir(peer *coord.Peer, cwd string) string {
+// endDir is where req's project lives on the end peer of the copy, nil for
+// this machine.
+func (d daemonSessionCopy) endDir(peer *coord.Peer, req coord.SessionCopy) string {
 	if peer == nil {
-		return cwd
+		return cmp.Or(req.LocalCWD, req.CWD)
 	}
-	return d.nodeDir(*peer, cwd)
+	return d.nodeDir(*peer, req.CWD)
 }
 
 // sessionCopyRequest asks copySavedSession for a copy of a saved session.

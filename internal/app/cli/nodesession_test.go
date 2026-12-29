@@ -218,9 +218,13 @@ func TestDaemonSessionCopy(t *testing.T) {
 		from, to             *coord.Peer
 		sourceDir, targetDir string
 		parent               string
+		// localDir is the resolved directory of this machine's end.
+		localDir string
 	}{
 		{name: "to a node", to: &coord.Peer{Name: "build"}, sourceDir: copyProject, targetDir: "/nodes/build/work/app", parent: "laptop"},
 		{name: "from a node", from: &coord.Peer{Name: "build"}, sourceDir: "/nodes/build/work/app", targetDir: copyProject, parent: "build"},
+		{name: "to a node from a resolved directory", to: &coord.Peer{Name: "build"}, sourceDir: "/real/work/app", targetDir: "/nodes/build/work/app", parent: "laptop", localDir: "/real/work/app"},
+		{name: "from a node to a resolved directory", from: &coord.Peer{Name: "build"}, sourceDir: "/nodes/build/work/app", targetDir: "/real/work/app", parent: "build", localDir: "/real/work/app"},
 		{name: "between nodes", from: &coord.Peer{Name: "build"}, to: &coord.Peer{Name: "web"}, sourceDir: "/nodes/build/work/app", targetDir: "/nodes/web/work/app", parent: "build"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,7 +244,7 @@ func TestDaemonSessionCopy(t *testing.T) {
 			nodes := newSessionNodes(t, stores)
 			copier := daemonSessionCopy{storage: localStore(local), dial: nodes.dial, hostname: laptopHost, nodeDir: nodeSubdir}
 
-			copied, err := copier.copySession(t.Context(), coord.SessionCopy{From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject})
+			copied, err := copier.copySession(t.Context(), coord.SessionCopy{From: tc.from, To: tc.to, SessionID: header.ID, CWD: copyProject, LocalCWD: tc.localDir})
 			require.NoError(t, err)
 			nodes.served.Wait()
 			assert.Positive(t, copied.Bytes)

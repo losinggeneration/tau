@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"time"
@@ -26,9 +27,13 @@ func WithSessionList(fn SessionListFunc) RecoverableOption {
 type SessionCopy struct {
 	From, To  *Peer
 	SessionID string
-	// CWD is the session's project directory as this machine names it. A
+	// CWD is the session's project directory as the client names it. A
 	// node end uses its own directory for the project, as a sync does.
 	CWD string
+	// LocalCWD is CWD resolved as this machine's sessions record it, which
+	// this machine's end uses. It is empty when neither end is this
+	// machine.
+	LocalCWD string
 }
 
 // SessionCopied is the new session a copy made.
@@ -173,7 +178,7 @@ func (co *coordinator) readLocalSessions(dir string) ([]SessionSummary, *Error) 
 	done := make(chan result, 1)
 	go func() {
 		defer func() { <-co.directoryReads }()
-		cwd, err := co.resolveDir(dir)
+		cwd, err := co.sessionProjectDir(dir)
 		var sessions []SessionSummary
 		if err == nil {
 			sessions, err = co.sessionList(ctx, cwd)
@@ -192,6 +197,37 @@ func (co *coordinator) readLocalSessions(dir string) ([]SessionSummary, *Error) 
 		return sessions, nil
 	case <-ctx.Done():
 		return nil, &Error{Code: CodeUnavailable, Message: "saved session listing timed out"}
+	}
+}
+
+// sessionProjectDir resolves dir as this machine's sessions record it. A
+// directory that doesn't exist here, as on a node the project wasn't synced
+// to yet, stays as given, cleaned.
+func (co *coordinator) sessionProjectDir(dir string) (string, error) {
+	cwd, err := co.resolveDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return filepath.Clean(dir), nil
+	}
+	return cwd, err
+}
+
+// awaitSessionProjectDir runs sessionProjectDir off the caller, which may
+// block on the disk, and gives up when ctx ends.
+func (co *coordinator) awaitSessionProjectDir(ctx context.Context, dir string) (string, error) {
+	type result struct {
+		cwd string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		cwd, err := co.sessionProjectDir(dir)
+		done <- result{cwd, err}
+	}()
+	select {
+	case r := <-done:
+		return r.cwd, r.err
+	case <-ctx.Done():
+		return "", context.Cause(ctx)
 	}
 }
 
@@ -433,9 +469,20 @@ func startContext(ctx context.Context, plan *sessionCopyPlan) (context.Context, 
 	return context.WithTimeoutCause(ctx, copyTimeout, errCopyTimeout)
 }
 
-// copySession runs plan's copy for the start f off the registry lock.
+// copySession runs plan's copy for the start f off the registry lock. When
+// one end is this machine, it first resolves the project directory as
+// listing does, so a client whose path goes through a symlink names the
+// directory the session recorded.
 func (co *coordinator) copySession(ctx context.Context, f Frame, plan *sessionCopyPlan) (*SessionPull, *Error) {
-	copied, err := co.sessionCopy(ctx, plan.req)
+	req := plan.req
+	if req.From == nil || req.To == nil {
+		dir, err := co.awaitSessionProjectDir(ctx, req.CWD)
+		if err != nil {
+			return nil, co.copyError(ctx, err)
+		}
+		req.LocalCWD = dir
+	}
+	copied, err := co.sessionCopy(ctx, req)
 	if err != nil {
 		return nil, co.copyError(ctx, err)
 	}

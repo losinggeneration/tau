@@ -590,6 +590,44 @@ func TestListDaemonSessionsMapsProjectSessions(t *testing.T) {
 	require.NoDirExists(t, absent, "listing created a session store")
 }
 
+func TestDaemonSessionDirectoryForMissingProject(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	missing := filepath.Join(t.TempDir(), "x", "app")
+
+	dir, err := daemonSessionDirectory(t.Context(), cfg, missing)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(cfg, "sessions"), dir)
+
+	configured := filepath.Join(t.TempDir(), "saved")
+	require.NoError(t, os.WriteFile(filepath.Join(cfg, "settings.json"), fmt.Appendf(nil, `{"sessionDir": %q}`, configured), 0o600))
+	dir, err = daemonSessionDirectory(t.Context(), cfg, missing)
+	require.NoError(t, err)
+	require.Equal(t, configured, dir)
+	require.NoDirExists(t, filepath.Dir(missing), "resolving the store created the project")
+}
+
+func TestListDaemonSessionsForMissingProject(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	storage, err := session.NewStorageAt(filepath.Join(cfg, "sessions"))
+	require.NoError(t, err)
+	w, err := storage.Create(session.NewHeader(t.TempDir(), nil, nil, "elsewhere"))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonSessionDirectory(ctx, cfg, cwd)
+	}
+
+	missing := filepath.Join(t.TempDir(), "x", "app")
+	got, err := listDaemonSessions(t.Context(), sessionDirectory, missing)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoDirExists(t, filepath.Dir(missing), "listing created the project")
+}
+
 func TestCheckSavedSessionUsesFiledProjectForRelativeHeader(t *testing.T) {
 	dir := t.TempDir()
 	cwd, err := filepath.EvalSymlinks(t.TempDir())
