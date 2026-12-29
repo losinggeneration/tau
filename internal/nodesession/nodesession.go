@@ -146,8 +146,11 @@ func clipMessage(s string) string {
 // Server is the end that holds the sessions.
 type Server struct {
 	// Storage returns the session store the daemon on this machine uses for
-	// the project cwd. It is required.
+	// the project cwd, which a write stores the copy in. It is required.
 	Storage func(ctx context.Context, cwd string) (*session.Storage, error)
+	// Source returns the session store a read of the saved session id of
+	// the project cwd exports it from. It is required.
+	Source func(ctx context.Context, cwd, id string) (*session.Storage, error)
 }
 
 // Serve answers one request from in on out. It returns nil when in ends
@@ -155,8 +158,8 @@ type Server struct {
 // sends an archive, it returns the error. A blocked read on in can't be
 // interrupted; the caller closes the stream to stop Serve.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	if s.Storage == nil {
-		return errors.New("nodesession: Server.Storage is required")
+	if s.Storage == nil || s.Source == nil {
+		return errors.New("nodesession: Server.Storage and Server.Source are required")
 	}
 	p := newPeer(in, out)
 	if err := s.handshake(p); err != nil {
@@ -256,9 +259,9 @@ func (s *Server) read(ctx context.Context, p *peer, req request) error {
 	if req.ID == "" || req.ParentNode != "" {
 		return fail(p, errorf(CodeInvalidRequest, "a read must name a session and no parent node"))
 	}
-	storage, err := s.store(ctx, req.CWD)
+	storage, err := s.Source(ctx, req.CWD, req.ID)
 	if err != nil {
-		return fail(p, err)
+		return fail(p, errorf(CodeFailed, "open the session store for %s: %v", req.CWD, err))
 	}
 	// The answer goes out with the archive's first bytes, so a session that
 	// can't be read is still refused with an error line.

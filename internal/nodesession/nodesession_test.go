@@ -46,7 +46,10 @@ func storeSession(t *testing.T, storage *session.Storage) session.Header {
 func serve(t *testing.T, storage *session.Storage) (net.Conn, func() error) {
 	t.Helper()
 	client, server := net.Pipe()
-	srv := &Server{Storage: func(context.Context, string) (*session.Storage, error) { return storage, nil }}
+	srv := &Server{
+		Storage: func(context.Context, string) (*session.Storage, error) { return storage, nil },
+		Source:  func(context.Context, string, string) (*session.Storage, error) { return storage, nil },
+	}
 	done := make(chan error, 1)
 	go func() { done <- errors.Join(srv.Serve(t.Context(), server, server), server.Close()) }()
 	wait := sync.OnceValue(func() error { return <-done })

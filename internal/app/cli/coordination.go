@@ -117,7 +117,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	// projects' other checkouts, so it offers neither sync nor session
 	// copies.
 	if !alreadySandboxed(cmd) {
-		copier := daemonSessionCopy{storage: daemonSessionStorage(cfgDir), dial: dialSessionNode, hostname: os.Hostname, nodeDir: nodeProjectDir}
+		copier := daemonSessionCopy{storage: daemonSessionStorage(cfgDir), source: daemonSessionSource(cfgDir), dial: dialSessionNode, hostname: os.Hostname, nodeDir: nodeProjectDir}
 		opts = append(opts, coord.WithSessionCopy(copier.copySession))
 		syncer, err := newProjectSyncer(sandbox.Dir, dialMirror)
 		if err != nil {
@@ -436,36 +436,49 @@ func resumeSessionDirectory(ctx context.Context, cfgDir, cwd, id string) (string
 	if !errors.Is(notFound, sessionpkg.ErrSessionNotFound) {
 		return "", notFound
 	}
-	fallback, err := daemonDefaultSessionDirectory(ctx, cfgDir, cwd)
+	storage, err := defaultStoreSession(ctx, cfgDir, cwd, id, dir, notFound)
 	if err != nil {
-		return "", err
-	}
-	if fallback == dir {
-		return "", notFound
-	}
-	// Looking never creates a default store that doesn't exist yet.
-	if _, err := os.Stat(fallback); errors.Is(err, os.ErrNotExist) {
-		return "", notFound
-	} else if err != nil {
-		return "", fmt.Errorf("inspect session storage: %w", err)
-	}
-	storage, err := sessionpkg.NewStorageAt(fallback)
-	if err != nil {
-		return "", err
-	}
-	header, err := storage.ProjectHeader(id, cwd)
-	switch {
-	case errors.Is(err, sessionpkg.ErrSessionNotFound), err == nil && header.ID != id:
-		return "", notFound
-	case errors.Is(err, sessionpkg.ErrOtherProject):
-		return "", errOtherProjectSession
-	case err != nil:
 		return "", err
 	}
 	if err := storage.CheckResumeOwner(id); err != nil {
 		return "", err
 	}
-	return fallback, nil
+	return storage.Dir(), nil
+}
+
+// defaultStoreSession returns the daemon's default store for the project at
+// cwd when it is another directory than dir, the project's store, and holds
+// the saved session whose ID is exactly id for the project. It returns
+// notFound when that store is dir, doesn't exist or lacks the session, and
+// errOtherProjectSession when the session there belongs to another project.
+func defaultStoreSession(ctx context.Context, cfgDir, cwd, id, dir string, notFound error) (*sessionpkg.Storage, error) {
+	fallback, err := daemonDefaultSessionDirectory(ctx, cfgDir, cwd)
+	if err != nil {
+		return nil, err
+	}
+	if fallback == dir {
+		return nil, notFound
+	}
+	// Looking never creates a default store that doesn't exist yet.
+	if _, err := os.Stat(fallback); errors.Is(err, os.ErrNotExist) {
+		return nil, notFound
+	} else if err != nil {
+		return nil, fmt.Errorf("inspect session storage: %w", err)
+	}
+	storage, err := sessionpkg.NewStorageAt(fallback)
+	if err != nil {
+		return nil, err
+	}
+	header, err := storage.ProjectHeader(id, cwd)
+	switch {
+	case errors.Is(err, sessionpkg.ErrSessionNotFound), err == nil && header.ID != id:
+		return nil, notFound
+	case errors.Is(err, sessionpkg.ErrOtherProject):
+		return nil, errOtherProjectSession
+	case err != nil:
+		return nil, err
+	}
+	return storage, nil
 }
 
 // daemonSessionSettings loads the settings that pick the session store for
@@ -609,7 +622,9 @@ func listDaemonSessions(ctx context.Context, sessionDirectory, defaultDirectory 
 }
 
 // listStoreSessions lists the sessions saved for the project at cwd in the
-// store at dir, and nothing when that store doesn't exist.
+// store at dir, and nothing when that store doesn't exist. Projects whose
+// directories file under the same name in a store, such as /w/a-b and
+// /w/a/b, keep their sessions apart by the directory each one records.
 func listStoreSessions(dir, cwd string) ([]sessionpkg.SessionSummary, error) {
 	// Listing never creates a session store that doesn't exist yet.
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
@@ -625,7 +640,26 @@ func listStoreSessions(dir, cwd string) ([]sessionpkg.SessionSummary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list saved sessions: %w", err)
 	}
-	return saved, nil
+	return slices.DeleteFunc(saved, func(s sessionpkg.SessionSummary) bool {
+		return !savedForProject(s.CWD, cwd)
+	}), nil
+}
+
+// savedForProject reports whether a session that records the directory
+// recorded and is filed under the store directory of project belongs to
+// project, as Storage.ProjectHeader decides it: recorded resolves to
+// project, or it is an older relative directory, whose project is the one
+// it is filed under.
+func savedForProject(recorded, project string) bool {
+	if recorded == project || !filepath.IsAbs(recorded) {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(recorded)
+	if err != nil {
+		slog.Debug("list sessions: skip a session whose directory can't be resolved", "cwd", recorded, "error", err)
+		return false
+	}
+	return resolved == project
 }
 
 var errOtherProjectSession = errors.New("saved session does not belong to the requested project")

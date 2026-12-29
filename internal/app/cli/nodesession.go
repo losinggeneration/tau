@@ -27,8 +27,7 @@ func runNodeSession(ctx context.Context, cmd *cli.Command) error {
 	if alreadySandboxed(cmd) {
 		return cli.Exit("tau node session: refused inside a sandbox", ExitUserError)
 	}
-	srv := &nodesession.Server{Storage: daemonSessionStorage(configDir())}
-	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil {
+	if err := nodeSessionServer(configDir()).Serve(ctx, os.Stdin, os.Stdout); err != nil {
 		// Not ExitSubsystemError: the origin reads that code from a node as
 		// a coordinator socket failure.
 		return cli.Exit("tau node session: "+singleLine(err.Error()), 1)
@@ -36,8 +35,14 @@ func runNodeSession(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
+// nodeSessionServer serves the sessions of the daemon using cfgDir to
+// another machine.
+func nodeSessionServer(cfgDir string) *nodesession.Server {
+	return &nodesession.Server{Storage: daemonSessionStorage(cfgDir), Source: daemonSessionSource(cfgDir)}
+}
+
 // daemonSessionStorage returns the session store that the daemon using
-// cfgDir keeps for a project.
+// cfgDir keeps for a project, the one a copy of a session is stored in.
 func daemonSessionStorage(cfgDir string) func(ctx context.Context, cwd string) (*sessionpkg.Storage, error) {
 	return func(ctx context.Context, cwd string) (*sessionpkg.Storage, error) {
 		dir, err := daemonSessionDirectory(ctx, cfgDir, cwd)
@@ -48,10 +53,48 @@ func daemonSessionStorage(cfgDir string) func(ctx context.Context, cwd string) (
 	}
 }
 
+// daemonSessionSource returns the session store that the daemon using
+// cfgDir copies the saved session id of a project from: the project's
+// store, or the daemon's default store when only that one holds the
+// session for the project, as resumeSessionDirectory picks it. A session
+// that is open is copied as it stands, so its writer doesn't matter. When
+// neither store holds it, the project's store is returned and the export
+// reports the session missing.
+func daemonSessionSource(cfgDir string) func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error) {
+	return func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error) {
+		dir, err := daemonSessionDirectory(ctx, cfgDir, cwd)
+		if err != nil {
+			return nil, err
+		}
+		storage, err := sessionpkg.NewStorageAt(dir)
+		if err != nil {
+			return nil, err
+		}
+		// Another project's session, or one that can't be read, is left for
+		// the export to refuse.
+		header, err := storage.ProjectHeader(id, cwd)
+		missing := errors.Is(err, sessionpkg.ErrSessionNotFound) || (err == nil && header.ID != id)
+		if !missing {
+			return storage, nil
+		}
+		fallback, err := defaultStoreSession(ctx, cfgDir, cwd, id, dir, fmt.Errorf("session %q %w", id, sessionpkg.ErrSessionNotFound))
+		switch {
+		case errors.Is(err, sessionpkg.ErrSessionNotFound), errors.Is(err, errOtherProjectSession):
+			return storage, nil
+		case err != nil:
+			return nil, err
+		}
+		return fallback, nil
+	}
+}
+
 // daemonSessionCopy copies saved sessions for the daemon's coordinator.
 type daemonSessionCopy struct {
 	// storage returns this machine's session store for a project.
 	storage func(ctx context.Context, cwd string) (*sessionpkg.Storage, error)
+	// source returns the session store this machine copies a project's
+	// session from.
+	source func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error)
 	// dial opens a connection to a node's `tau node session --stdio`.
 	dial func(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error)
 	// hostname names this machine in the copies it makes of its sessions.
@@ -69,7 +112,7 @@ func (d daemonSessionCopy) copySession(ctx context.Context, req coord.SessionCop
 	imported, err := copySavedSession(ctx, sessionCopyRequest{
 		From: req.From, To: req.To, SessionID: req.SessionID,
 		FromCWD: d.endDir(req.From, req), ToCWD: d.endDir(req.To, req),
-		ParentNode: source, Storage: d.storage, Dial: d.dial,
+		ParentNode: source, Storage: d.storage, Source: d.source, Dial: d.dial,
 	})
 	if errors.Is(err, sessionpkg.ErrSessionNotFound) {
 		return coord.SessionCopied{}, &coord.Error{
@@ -117,8 +160,12 @@ type sessionCopyRequest struct {
 	FromCWD, ToCWD string
 	// ParentNode is what the copy records as the machine it came from.
 	ParentNode string
-	// Storage returns this machine's session store for a project.
+	// Storage returns this machine's session store for a project, which a
+	// copy to this machine is stored in.
 	Storage func(ctx context.Context, cwd string) (*sessionpkg.Storage, error)
+	// Source returns this machine's session store that a copy from this
+	// machine reads the project's session from.
+	Source func(ctx context.Context, cwd, id string) (*sessionpkg.Storage, error)
 	// Dial opens a connection to a node's `tau node session --stdio`.
 	Dial func(ctx context.Context, peer coord.Peer) (io.ReadWriteCloser, error)
 }
@@ -147,7 +194,7 @@ func copySavedSession(ctx context.Context, req sessionCopyRequest) (sessionpkg.I
 }
 
 func copyToNode(ctx context.Context, cancel context.CancelFunc, req sessionCopyRequest) (_ sessionpkg.Imported, err error) {
-	storage, err := req.Storage(ctx, req.FromCWD)
+	storage, err := req.Source(ctx, req.FromCWD, req.SessionID)
 	if err != nil {
 		return sessionpkg.Imported{}, fmt.Errorf("open this machine's session store: %w", err)
 	}

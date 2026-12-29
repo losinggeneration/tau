@@ -804,6 +804,67 @@ func TestListDaemonSessionsIncludesDefaultStore(t *testing.T) {
 	}
 }
 
+func TestListDaemonSessionsKeepsCollidingProjectsApart(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	project, colliding := filepath.Join(base, "a-b"), filepath.Join(base, "a", "b")
+	require.NoError(t, os.MkdirAll(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.MkdirAll(colliding, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	projectStore, defaultStore := filepath.Join(project, "project-sessions"), filepath.Join(cfg, "sessions")
+	sessionDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonSessionDirectory(ctx, cfg, cwd)
+	}
+	defaultDirectory := func(ctx context.Context, cwd string) (string, error) {
+		return daemonDefaultSessionDirectory(ctx, cfg, cwd)
+	}
+	create := func(dir string, h session.Header) session.Header {
+		t.Helper()
+		storage, err := session.NewStorageAt(dir)
+		require.NoError(t, err)
+		w, err := storage.Create(h)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return h
+	}
+	local := create(projectStore, session.NewHeader(project, nil, nil, "local"))
+	copied := create(defaultStore, session.NewHeader(project, nil, nil, "copied"))
+	other := create(defaultStore, session.NewHeader(colliding, nil, nil, "colliding"))
+	storage, err := session.NewStorageAt(defaultStore)
+	require.NoError(t, err)
+	require.Equal(t, storage.DirForCWD(project), storage.DirForCWD(colliding), "the projects don't file under the same name")
+	// An older session records a relative directory, so the directory it is
+	// filed under names its project, which both projects share.
+	relative := session.NewHeader(".", nil, nil, "relative")
+	w, err := session.CreateSessionFile(storage.DirForCWD(project), relative)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	names := func(cwd string) map[string]string {
+		t.Helper()
+		got, err := listDaemonSessions(t.Context(), sessionDirectory, defaultDirectory, cwd)
+		require.NoError(t, err)
+		names := make(map[string]string, len(got))
+		for _, s := range got {
+			names[s.ID] = s.Name
+		}
+		return names
+	}
+	require.Equal(t, map[string]string{
+		local.ID:    "local",
+		copied.ID:   "copied",
+		relative.ID: "relative",
+	}, names(project), "the colliding project's session in the default store is listed")
+	require.Equal(t, map[string]string{
+		other.ID:    "colliding",
+		relative.ID: "relative",
+	}, names(colliding), "the project's copy in the default store is listed for the colliding project")
+}
+
 func TestDaemonProjectTrust(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg, parent := t.TempDir(), t.TempDir()
