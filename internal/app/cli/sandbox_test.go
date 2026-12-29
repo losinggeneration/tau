@@ -614,6 +614,60 @@ func TestFinishMountsRefusesTabsAndLineBreaks(t *testing.T) {
 	assert.Equal(t, []string{"/work"}, mounts.ReadWrite)
 }
 
+func TestHeldMirrorDecidesMounts(t *testing.T) {
+	t.Setenv("TAU_PACKAGE_DIR", "")
+	t.Setenv("TAU_SKILLS_DIR", "")
+	t.Setenv("TAU_PROMPTS_DIR", "")
+	t.Setenv("TAU_THEMES_DIR", "")
+	base, state, mirror := testMirrorMounts(t)
+	policy := filepath.Join(base, "policy")
+	cfg := filepath.Join(base, "cfg")
+	for _, dir := range []string{policy, cfg} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
+	other := filepath.Join(base, "other")
+	syncMirror(t, state, other)
+	lib := filepath.Join(base, "lib")
+	syncMirror(t, state, lib)
+	require.NoError(t, writeGrants(policy, other, []string{lib}))
+	// A program in the mirror swapped a directory for a link to another mirror.
+	sub := filepath.Join(mirror, "sub")
+	require.NoError(t, os.Symlink(other, sub))
+	home := filepath.Join(base, "home")
+
+	for name, plan := range map[string]func(sandboxTarget) (sandbox.Mounts, workTree, error){
+		"a remote command": nodeCommandMounts,
+		"an agent": func(target sandboxTarget) (sandbox.Mounts, workTree, error) {
+			target.cfgDir, target.sessionDir = cfg, filepath.Join(base, "sessions")
+			return sandboxMounts(&ai.Settings{}, target)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := sandboxTarget{cwd: sub, home: home, policyDir: policy, stateDir: state}
+			lookedUp, _, err := plan(target)
+			require.NoError(t, err)
+			require.Contains(t, lookedUp.ReadWrite, sub, "looked up from the path alone, the link doesn't count as a mirror")
+
+			target.mirror = mirror
+			mounts, tree, err := plan(target)
+			require.NoError(t, err)
+			assert.Equal(t, mirror, tree.root)
+			assert.Contains(t, mounts.ReadWrite, mirror, "the held mirror isn't writable")
+			for _, leaked := range []string{other, sub, lib} {
+				assert.NotContains(t, mounts.ReadWrite, leaked, "a link in the held mirror mounted %s", leaked)
+				assert.NotContains(t, mounts.ReadOnly, leaked, "a link in the held mirror mounted %s", leaked)
+			}
+
+			for _, outside := range []string{filepath.Join(base, "plain"), mirror + "2", other} {
+				target.cwd = outside
+				mounts, _, err = plan(target)
+				require.ErrorContains(t, err, "isn't in "+mirror+", the synced directory held for it", outside)
+				assert.Zero(t, mounts, "%s outside the held mirror mounted something", outside)
+			}
+		})
+	}
+}
+
 func TestNodeCommandMountsFollowGitFileOutsideMirrors(t *testing.T) {
 	base, state, _ := testMirrorMounts(t)
 	plain := filepath.Join(base, "plain")
@@ -698,7 +752,7 @@ func TestSandboxedCommand(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(cwd, ".tau"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(cwd, ".tau", "settings.json"), []byte(`{"sessionDir":"/"}`), 0o600))
 
-	argv, env, err := sandboxedCommand(cfg, "", cwd, "", []string{executable, "worker"})
+	argv, env, err := sandboxedCommand(cfg, "", cwd, "", "", []string{executable, "worker"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + cwd}, env)
 	assert.Equal(t, filepath.Join(base, "xdg", "tau-sandbox", "tau-sandbox.default.sh"), argv[0])
@@ -712,14 +766,14 @@ func TestSandboxedCommand(t *testing.T) {
 	worktree := filepath.Join(base, "wt")
 	require.NoError(t, os.MkdirAll(worktree, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600))
-	_, env, err = sandboxedCommand(cfg, "", worktree, "", []string{executable, "worker"})
+	_, env, err = sandboxedCommand(cfg, "", worktree, "", "", []string{executable, "worker"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{sandbox.Env + "=1", sandbox.ProjectEnv + "=" + worktree, sandbox.MainProjectEnv + "=" + cwd}, env,
 		"a worktree's launcher doesn't learn its main project")
 
 	dotfiles := filepath.Join(base, "xdg")
 	require.NoError(t, os.MkdirAll(filepath.Join(dotfiles, ".git"), 0o700))
-	argv, _, err = sandboxedCommand(cfg, "", dotfiles, "", []string{executable, "worker"})
+	argv, _, err = sandboxedCommand(cfg, "", dotfiles, "", "", []string{executable, "worker"})
 	require.NoError(t, err)
 	writable := mountIndex(argv, "--rw", dotfiles)
 	require.GreaterOrEqual(t, writable, 0)

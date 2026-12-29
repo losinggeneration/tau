@@ -62,7 +62,10 @@ type sandboxTarget struct {
 	// stateDir holds the state of the mirrors sync made on this machine.
 	// A granted root is mounted only while it is one of them; empty mounts
 	// no granted roots.
-	stateDir    string
+	stateDir string
+	// mirror is the mirror the caller holds for cwd, or empty. Planning uses
+	// it rather than looking the mirror up again from cwd's path.
+	mirror      string
 	executables []string
 }
 
@@ -97,8 +100,15 @@ func nodeCommandMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
 // projectMounts starts the mounts every sandbox for a project gets: the
 // project and its git directories read-write, with the entries in them that
 // run code outside the sandbox read-only. Inside a mirror the mirror is the
-// project, whatever its contents say.
+// project, whatever its contents say. A held mirror is refused unless cwd
+// lies in it as written.
 func projectMounts(target sandboxTarget) (sandbox.Mounts, workTree, error) {
+	if target.mirror != "" {
+		if !within(target.cwd, target.mirror) {
+			return sandbox.Mounts{}, workTree{}, fmt.Errorf("the sandbox's directory %s isn't in %s, the synced directory held for it", target.cwd, target.mirror)
+		}
+		return mirrorMounts(target.mirror)
+	}
 	if mirror, ok := syncedRoot(target.stateDir, target.cwd); ok {
 		return mirrorMounts(mirror)
 	}
@@ -432,9 +442,11 @@ func globalSessionDir(global *ai.Settings, cfgDir, cwd, flag string) string {
 }
 
 // sandboxedCommand returns the argv and extra environment that run target
-// inside the sandbox for an agent working in cwd. daemonSocket is the client
-// socket of the daemon launching a worker, and empty outside the daemon.
-func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []string) (argv, env []string, err error) {
+// inside the sandbox for an agent working in cwd. mirror is the mirror the
+// caller holds for cwd, or empty; planning uses it rather than looking the
+// mirror up again from cwd's path. daemonSocket is the client socket of the
+// daemon launching a worker, and empty outside the daemon.
+func sandboxedCommand(cfgDir, sessionFlag, cwd, mirror, daemonSocket string, target []string) (argv, env []string, err error) {
 	global, err := ai.LoadSettings(filepath.Join(cfgDir, "settings.json"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load sandbox settings: %w", err)
@@ -468,6 +480,7 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 		workerSocket: workerSocket,
 		policyDir:    policyDir,
 		stateDir:     stateDir,
+		mirror:       mirror,
 		executables:  target[:1],
 	})
 	if err != nil {
@@ -477,9 +490,11 @@ func sandboxedCommand(cfgDir, sessionFlag, cwd, daemonSocket string, target []st
 }
 
 // sandboxedNodeCommand returns the argv and extra environment that run
-// target inside the sandbox for a command another machine runs in the
-// project at dir. daemonSocket is this daemon's client socket.
-func sandboxedNodeCommand(dir, daemonSocket string, target []string) (argv, env []string, err error) {
+// target inside the sandbox for a command another machine runs at dir in the
+// mirror root. root is the mirror the caller holds; planning uses it rather
+// than looking the mirror up again from dir's path. daemonSocket is this
+// daemon's client socket.
+func sandboxedNodeCommand(root, dir, daemonSocket string, target []string) (argv, env []string, err error) {
 	policyDir, err := sandbox.Dir()
 	if err != nil {
 		return nil, nil, err
@@ -502,6 +517,7 @@ func sandboxedNodeCommand(dir, daemonSocket string, target []string) (argv, env 
 		clientSocket: daemonSocket,
 		policyDir:    policyDir,
 		stateDir:     stateDir,
+		mirror:       root,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("compute sandbox mounts: %w", err)
@@ -541,7 +557,7 @@ func enterSandbox(cmd *cli.Command) error {
 		return fmt.Errorf("resolve working directory: %w", err)
 	}
 	target := append([]string{executable, "--sandboxed"}, os.Args[1:]...)
-	argv, env, err := sandboxedCommand(cfg, cmd.String("session-dir"), cwd, "", target)
+	argv, env, err := sandboxedCommand(cfg, cmd.String("session-dir"), cwd, "", "", target)
 	if err != nil {
 		return cli.Exit(fmt.Sprintf("sandbox: %v (run with --unsafe to skip it)", err), ExitSubsystemError)
 	}

@@ -50,7 +50,7 @@ func testNodeRunner(t *testing.T) (r *nodeCommandRunner, base, mirror string, wr
 		stateDir:  state,
 		policyDir: policy,
 		sandbox:   &sandboxCheck{probe: func(context.Context) bool { return true }, now: time.Now},
-		wrap: func(_ string, argv []string) ([]string, []string, error) {
+		wrap: func(_, _ string, argv []string) ([]string, []string, error) {
 			*wrapped++
 			return argv, nil, nil
 		},
@@ -165,7 +165,7 @@ func TestNodeCommandRunnerRunsCommand(t *testing.T) {
 func TestNodeCommandRunnerRunsCommandStartingWithDash(t *testing.T) {
 	r, _, mirror, _ := testNodeRunner(t)
 	var wrapped []string
-	r.wrap = func(_ string, argv []string) ([]string, []string, error) {
+	r.wrap = func(_, _ string, argv []string) ([]string, []string, error) {
 		wrapped = argv
 		return argv, nil, nil
 	}
@@ -963,6 +963,42 @@ func TestNodeRunReportsOutputItCouldNotWrite(t *testing.T) {
 	assert.NotContains(t, stderr.String(), "couldn't write")
 }
 
+func TestNodeRunFailureShowsSyncBeforeRefusal(t *testing.T) {
+	const project = "/home/user/project"
+	refusal := &coord.Error{Code: coord.CodeUnavailable, Message: "the sandbox isn't usable on this node"}
+	requireRefused := func(t *testing.T, err error) {
+		t.Helper()
+		coder, ok := errors.AsType[cli.ExitCoder](err)
+		require.True(t, ok, "error %v has no exit status", err)
+		assert.Equal(t, ExitSubsystemError, coder.ExitCode())
+		assert.Equal(t, refusal.Message, err.Error())
+	}
+
+	var stderr bytes.Buffer
+	err := nodeRunFailure(t.Context(), &stderr, "build", project, &rpcclient.CommandSyncedError{Err: refusal, Sync: coord.SyncReport{
+		Roots: []coord.SyncRoot{{
+			Directory: project, Target: project, Snapshot: "7fcdbe6d0123456789abcdef0123456789abcdef",
+			Files: 1, Bytes: 10, Captured: "20261228T064512Z-576ecf0c",
+		}},
+		DurationMS: 600,
+	}})
+	requireRefused(t, err)
+	assert.Contains(t, stderr.String(), "  build had changes there; saved as 20261228T064512Z-576ecf0c\n")
+	assert.Contains(t, stderr.String(), "  Get them with: tau node fetch build --snapshot 20261228T064512Z-576ecf0c\n")
+
+	stderr.Reset()
+	err = nodeRunFailure(t.Context(), &stderr, "build", project, &rpcclient.CommandSyncedError{Err: refusal, Sync: coord.SyncReport{
+		Roots:      []coord.SyncRoot{{Directory: project, Target: project, Snapshot: "7fcdbe6d0123456789abcdef0123456789abcdef", Unchanged: true}},
+		DurationMS: 300,
+	}})
+	requireRefused(t, err)
+	assert.Empty(t, stderr.String(), "a sync that saved nothing was reported")
+
+	err = nodeRunFailure(t.Context(), &stderr, "build", project, refusal)
+	requireRefused(t, err)
+	assert.Empty(t, stderr.String(), "a refusal without a sync printed a report")
+}
+
 func TestKeepExitStatus(t *testing.T) {
 	closeErr := errors.New("close result files: disk gone")
 
@@ -1074,7 +1110,7 @@ func TestNodeCommandRunnerRunsInMirrorSubdirectory(t *testing.T) {
 	sub := filepath.Join(mirror, "sub")
 	plantGitFile(t, sub, filepath.Join(base, "elsewhere"))
 	var wrappedDir string
-	r.wrap = func(dir string, argv []string) ([]string, []string, error) {
+	r.wrap = func(_, dir string, argv []string) ([]string, []string, error) {
 		wrappedDir = dir
 		return argv, nil, nil
 	}
@@ -1096,6 +1132,36 @@ func TestNodeCommandRunnerRunsInMirrorSubdirectory(t *testing.T) {
 	assert.Equal(t, sub+"\n", stdout.String(), "the command didn't run in the subdirectory")
 	assert.Equal(t, sub, wrappedDir)
 	assert.Equal(t, free, heldMirrorLocks(t, r.stateDir), "the release didn't free every lock")
+}
+
+func TestNodeCommandRunnerSandboxesLeasedMirror(t *testing.T) {
+	r, _, mirror, _ := testNodeRunner(t)
+	sub := filepath.Join(mirror, "a", "b")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	var gotRoot, gotDir string
+	r.wrap = func(root, dir string, argv []string) ([]string, []string, error) {
+		gotRoot, gotDir = root, dir
+		return argv, nil, nil
+	}
+
+	for _, dir := range []string{mirror, sub} {
+		lease, err := r.lease(t.Context(), dir)
+		require.NoError(t, err, dir)
+		gotRoot, gotDir = "", ""
+		code, err := r.run(t.Context(), coord.NodeCommand{Directory: dir, Root: lease.Root, Command: "true"}, io.Discard, io.Discard)
+		lease.Release()
+		require.NoError(t, err, dir)
+		assert.Equal(t, 0, code, dir)
+		assert.Equal(t, mirror, gotRoot, "the sandbox of a command in %s didn't get the leased mirror", dir)
+		assert.Equal(t, dir, gotDir)
+
+		gotRoot, gotDir = "", ""
+		code, err = r.run(t.Context(), coord.NodeCommand{Directory: dir, Command: "true"}, io.Discard, io.Discard)
+		require.NoError(t, err, dir)
+		assert.Equal(t, 0, code, dir)
+		assert.Equal(t, mirror, gotRoot, "the sandbox of a command in %s without a lease didn't get its mirror", dir)
+		assert.Equal(t, dir, gotDir)
+	}
 }
 
 func TestNodeCommandRunnerRefusesDirectoryOutsideLeasedMirror(t *testing.T) {

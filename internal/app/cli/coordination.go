@@ -59,13 +59,8 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 		return daemonSessionDirectory(ctx, cfgDir, cwd)
 	}
 	workerSocket := coord.WorkerSocketPath(path)
-	var sandboxWorker workerSandbox
 	// A daemon that already runs in a sandbox keeps its workers in it.
-	if !cmd.Bool("unsafe") && !alreadySandboxed(cmd) {
-		sandboxWorker = func(cwd string, argv []string) ([]string, []string, error) {
-			return sandboxedCommand(cfgDir, "", cwd, path, argv)
-		}
-	}
+	sandboxWorkers := !cmd.Bool("unsafe") && !alreadySandboxed(cmd)
 	launchHold := newLaunchHold()
 	launch := func(ctx context.Context, request coord.LaunchRequest) error {
 		// Resolve storage in the daemon for fresh and resumed workers, so
@@ -80,16 +75,18 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 				return err
 			}
 		}
-		wrap := sandboxWorker
-		if request.Unsafe {
-			if alreadySandboxed(cmd) {
-				return errors.New("this daemon runs inside a sandbox, so it can't start unsafe instances")
-			}
-			wrap = nil
+		if request.Unsafe && alreadySandboxed(cmd) {
+			return errors.New("this daemon runs inside a sandbox, so it can't start unsafe instances")
 		}
 		// launchWorkerProcess returns once the worker registered or failed,
 		// so a push into the mirror waits until the instance is known.
-		return launchHold.launch(ctx, request, func() error {
+		return launchHold.launch(ctx, request, func(mirror string) error {
+			var wrap workerSandbox
+			if sandboxWorkers && !request.Unsafe {
+				wrap = func(cwd string, argv []string) ([]string, []string, error) {
+					return sandboxedCommand(cfgDir, "", cwd, mirror, path, argv)
+				}
+			}
 			return launchWorkerProcess(ctx, executable, workerSocket, node, request, sessionDir, wrap)
 		})
 	}
@@ -123,7 +120,7 @@ func runCoordinator(ctx context.Context, cmd *cli.Command) error {
 	// Other machines' commands only ever run in the sandbox, so a daemon
 	// that doesn't sandbox its workers doesn't offer them, and neither does
 	// one where the default launcher doesn't sandbox.
-	if sandboxWorker != nil && runtime.GOOS == "linux" {
+	if sandboxWorkers && runtime.GOOS == "linux" {
 		runner, err := newNodeCommandRunner(path, sandboxUsable)
 		if err != nil {
 			slog.Warn("commands from other machines disabled", "error", err)
@@ -210,34 +207,38 @@ func newLaunchHold() *launchHold {
 	return &launchHold{mirrorHold: mirrorHold{stateDir: stateDir, policyDir: policyDir, extraRoots: grantedRoots}, home: home}
 }
 
-// hold holds the mirror cwd lies in, and returns the release. It holds
-// nothing for a directory sync doesn't manage.
-func (h *launchHold) hold(ctx context.Context, cwd string) (func(), error) {
+// hold holds the mirror cwd lies in, and returns it with the release. It
+// holds nothing, and returns no mirror, for a directory sync doesn't manage.
+func (h *launchHold) hold(ctx context.Context, cwd string) (string, func(), error) {
 	nothing := func() {}
 	if h == nil {
-		return nothing, nil
+		return "", nothing, nil
 	}
 	dir, mirror, err := h.project(cwd)
 	if errors.Is(err, os.ErrNotExist) {
 		// The launch reports the missing directory itself.
-		return nothing, nil
+		return "", nothing, nil
 	}
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if !mirror {
-		return nothing, nil
+		return "", nothing, nil
 	}
-	return holdProject(ctx, h.mirrorHold, dir)
+	release, err := holdProject(ctx, h.mirrorHold, dir)
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, release, nil
 }
 
 // holdLinked holds the mirror for a start another machine asked for in cwd,
-// and returns the release. It refuses cwd unless linkedMirror accepts it,
-// both before and once the mirror is held.
-func (h *launchHold) holdLinked(ctx context.Context, cwd string) (func(), error) {
+// and returns it with the release. It refuses cwd unless linkedMirror
+// accepts it, both before and once the mirror is held.
+func (h *launchHold) holdLinked(ctx context.Context, cwd string) (string, func(), error) {
 	mirror, err := h.linkedMirror(cwd)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	hold := h.mirrorHold
 	hold.check = func(string) error {
@@ -247,7 +248,11 @@ func (h *launchHold) holdLinked(ctx context.Context, cwd string) (func(), error)
 		}
 		return err
 	}
-	return holdProject(ctx, hold, mirror)
+	release, err := holdProject(ctx, hold, mirror)
+	if err != nil {
+		return "", nil, err
+	}
+	return mirror, release, nil
 }
 
 // holdProject holds the mirror dir through hold, and returns the release.
@@ -349,23 +354,27 @@ func outsideMirrors(dir string) error {
 }
 
 // launch runs start while it holds the mirror of the request's directory,
-// and releases it only once start returns. start isn't called when the hold
-// fails. A start another machine asked for runs only in a mirror.
-func (h *launchHold) launch(ctx context.Context, request coord.LaunchRequest, start func() error) error {
+// and releases it only once start returns. start gets the held mirror, or
+// empty when nothing is held, so the worker's sandbox is planned for it
+// rather than for a mirror looked up again from the directory's path. start
+// isn't called when the hold fails. A start another machine asked for runs
+// only in a mirror.
+func (h *launchHold) launch(ctx context.Context, request coord.LaunchRequest, start func(mirror string) error) error {
 	var (
+		mirror  string
 		release func()
 		err     error
 	)
 	if request.Linked {
-		release, err = h.holdLinked(ctx, request.CWD)
+		mirror, release, err = h.holdLinked(ctx, request.CWD)
 	} else {
-		release, err = h.hold(ctx, request.CWD)
+		mirror, release, err = h.hold(ctx, request.CWD)
 	}
 	if err != nil {
 		return err
 	}
 	defer release()
-	return start()
+	return start(mirror)
 }
 
 func daemonSessionDirectory(ctx context.Context, cfgDir, cwd string) (string, error) {

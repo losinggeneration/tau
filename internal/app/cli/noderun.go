@@ -64,8 +64,8 @@ type nodeCommandRunner struct {
 	// daemon reports in node status.
 	sandbox *sandboxCheck
 	// wrap returns the argv and extra environment that run argv in the
-	// sandbox for the project at the directory it is given.
-	wrap  workerSandbox
+	// sandbox at the directory it is given, in the mirror it is given.
+	wrap  nodeSandbox
 	shell string
 	// grace is how long a command has to exit after SIGTERM.
 	grace time.Duration
@@ -78,6 +78,11 @@ type nodeCommandRunner struct {
 	// mirrors, as grantedRoots does.
 	extraRoots func(policyDir, stateDir, project string) ([]string, error)
 }
+
+// nodeSandbox wraps a command's argv, and returns extra environment, to run
+// it inside the sandbox at dir. root is the mirror the runner holds for dir;
+// planning uses it rather than looking the mirror up again from dir's path.
+type nodeSandbox func(root, dir string, argv []string) (wrapped, env []string, err error)
 
 // signalProcessGroup sends sig to the process group whose ID is group.
 func signalProcessGroup(group int, sig syscall.Signal) error {
@@ -99,8 +104,8 @@ func newNodeCommandRunner(daemonSocket string, check *sandboxCheck) (*nodeComman
 		stateDir:  stateDir,
 		policyDir: policyDir,
 		sandbox:   check,
-		wrap: func(dir string, argv []string) ([]string, []string, error) {
-			return sandboxedNodeCommand(dir, daemonSocket, argv)
+		wrap: func(root, dir string, argv []string) ([]string, []string, error) {
+			return sandboxedNodeCommand(root, dir, daemonSocket, argv)
 		},
 		shell:       agent.DefaultShell(),
 		grace:       nodeCommandGrace,
@@ -236,7 +241,9 @@ func notSynced(dir string) error {
 
 // run satisfies coord.NodeCommandFunc. When cmd.Root is set, it runs the
 // command only while its directory still lies in that mirror, the one its
-// lease holds, so that it never mounts a mirror nobody holds.
+// lease holds, so that it never mounts a mirror nobody holds. The sandbox is
+// planned for that mirror, not for whatever the directory's path leads to
+// later.
 func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdout, stderr io.Writer) (int, error) {
 	dir := cmd.Directory
 	mirror, err := r.checkDirectory(dir)
@@ -248,7 +255,7 @@ func (r *nodeCommandRunner) run(ctx context.Context, cmd coord.NodeCommand, stdo
 	}
 	// "--" keeps a command line that starts with "-" from being read as the
 	// shell's own options.
-	argv, extra, err := r.wrap(dir, []string{r.shell, "-c", "--", cmd.Command})
+	argv, extra, err := r.wrap(cmp.Or(cmd.Root, mirror), dir, []string{r.shell, "-c", "--", cmd.Command})
 	if err != nil {
 		return -1, fmt.Errorf("sandbox the command: %w", err)
 	}
@@ -853,7 +860,7 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 	}, h)
 	out.endLine()
 	if err != nil {
-		return nodeRunError(ctx, node, err)
+		return nodeRunFailure(ctx, stderr, node, tree.root, err)
 	}
 	if syncSavedNodeChanges(outcome.Sync) {
 		writeSyncReport(stderr, node, tree.root, *outcome.Sync)
@@ -866,6 +873,16 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 		return cli.Exit("", code)
 	}
 	return nil
+}
+
+// nodeRunFailure writes to w what the sync before a failed or refused
+// command saved on node, when it saved anything, and returns nodeRunError's
+// result for err. project is the local project the sync pushed.
+func nodeRunFailure(ctx context.Context, w io.Writer, node, project string, err error) error {
+	if e, ok := errors.AsType[*rpcclient.CommandSyncedError](err); ok && syncSavedNodeChanges(&e.Sync) {
+		writeSyncReport(w, node, project, e.Sync)
+	}
+	return nodeRunError(ctx, node, err)
 }
 
 // nodeRunError turns the failure of a command that has no outcome into the

@@ -665,8 +665,9 @@ func TestLaunchHoldHoldsMirror(t *testing.T) {
 			require.False(t, held, "%s is held before the launch", name)
 		}
 
-		release, err := h.hold(t.Context(), cwd)
+		heldMirror, release, err := h.hold(t.Context(), cwd)
 		require.NoError(t, err)
+		require.Equal(t, mirror, heldMirror, "%s: the hold didn't name its mirror", cwd)
 
 		for name, held := range heldMirrorLocks(t, h.stateDir) {
 			require.True(t, held, "%s: %s could be synced during the launch", cwd, name)
@@ -684,7 +685,7 @@ func TestLaunchHoldHoldsGrantedRoots(t *testing.T) {
 	free := heldMirrorLocks(t, h.stateDir)
 	require.Len(t, free, 2, "the project and its extra root each have a lock")
 
-	release, err := h.hold(t.Context(), mirror)
+	_, release, err := h.hold(t.Context(), mirror)
 	require.NoError(t, err)
 
 	for name, held := range heldMirrorLocks(t, h.stateDir) {
@@ -701,15 +702,17 @@ func TestLaunchHoldSkipsDirectoriesSyncDoesNotManage(t *testing.T) {
 	before := heldMirrorLocks(t, h.stateDir)
 
 	for _, cwd := range []string{plain, filepath.Join(base, "missing")} {
-		release, err := h.hold(t.Context(), cwd)
+		heldMirror, release, err := h.hold(t.Context(), cwd)
 		require.NoError(t, err)
+		require.Empty(t, heldMirror, "%s named a mirror", cwd)
 		require.Equal(t, before, heldMirrorLocks(t, h.stateDir), "%s took a lock", cwd)
 		release()
 	}
 
 	var none *launchHold
-	release, err := none.hold(t.Context(), plain)
+	heldMirror, release, err := none.hold(t.Context(), plain)
 	require.NoError(t, err)
+	require.Empty(t, heldMirror)
 	release()
 }
 
@@ -725,7 +728,7 @@ func TestLaunchHoldWaitsForSync(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	release, err := h.hold(ctx, mirror)
+	_, release, err := h.hold(ctx, mirror)
 
 	require.Nil(t, release)
 	require.ErrorContains(t, err, mirror+" is being synced; try again when the sync finishes: ")
@@ -741,7 +744,7 @@ func TestLaunchHoldKeepsMirrorUntilLaunchReturns(t *testing.T) {
 	release := func() { once.Do(func() { close(finish) }) }
 	t.Cleanup(release)
 	go func() {
-		done <- h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func() error {
+		done <- h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func(string) error {
 			close(started)
 			<-finish
 			return nil
@@ -788,7 +791,7 @@ func TestLaunchHoldRefusedSkipsLaunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	var called bool
-	err = h.launch(ctx, coord.LaunchRequest{CWD: mirror}, func() error {
+	err = h.launch(ctx, coord.LaunchRequest{CWD: mirror}, func(string) error {
 		called = true
 		return nil
 	})
@@ -801,7 +804,7 @@ func TestLaunchHoldReleasesAfterFailedLaunch(t *testing.T) {
 	free := heldMirrorLocks(t, h.stateDir)
 	failed := errors.New("worker failed to start")
 
-	err := h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func() error {
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: mirror}, func(string) error {
 		for name, held := range heldMirrorLocks(t, h.stateDir) {
 			require.True(t, held, "%s isn't held during the launch", name)
 		}
@@ -835,7 +838,7 @@ func TestLaunchHoldRefusesLinkedLaunchesOutsideMirrors(t *testing.T) {
 		{dir: missing, code: coord.CodeNotFound, want: missing + " doesn't exist on this node"},
 	} {
 		var called bool
-		err := h.launch(t.Context(), coord.LaunchRequest{CWD: tc.dir, Linked: true}, func() error {
+		err := h.launch(t.Context(), coord.LaunchRequest{CWD: tc.dir, Linked: true}, func(string) error {
 			called = true
 			return nil
 		})
@@ -850,7 +853,7 @@ func TestLaunchHoldWithoutMirrorsRefusesLinkedLaunch(t *testing.T) {
 	plain := t.TempDir()
 	var called bool
 
-	err := none.launch(t.Context(), coord.LaunchRequest{CWD: plain, Linked: true}, func() error {
+	err := none.launch(t.Context(), coord.LaunchRequest{CWD: plain, Linked: true}, func(string) error {
 		called = true
 		return nil
 	})
@@ -867,7 +870,7 @@ func TestLaunchHoldHoldsMirrorForLinkedLaunchUnderGitFile(t *testing.T) {
 	require.Len(t, free, 1)
 	var called bool
 
-	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func() error {
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func(string) error {
 		called = true
 		for name, held := range heldMirrorLocks(t, h.stateDir) {
 			require.True(t, held, "%s could be synced during the launch", name)
@@ -903,7 +906,7 @@ func TestLaunchHoldChecksLinkedLaunchAgainOnceHeld(t *testing.T) {
 	}
 	var called bool
 
-	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func() error {
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: sub, Linked: true}, func(string) error {
 		called = true
 		return nil
 	})
@@ -921,7 +924,7 @@ func TestLaunchHoldLocalLaunchOutsideMirrorsHoldsNothing(t *testing.T) {
 	free := heldMirrorLocks(t, h.stateDir)
 	var called bool
 
-	err := h.launch(t.Context(), coord.LaunchRequest{CWD: plain}, func() error {
+	err := h.launch(t.Context(), coord.LaunchRequest{CWD: plain}, func(string) error {
 		called = true
 		require.Equal(t, free, heldMirrorLocks(t, h.stateDir), "a launch outside mirrors took a lock")
 		return nil
@@ -929,6 +932,37 @@ func TestLaunchHoldLocalLaunchOutsideMirrorsHoldsNothing(t *testing.T) {
 
 	require.NoError(t, err)
 	require.True(t, called, "the worker didn't start")
+}
+
+func TestLaunchHoldGivesStartHeldMirror(t *testing.T) {
+	h, base, mirror := testLaunchHold(t)
+	sub, plain := filepath.Join(mirror, "sub"), filepath.Join(base, "plain")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(plain, 0o700))
+
+	for _, tc := range []struct {
+		name    string
+		hold    *launchHold
+		request coord.LaunchRequest
+		want    string
+	}{
+		{name: "a linked launch in a subdirectory of a mirror", hold: h, request: coord.LaunchRequest{CWD: sub, Linked: true}, want: mirror},
+		{name: "a linked launch at a mirror", hold: h, request: coord.LaunchRequest{CWD: mirror, Linked: true}, want: mirror},
+		{name: "a local launch at a mirror", hold: h, request: coord.LaunchRequest{CWD: mirror}, want: mirror},
+		{name: "a local launch in a subdirectory of a mirror", hold: h, request: coord.LaunchRequest{CWD: sub}, want: mirror},
+		{name: "a local launch outside every mirror", hold: h, request: coord.LaunchRequest{CWD: plain}},
+		{name: "a local launch without a hold", request: coord.LaunchRequest{CWD: sub}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := "unset"
+			err := tc.hold.launch(t.Context(), tc.request, func(mirror string) error {
+				got = mirror
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, "the worker's sandbox didn't get the held mirror")
+		})
+	}
 }
 
 func TestLaunchHoldChecksPeerStartUnderGitFile(t *testing.T) {
