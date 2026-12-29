@@ -394,7 +394,7 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 	select {
 	case <-cmd.slot:
 	case <-cmd.wait.Done():
-		return cmd.waitEnded()
+		return cmd.waitEnded(nil)
 	}
 	var (
 		pushed Peer
@@ -411,16 +411,16 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 			cmd.entered = true
 			return true
 		}); err != nil {
-			return cmd.waitEnded()
+			return cmd.waitEnded(nil)
 		}
 	} else {
 		pushed, report, e = co.syncRemote(cmd)
 	}
+	// From here on every reply carries the push's report, if any, since the
+	// push may have saved or dropped the node's work.
 	if cmd.wait.Err() != nil {
-		return cmd.waitEnded()
+		return cmd.waitEnded(report)
 	}
-	// From here on every error reply carries the push's report, if any, since
-	// the push may have saved or dropped the node's work.
 	if e != nil {
 		return cmd.failedAfter(e, report), true
 	}
@@ -445,7 +445,7 @@ func (co *coordinator) driveRemote(cmd *remoteCommand) (Frame, bool) {
 		if link != nil {
 			closeRemoteLink(cmd.node, link, transport)
 		}
-		return cmd.waitEnded()
+		return cmd.waitEnded(report)
 	}
 	if e != nil {
 		return cmd.failedAfter(e, report), true
@@ -719,12 +719,13 @@ func (co *coordinator) forwardRemote(cmd *remoteCommand, u *CommandUpdate) bool 
 }
 
 // waitEnded answers a command whose wait ended before it reached the node:
-// it was cancelled, unless its requester is gone.
-func (cmd *remoteCommand) waitEnded() (Frame, bool) {
+// it was cancelled, unless its requester is gone. report is the push before
+// it, which is nil when nothing was pushed.
+func (cmd *remoteCommand) waitEnded(report *SyncReport) (Frame, bool) {
 	if cmd.ctx.Err() != nil {
 		return Frame{}, false
 	}
-	return cmd.outcome(CommandOutcome{ExitCode: -1, Interrupted: InterruptCancelled}), true
+	return cmd.outcome(CommandOutcome{ExitCode: -1, Interrupted: InterruptCancelled, Sync: report}), true
 }
 
 func (cmd *remoteCommand) outcome(o CommandOutcome) Frame {

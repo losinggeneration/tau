@@ -1312,6 +1312,125 @@ func TestRemoteCommandNodeErrorAfterSyncCarriesTheReport(t *testing.T) {
 	wantPushReport(t, got, report)
 }
 
+func TestRemoteCommandCancelWhileDialingKeepsThePushReport(t *testing.T) {
+	r := newRemoteRig(t)
+	dialing := make(chan struct{}, 1)
+	var stuck atomic.Bool
+	// Once stuck is set, the next dial to script blocks until its context
+	// ends.
+	dial := func(ctx context.Context, p Peer) (net.Conn, error) {
+		if p.Name != "script" || !stuck.CompareAndSwap(true, false) {
+			return r.dial(ctx, p)
+		}
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	r.origin = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "origin"}), WithPeers(r.config.list, dial), fastPeers(),
+		WithProjectSync(fakeSync(r.syncs)))
+	c, _ := r.origin.client()
+	awaitRemoteNodes(t, c)
+
+	rq := asClient(t, c)
+	rq.send(remoteFrame("s", "script", "/work/a", "make"))
+	rq.stage("s", CommandSyncing, 0)
+	push := nextCall(t, r.syncs)
+	stuck.Store(true)
+	report := capturingPush()
+	push.finish(report, nil)
+	select {
+	case <-dialing:
+	case <-time.After(testTimeout):
+		t.Fatal("the command never dialed its node")
+	}
+	rq.cancel("s")
+	if o := wantInterrupted(t, rq.read(), "s", InterruptCancelled); o.Sync == nil || !reflect.DeepEqual(*o.Sync, report) {
+		t.Fatalf("outcome sync = %+v, want %+v", o.Sync, report)
+	}
+}
+
+func TestRemoteCommandCancelAsThePushEndsKeepsItsReport(t *testing.T) {
+	r := newRemoteRig(t)
+	report := capturingPush()
+	pushing := make(chan struct{}, 1)
+	// The push completes only once the command is cancelled, as one that
+	// finishes the moment the cancel arrives does.
+	push := func(ctx context.Context, _ SyncRequest) (SyncReport, error) {
+		pushing <- struct{}{}
+		<-ctx.Done()
+		return report, nil
+	}
+	r.origin = startCoordinator(t, nil, launchTimeout, withNode(Node{NodeID: "origin"}), WithPeers(r.config.list, r.dial), fastPeers(),
+		WithProjectSync(push))
+	c, _ := r.origin.client()
+	awaitRemoteNodes(t, c)
+
+	rq := asClient(t, c)
+	rq.send(remoteFrame("s", "script", "/work/a", "make"))
+	rq.stage("s", CommandSyncing, 0)
+	select {
+	case <-pushing:
+	case <-time.After(testTimeout):
+		t.Fatal("the command never pushed")
+	}
+	rq.cancel("s")
+	if o := wantInterrupted(t, rq.read(), "s", InterruptCancelled); o.Sync == nil || !reflect.DeepEqual(*o.Sync, report) {
+		t.Fatalf("outcome sync = %+v, want %+v", o.Sync, report)
+	}
+}
+
+func TestRemoteCommandUncleanNodeDirectoryAfterSyncCarriesTheReport(t *testing.T) {
+	r := newRemoteRig(t)
+	rq := asClient(t, r.run(WithNodeDirectory(func(Peer, string) string { return "/home/u/../work/a" })))
+	rq.send(remoteFrame("s", "script", "/work/a", "make"))
+	rq.stage("s", CommandSyncing, 0)
+	report := capturingPush()
+	nextCall(t, r.syncs).finish(report, nil)
+	got := rq.read()
+	wantMessage(t, got, "s", CodeCommandFailed, "node script has no clean absolute directory for this project")
+	if got.Outcome != nil {
+		t.Fatalf("reply = %+v, want the error without an outcome", got)
+	}
+	wantPushReport(t, got, report)
+}
+
+func TestRemoteCommandCancelBeforeThePushHasNoReport(t *testing.T) {
+	r := newRemoteRig(t)
+	r.config.edit("script", func(p *Peer) { p.MaxCommands = 2 })
+	a := asClient(t, r.run())
+	l, _ := r.origin.client()
+	b := asClient(t, l)
+
+	// A command without a sync waits at the gate while its directory syncs.
+	a.send(remoteFrame("push", "script", "/work/a", "make"))
+	a.stage("push", CommandSyncing, 0)
+	push := nextCall(t, r.syncs)
+	b.send(noSyncFrame("gate", "script", "/work/a", "ls"))
+	b.cancel("gate")
+	if o := wantInterrupted(t, b.read(), "gate", InterruptCancelled); o.Sync != nil {
+		t.Fatalf("outcome sync = %+v, want none without a push", o.Sync)
+	}
+
+	push.finish(capturingPush(), nil)
+	first := r.nextSession()
+	b.send(noSyncFrame("other", "script", "/work/b", "ls"))
+	second := r.nextSession()
+
+	// A command that would sync waits for one of the node's slots.
+	b.send(remoteFrame("queued", "script", "/work/c", "make"))
+	b.stage("queued", CommandQueued, 2)
+	b.cancel("queued")
+	if o := wantInterrupted(t, b.read(), "queued", InterruptCancelled); o.Sync != nil {
+		t.Fatalf("outcome sync = %+v, want none without a push", o.Sync)
+	}
+	noCalls(t, r.syncs)
+
+	first.send(t, Frame{Type: TypeResponse, Outcome: &CommandOutcome{}})
+	wantOutcome(t, a.read(), "push")
+	second.send(t, Frame{Type: TypeResponse, Outcome: &CommandOutcome{}})
+	wantOutcome(t, b.read(), "other")
+}
+
 func TestRemoteCommandsEndWithCoordinator(t *testing.T) {
 	r := newRemoteRig(t)
 	r.config.edit("n64", func(p *Peer) { p.MaxCommands = 1 })
