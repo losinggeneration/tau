@@ -513,10 +513,14 @@ func (co *coordinator) copyError(ctx context.Context, err error) *Error {
 // every reply reports the copy. A client that left by then gets nothing. It
 // requires co.mu.
 func (co *coordinator) startCopyHere(c *client, f Frame) {
-	// A retry of a start that already launched is answered without a copy.
+	// A retry of a start that already launched is answered without a copy,
+	// reporting the copy the worker resumed.
 	for _, w := range co.workers {
 		if w.instance.LaunchRequestID == f.RequestID {
-			co.startLocal(c, f)
+			resume := f
+			resume.SessionID, resume.SessionNode = w.instance.SessionID, ""
+			resume.Pull = &SessionPull{From: f.SessionNode, Session: f.SessionID, Copy: w.instance.SessionID}
+			co.startLocal(c, resume)
 			return
 		}
 	}

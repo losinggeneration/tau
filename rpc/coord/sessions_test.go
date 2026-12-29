@@ -399,7 +399,9 @@ func TestListAllSessionsReportsNodeRefusals(t *testing.T) {
 }
 
 func TestListAllSessionsClientLeavingLeaksNothing(t *testing.T) {
-	shortenGather(t, 300*time.Millisecond)
+	// The gather timer can't fire while the test waits, so only the client
+	// leaving can end the gather.
+	shortenGather(t, time.Minute)
 	g := gatherNodes(t, nil)
 	leaving := g.r.client(OperationInstanceNodes)
 	mustSend(t, leaving, g.listAll("all"))
@@ -415,7 +417,7 @@ func TestListAllSessionsClientLeavingLeaksNothing(t *testing.T) {
 	mustSend(t, g.c, g.listAll("again"))
 	answer(t, g.n64, SessionSummary{ID: "n-1"})
 	answer(t, g.pi)
-	g.mute.expect(t, TypeListSessions)
+	answer(t, g.mute)
 	got := readFrame(t, g.c)
 	if got.ID != "again" || got.Error != nil || len(got.Sessions) != 1 || got.Sessions[0].ID != "n-1" {
 		t.Fatalf("listing after a client left = %+v (error %v)", got, got.Error)
@@ -549,6 +551,30 @@ func TestStartHereCopiesFromANode(t *testing.T) {
 	}
 	noneWithin(t, r.origin.workers, "launch after a failed copy")
 	awaitNothingHeld(t, origin)
+}
+
+func TestStartHereRetryOfALaunchedStartReportsTheCopy(t *testing.T) {
+	session := uuid.NewString()
+	r, copies, c, origin := copyHere(t, session)
+	launchID := newLaunchID()
+	f := Frame{Type: TypeStartInstance, ID: "here", RequestID: launchID, CWD: r.origin.cwd, SessionID: session, SessionNode: "n64"}
+	mustSend(t, c, f)
+	copyID := uuid.NewString()
+	nextCopy(t, copies).finish(SessionCopied{Session: copyID, Bytes: 7}, nil)
+	r.origin.nextWorker()
+	if got := readFrame(t, c); got.Error != nil || got.Instance == nil || got.Instance.SessionID != copyID {
+		t.Fatalf("start = %+v (error %v), want the copy resumed here", got, got.Error)
+	}
+	awaitNothingHeld(t, origin)
+
+	f.ID = "retry"
+	got := request(t, c, f)
+	if got.ID != "retry" || got.Error != nil || got.RequestID != launchID || got.Instance == nil || got.Instance.SessionID != copyID {
+		t.Fatalf("retry = %+v (error %v), want the worker resuming %s", got, got.Error, copyID)
+	}
+	wantPull(t, got, SessionPull{From: "n64", Session: session, Copy: copyID})
+	noCopies(t, copies)
+	noneWithin(t, r.origin.workers, "launch for a retry of a launched start")
 }
 
 func TestStartHereRefusals(t *testing.T) {
