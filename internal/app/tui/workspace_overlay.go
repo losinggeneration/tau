@@ -421,8 +421,8 @@ func sortSessionInfos(sessions []sdk.SessionInfo) {
 }
 
 func workspaceStatusText(sess sdk.SessionInfo) string {
-	if sess.Status != "" {
-		return sess.Status
+	if status := sanitizeStatus(sess.Status); status != "" {
+		return status
 	}
 	return "waiting"
 }
@@ -447,6 +447,7 @@ func (a *App) liveWorkspaceStatus() string {
 }
 
 func shortSessionID(id string) string {
+	id = sanitizeStatus(id)
 	if len(id) <= 8 {
 		return id
 	}

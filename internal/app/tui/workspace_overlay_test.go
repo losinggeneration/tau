@@ -429,3 +429,10 @@ func TestWorkspaceBackspaceRemovesWholeGrapheme(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceRowTextIsTerminalSafe(t *testing.T) {
+	sess := sdkpkg.SessionInfo{ID: hostileSessionText, Status: hostileSessionText}
+	assertTerminalSafe(t, shortSessionID(sess.ID))
+	assertTerminalSafe(t, workspaceStatusText(sess))
+	assert.Equal(t, "waiting", workspaceStatusText(sdkpkg.SessionInfo{Status: "\x1b[2J"}))
+}

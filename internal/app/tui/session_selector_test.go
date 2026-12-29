@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,6 +9,38 @@ import (
 
 	"github.com/losinggeneration/tau/sdk"
 )
+
+// hostileSessionText holds an OSC 8 link, a CSI erase, a carriage return,
+// a newline and a C1 CSI, as another machine's store could hold.
+const hostileSessionText = "a\x1b]8;;http://x\x07b\x1b[2Jc\rd\ne\u009bf"
+
+// cleanHostileSessionText is hostileSessionText as a row shows it.
+const cleanHostileSessionText = "abc d ef"
+
+func assertTerminalSafe(t *testing.T, s string) {
+	t.Helper()
+	for _, unsafe := range []string{"\x1b", "\x07", "\r", "\n", "\u009b", "]8;;", "[2J"} {
+		assert.NotContains(t, s, unsafe)
+	}
+}
+
+func TestSessionInfoDialogPickerItemsCleanOtherMachinesText(t *testing.T) {
+	sessions := []sdk.SessionInfo{
+		{ID: "prompt", FirstPrompt: hostileSessionText, Name: hostileSessionText, Node: hostileSessionText, ParentNode: hostileSessionText, Model: hostileSessionText, Status: hostileSessionText, CWD: hostileSessionText, Created: "2026-01-02T00:00:00Z"},
+		{ID: "named", Name: hostileSessionText, Node: hostileSessionText, Created: "2026-01-01T00:00:00Z"},
+	}
+
+	items := sessionInfoDialogPickerItems(sessions, "")
+	require.Len(t, items, 2)
+	for _, item := range items {
+		assertTerminalSafe(t, item.Name)
+		assertTerminalSafe(t, item.Description)
+	}
+	assert.Equal(t, cleanHostileSessionText+" · "+cleanHostileSessionText, items[0].Name)
+	assert.Equal(t, cleanHostileSessionText+" · "+cleanHostileSessionText, items[1].Name)
+	assert.Contains(t, items[0].Description, "copied from "+cleanHostileSessionText)
+	assert.True(t, strings.HasPrefix(items[0].Description, cleanHostileSessionText+" "), "status isn't cleaned: %q", items[0].Description)
+}
 
 func TestSessionInfoDialogPickerItemsLabelOtherMachines(t *testing.T) {
 	sessions := []sdk.SessionInfo{

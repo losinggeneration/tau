@@ -47,27 +47,29 @@ func sessionInfoDisplayPrompt(info sdk.SessionInfo) string {
 	return sessionMachineLabel(info.Node) + " · " + title
 }
 
+// sessionInfoTitle names info by its first prompt or name. Both can come
+// from another machine's store, so they are cleaned for the terminal.
 func sessionInfoTitle(info sdk.SessionInfo) string {
-	if prompt := strings.TrimSpace(info.FirstPrompt); prompt != "" {
-		return strings.Join(strings.Fields(prompt), " ")
+	if prompt := sanitizeStatus(info.FirstPrompt); prompt != "" {
+		return prompt
 	}
-	if name := strings.TrimSpace(info.Name); name != "" {
+	if name := sanitizeStatus(info.Name); name != "" {
 		return name
 	}
 	return "(unnamed)"
 }
 
 func sessionInfoDisplayMeta(info sdk.SessionInfo) string {
-	status := info.Status
+	status := sanitizeStatus(info.Status)
 	if status == "" {
 		status = "waiting"
 	}
-	model := strings.TrimSpace(info.Model)
+	model := sanitizeStatus(info.Model)
 	parts := []string{status, fmt.Sprintf("%d", info.MessageCount), relativeSessionTime(sessionInfoTime(info))}
 	if model != "" {
 		parts = append(parts, model)
 	}
-	if cwd := strings.TrimSpace(info.CWD); cwd != "" {
+	if cwd := sanitizeStatus(info.CWD); cwd != "" {
 		parts = append(parts, cwd)
 	}
 	if from := sanitizeStatus(info.ParentNode); from != "" {

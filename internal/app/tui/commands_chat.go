@@ -269,15 +269,17 @@ func sessionTreeParent(sess sdk.SessionInfo, byKey map[string]sdk.SessionInfo, h
 	return key
 }
 
+// sessionTreeLabel names sess in one row of the tree. Its text can come
+// from another machine's store, so it is cleaned for the terminal.
 func sessionTreeLabel(sess sdk.SessionInfo) string {
-	name := strings.TrimSpace(sess.Name)
+	name := sanitizeStatus(sess.Name)
 	if name == "" {
-		name = strings.TrimSpace(sess.FirstPrompt)
+		name = sanitizeStatus(sess.FirstPrompt)
 	}
 	if name == "" {
 		name = "(unnamed)"
 	}
-	id := sess.ID
+	id := sanitizeStatus(sess.ID)
 	if len(id) > 8 {
 		id = id[:8]
 	}

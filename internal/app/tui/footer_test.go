@@ -59,6 +59,8 @@ func TestSanitizeStatus(t *testing.T) {
 		{"unicode_preserved", "café", "café"},
 		{"strips_sgr_escape", "café \x1b[31mred\x1b[0m", "café red"},
 		{"strips_osc_escape", "before \x1b]0;title\x07 after", "before after"},
+		{"strips_osc8_link", "a\x1b]8;;http://x\x07b", "ab"},
+		{"deletes_c1", "a\u009b2Jb\u0085c", "a2Jbc"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

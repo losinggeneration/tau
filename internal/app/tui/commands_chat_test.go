@@ -195,6 +195,20 @@ func TestFormatSessionTreeCopyUnderParentOnOtherMachine(t *testing.T) {
 	})
 }
 
+func TestFormatSessionTreeCleansOtherMachinesText(t *testing.T) {
+	tree := sessionTreeWithin(t, []sdk.SessionInfo{
+		{ID: "named", Node: hostileSessionText, Name: hostileSessionText, Created: "2026-01-01T00:00:00Z"},
+		{ID: "prompted", Node: hostileSessionText, FirstPrompt: hostileSessionText, Created: "2026-01-02T00:00:00Z"},
+	}, "")
+	rows := strings.Split(tree, "\n")
+	require.Len(t, rows, 3, "a session's text broke the tree's rows:\n%q", tree)
+	for _, row := range rows {
+		assertTerminalSafe(t, row)
+	}
+	label := cleanHostileSessionText + " · " + cleanHostileSessionText
+	assert.Equal(t, "Session tree:\n├─   named  "+label+"\n└─   prompted  "+label, tree)
+}
+
 func TestPathCommandArgumentHonorsQuotes(t *testing.T) {
 	for in, want := range map[string]string{
 		"":                  "",
