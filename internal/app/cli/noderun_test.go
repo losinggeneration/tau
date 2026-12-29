@@ -999,6 +999,28 @@ func TestNodeRunFailureShowsSyncBeforeRefusal(t *testing.T) {
 	assert.Empty(t, stderr.String(), "a refusal without a sync printed a report")
 }
 
+func TestNodeRunFailureHintNamesProjectGivenWithFlag(t *testing.T) {
+	const project = "/home/user/other checkout"
+	refusal := &coord.Error{Code: coord.CodeUnavailable, Message: "the sandbox isn't usable on this node"}
+	synced := &rpcclient.CommandSyncedError{Err: refusal, Sync: coord.SyncReport{
+		Roots: []coord.SyncRoot{{
+			Directory: project, Target: project, Snapshot: "7fcdbe6d0123456789abcdef0123456789abcdef",
+			Files: 1, Bytes: 10, Captured: "20261228T064512Z-576ecf0c",
+		}},
+		DurationMS: 600,
+	}}
+
+	var stderr bytes.Buffer
+	err := nodeRunFailure(t.Context(), &stderr, "build", fetchHintProject(project, project), synced)
+	require.Error(t, err)
+	assert.Contains(t, stderr.String(), "  Get them with: tau node fetch build --snapshot 20261228T064512Z-576ecf0c --project '/home/user/other checkout'\n")
+
+	stderr.Reset()
+	err = nodeRunFailure(t.Context(), &stderr, "build", fetchHintProject("", project), synced)
+	require.Error(t, err)
+	assert.Contains(t, stderr.String(), "  Get them with: tau node fetch build --snapshot 20261228T064512Z-576ecf0c\n")
+}
+
 func TestKeepExitStatus(t *testing.T) {
 	closeErr := errors.New("close result files: disk gone")
 

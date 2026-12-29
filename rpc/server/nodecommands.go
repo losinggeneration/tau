@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -590,28 +592,54 @@ func (r *nodeRun) endLine(o *coord.CommandOutcome) string {
 
 // syncLines describes what the push before the command saved or dropped on
 // the node, which is how the node's own work is found again. A push that
-// only sent files gets no lines.
+// only sent files gets no lines. The report's fields are shown through
+// displayText, and a root whose directory or snapshot name it had to escape
+// gets no fetch command, since that couldn't be pasted as shown.
 func (r *nodeRun) syncLines(report *coord.SyncReport) []string {
 	if report == nil {
 		return nil
 	}
 	var lines []string
 	for _, root := range report.Roots {
+		dir := displayText(root.Directory)
 		if root.Captured != "" {
-			hint := "tau node fetch " + r.node + " --snapshot " + shellWord(root.Captured)
-			if root.Directory != r.dir {
-				hint += " --project " + shellWord(root.Directory)
+			captured := displayText(root.Captured)
+			line := fmt.Sprintf("[%s had changes in %s; the sync saved them as %s", r.node, dir, captured)
+			if dir == root.Directory && captured == root.Captured {
+				hint := "tau node fetch " + r.node + " --snapshot " + shellWord(root.Captured)
+				if root.Directory != r.dir {
+					hint += " --project " + shellWord(root.Directory)
+				}
+				line += ". Get them with: " + hint
 			}
-			lines = append(lines, fmt.Sprintf("[%s had changes in %s; the sync saved them as %s. Get them with: %s]", r.node, root.Directory, root.Captured, hint))
+			lines = append(lines, line+"]")
 		}
 		if root.Kept != "" {
-			lines = append(lines, fmt.Sprintf("[%s's own commits in %s are kept there under refs/tau/kept/%s]", r.node, root.Directory, root.Kept))
+			lines = append(lines, fmt.Sprintf("[%s's own commits in %s are kept there under refs/tau/kept/%s]", r.node, dir, displayText(root.Kept)))
 		}
 		for _, name := range root.Dropped {
-			lines = append(lines, fmt.Sprintf("[%s dropped its old snapshot %s of %s]", r.node, name, root.Directory))
+			lines = append(lines, fmt.Sprintf("[%s dropped its old snapshot %s of %s]", r.node, displayText(name), dir))
 		}
 	}
 	return lines
+}
+
+// displayText escapes the control characters and invalid UTF-8 in s as
+// strconv.Quote does, so text from a node can't reach a terminal as escape
+// sequences or break a line. Everything else is left as written.
+func displayText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || unicode.IsControl(r) {
+			q := strconv.Quote(s[i : i+size])
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }
 
 // shellWord quotes s for a POSIX shell unless it needs no quoting.

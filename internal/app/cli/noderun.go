@@ -859,11 +859,12 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 		NoSync:    cmd.Bool("no-sync"),
 	}, h)
 	out.endLine()
+	currentProject := fetchHintProject(cmd.String("project"), tree.root)
 	if err != nil {
-		return nodeRunFailure(ctx, stderr, node, tree.root, err)
+		return nodeRunFailure(ctx, stderr, node, currentProject, err)
 	}
 	if syncSavedNodeChanges(outcome.Sync) {
-		writeSyncReport(stderr, node, tree.root, *outcome.Sync)
+		writeSyncReport(stderr, node, currentProject, *outcome.Sync)
 	}
 	var saved []coord.CommandFile
 	if files != nil {
@@ -877,10 +878,10 @@ func runNodeRun(ctx context.Context, cmd *cli.Command) (err error) {
 
 // nodeRunFailure writes to w what the sync before a failed or refused
 // command saved on node, when it saved anything, and returns nodeRunError's
-// result for err. project is the local project the sync pushed.
-func nodeRunFailure(ctx context.Context, w io.Writer, node, project string, err error) error {
+// result for err. currentProject is as for writeSyncReport.
+func nodeRunFailure(ctx context.Context, w io.Writer, node, currentProject string, err error) error {
 	if e, ok := errors.AsType[*rpcclient.CommandSyncedError](err); ok && syncSavedNodeChanges(&e.Sync) {
-		writeSyncReport(w, node, project, e.Sync)
+		writeSyncReport(w, node, currentProject, e.Sync)
 	}
 	return nodeRunError(ctx, node, err)
 }

@@ -543,6 +543,20 @@ Synced in 0.6 s.
 	assert.Contains(t, out.String(), "  Get them with: tau node fetch build --snapshot 20261228T064512Z-576ecf0c --project '/home/user/other lib'\n")
 	assert.NotContains(t, out.String(), "refs/tau/kept/", "a root without kept commits mentioned them")
 	assert.Contains(t, out.String(), "Synced in 1.3 s.\n")
+
+	out.Reset()
+	writeSyncReport(&out, "build", "", coord.SyncReport{Roots: []coord.SyncRoot{
+		{Directory: "/home/user/project", Target: "/home/user/project", Snapshot: "abcdef0123", Files: 1, Bytes: 10, Captured: "20261228T064512Z-576ecf0c"},
+	}, DurationMS: 100})
+	assert.Contains(t, out.String(), "  Get them with: tau node fetch build --snapshot 20261228T064512Z-576ecf0c --project /home/user/project\n",
+		"without a current project the hint left out --project")
+}
+
+func TestFetchHintProject(t *testing.T) {
+	const synced = "/home/user/project"
+	assert.Equal(t, synced, fetchHintProject("", synced), "the project of the working directory")
+	assert.Empty(t, fetchHintProject(synced, synced), "a project named with --project")
+	assert.Empty(t, fetchHintProject("../other", synced), "a project named with --project")
 }
 
 func TestWriteFetchReport(t *testing.T) {

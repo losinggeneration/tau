@@ -445,7 +445,7 @@ func runProjectSync(ctx context.Context, cmd *cli.Command, action string) (err e
 	}
 	w := cmd.Root().Writer
 	if action == coord.SyncPush {
-		writeSyncReport(w, node, tree.root, report)
+		writeSyncReport(w, node, fetchHintProject(cmd.String("project"), tree.root), report)
 	} else {
 		writeFetchReport(w, node, tree.root, fetchWorkDir(tree.root), report)
 	}
@@ -471,8 +471,22 @@ func fetchWorkDir(root string) string {
 	return wd
 }
 
+// fetchHintProject returns the project whose `tau node fetch` hint may leave
+// out --project: synced, the project of the working directory, when
+// projectFlag is empty. A project named with --project may be another
+// checkout than the one the user is in, so then it returns "".
+func fetchHintProject(projectFlag, synced string) string {
+	if projectFlag != "" {
+		return ""
+	}
+	return synced
+}
+
 // writeSyncReport prints one block per root of a push, then the total time.
-func writeSyncReport(w io.Writer, node, project string, report coord.SyncReport) {
+// The fetch hint leaves out --project only for the root that is
+// currentProject, the project `tau node fetch` would use from the working
+// directory; with currentProject empty every hint names its project.
+func writeSyncReport(w io.Writer, node, currentProject string, report coord.SyncReport) {
 	for _, root := range report.Roots {
 		writeLine(w, "%s -> %s:%s\n", terminalSafe(root.Directory), node, terminalSafe(root.Target))
 		if root.Unchanged {
@@ -488,7 +502,7 @@ func writeSyncReport(w io.Writer, node, project string, report coord.SyncReport)
 			// The hint names the snapshot because a later sync can capture
 			// again, and the newest would then be another one.
 			hint := "tau node fetch " + node + " --snapshot " + shellWord(root.Captured)
-			if root.Directory != project {
+			if root.Directory != currentProject {
 				hint += " --project " + shellWord(root.Directory)
 			}
 			writeLine(w, "  %s had changes there; saved as %s\n", node, terminalSafe(root.Captured))

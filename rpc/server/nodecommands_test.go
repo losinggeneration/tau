@@ -482,6 +482,44 @@ func TestNodeRunSyncLines(t *testing.T) {
 	}
 }
 
+func TestNodeRunSyncLinesEscapeControlCharacters(t *testing.T) {
+	const hostile = "/home/me/a\nb\x1b[31m"
+	r := &nodeRun{node: "n64", dir: "/home/me/app"}
+	lines := r.syncLines(&coord.SyncReport{Roots: []coord.SyncRoot{
+		{Directory: hostile, Target: "/home/u/a", Captured: "20261228T064512Z-576ecf0c", Kept: "k\x1b[1A", Dropped: []string{"d\u009b2J\x7f"}},
+		{Directory: "/home/me/lib", Target: "/home/u/lib", Captured: "20261228T064512Z-11111111"},
+	}})
+	want := []string{
+		`[n64 had changes in /home/me/a\nb\x1b[31m; the sync saved them as 20261228T064512Z-576ecf0c]`,
+		`[n64's own commits in /home/me/a\nb\x1b[31m are kept there under refs/tau/kept/k\x1b[1A]`,
+		`[n64 dropped its old snapshot d\u009b2J\x7f of /home/me/a\nb\x1b[31m]`,
+		"[n64 had changes in /home/me/lib; the sync saved them as 20261228T064512Z-11111111. Get them with: tau node fetch n64 --snapshot 20261228T064512Z-11111111 --project /home/me/lib]",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %q, want %q", lines, want)
+	}
+	for _, line := range lines {
+		if strings.ContainsAny(line, "\n\x1b\x7f\u009b") {
+			t.Fatalf("line %q holds a raw control character", line)
+		}
+	}
+}
+
+func TestDisplayText(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"/home/me/app", "/home/me/app"},
+		{"/home/me/café lib", "/home/me/café lib"},
+		{"a\tb\rc\nd", `a\tb\rc\nd`},
+		{"\x00\x1b\x7f", `\x00\x1b\x7f`},
+		{"\u0085\u009b", `\u0085\u009b`},
+		{"bad\x9bbyte", `bad\x9bbyte`},
+	} {
+		if got := displayText(tc.in); got != tc.want {
+			t.Errorf("displayText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestNodeRunResultFileFailures(t *testing.T) {
 	h := startNodeCommands(t, []string{coord.TypeRunCommand})
 	if err := os.WriteFile(filepath.Join(h.dir, "logs"), []byte("in the way"), 0o600); err != nil {
