@@ -1992,7 +1992,8 @@ func runSessionsList(ctx context.Context, cmd *cli.Command) error {
 		return cli.Exit(fmt.Sprintf("list sessions: %v", err), ExitSubsystemError)
 	}
 
-	if cmd.Bool("json") {
+	// The global --mode json, or --json when --mode is unset, as for a run.
+	if mode := cmd.String("mode"); mode == "json" || mode == "" && cmd.Bool("json") {
 		return writeSessionsJSON(os.Stdout, summaries)
 	}
 

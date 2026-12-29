@@ -429,13 +429,6 @@ var SessionsListFlags = []cli.Flag{
 		Name:  "full-ids",
 		Usage: "Show full session IDs instead of the shortest unique prefixes",
 	},
-	// Shadows the root --json/-j, which would otherwise be accepted here and
-	// ignored.
-	&cli.BoolFlag{
-		Name:    "json",
-		Aliases: []string{"j"},
-		Usage:   "Print the sessions as a JSON array",
-	},
 }
 
 // SessionsCleanupEmptyFlags defines flags for the sessions cleanup-empty subcommand.

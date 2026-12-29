@@ -268,9 +268,8 @@ func TestRunSessionsListFiltersKeepGloballyUniquePrefixes(t *testing.T) {
 	}
 
 	run := func(args ...string) string {
-		cmd := &cli.Command{Name: "list", Flags: cloneFlags(SessionsListFlags), Action: runSessionsList}
 		return captureStdout(t, func() {
-			require.NoError(t, cmd.Run(t.Context(), append([]string{"list"}, args...)))
+			require.NoError(t, newRootCommand().Run(t.Context(), append([]string{"tau", "sessions", "list"}, args...)))
 		})
 	}
 
@@ -287,6 +286,8 @@ func TestRunSessionsListFiltersKeepGloballyUniquePrefixes(t *testing.T) {
 	assert.Equal(t, "abcdef00-0000-4000-8000-000000000002", got[0].ID)
 
 	require.JSONEq(t, "[]", run("--json", "--cwd", "/nowhere"))
+	require.JSONEq(t, "[]", run("--mode", "json", "--cwd", "/nowhere"))
+	assert.NotContains(t, run("--mode", "text", "--json", "--cwd", "/work/a"), "[")
 }
 
 func TestSessionListNameKeepsExplicitRename(t *testing.T) {
