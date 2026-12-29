@@ -91,8 +91,8 @@ func runDaemonLink(ctx context.Context, cmd *cli.Command) error {
 // socket at path, forwards the hello and then copies both ways until either
 // side closes. Only bytes from the socket are written to out. Input that
 // doesn't start with a peer hello never reaches the socket, so the link only
-// grants what the coordinator allows peers. The hello's restricted field is
-// set from scope, whatever the origin sent. It never starts a coordinator.
+// grants what the coordinator allows peers. The hello is restricted when the
+// origin asked for it or scope is restricted. It never starts a coordinator.
 func linkCoordinator(ctx context.Context, path string, scope linkScope, in io.Reader, out io.Writer) error {
 	hello, rest, err := readPeerHello(ctx, in)
 	if err != nil {
@@ -204,19 +204,22 @@ func readPeerHello(ctx context.Context, in io.Reader) ([]byte, io.Reader, error)
 	return r.line, buffered, nil
 }
 
-// scopeHello returns hello, a peer hello line, with its restricted field set
-// from scope. A hello that already says what scope does is returned as it is;
-// any other is decoded as a frame, as the coordinator decodes it, and encoded
-// again, so no spelling of the field the coordinator would read survives. A
-// hello with fields this Tau doesn't know can't be encoded again without
-// losing them, so it is refused.
+// scopeHello returns hello, a peer hello line, restricted when the origin
+// asked for it or scope is restricted. A full link, or a hello that already
+// asks for the restriction, is returned as it is. Any other hello on a
+// restricted link is decoded as a frame, as the coordinator decodes it, and
+// encoded again with the field set, so no spelling of it the coordinator
+// would read survives. A hello with fields this Tau doesn't know can't be
+// encoded again without losing them, so it is refused.
 func scopeHello(hello []byte, scope linkScope) ([]byte, error) {
-	restricted := scope == linkRestricted
+	if scope == linkFull {
+		return hello, nil
+	}
 	var f coord.Frame
 	if err := json.Unmarshal(hello, &f); err != nil {
 		return nil, fmt.Errorf("%w; the first line isn't a peer hello", errNotPeerLink)
 	}
-	if f.Restricted == restricted {
+	if f.Restricted {
 		return hello, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(hello))
@@ -224,7 +227,7 @@ func scopeHello(hello []byte, scope linkScope) ([]byte, error) {
 	if err := dec.Decode(&coord.Frame{}); err != nil {
 		return nil, fmt.Errorf("%w; the peer hello has fields this node's Tau doesn't know", errNotPeerLink)
 	}
-	f.Restricted = restricted
+	f.Restricted = true
 	line, err := json.Marshal(f)
 	if err != nil {
 		return nil, fmt.Errorf("encode the peer hello: %w", err)

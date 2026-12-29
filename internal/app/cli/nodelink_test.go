@@ -396,14 +396,25 @@ func TestDaemonLinkMarksRestrictedLinks(t *testing.T) {
 	}
 }
 
-func TestDaemonLinkClearsAnOriginsRestriction(t *testing.T) {
-	t.Setenv("SSH_ORIGINAL_COMMAND", "")
-	for _, hello := range []string{
-		`{"type":"hello","version":1,"role":"peer","restricted":true}` + "\n",
-		`{"type":"hello","version":1,"role":"peer","RESTRICTED":true}` + "\n",
+func TestDaemonLinkKeepsAnOriginsRestriction(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args            []string
+		originalCommand string
+	}{
+		"full link":                {args: []string{"--peer"}},
+		"with --restricted":        {args: []string{"--peer", "--restricted"}},
+		"through a forced command": {args: []string{"--peer"}, originalCommand: "tau daemon link --peer"},
 	} {
-		got := linkedHello(t, hello, "--peer")
-		assert.Equal(t, peerHello, got, "the link didn't clear the origin's restriction in %s", hello)
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SSH_ORIGINAL_COMMAND", tc.originalCommand)
+			for _, hello := range []string{
+				`{"type":"hello","version":1,"role":"peer","restricted":true}` + "\n",
+				`{"type":"hello","version":1,"role":"peer","RESTRICTED":true}` + "\n",
+				`{"type":"hello","version":1,"role":"peer","restricted":true,"future":1}` + "\n",
+			} {
+				assert.Equal(t, hello, linkedHello(t, hello, tc.args...), "the link changed the origin's restricted hello")
+			}
+		})
 	}
 }
 
