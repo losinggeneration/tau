@@ -235,6 +235,7 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 			if cmd.Type == "shutdown" {
 				var args struct {
 					ExpectedSessionID string `json:"expected_session_id"`
+					Restart           bool   `json:"restart"`
 				}
 				if len(cmd.Args) != 0 {
 					if err := json.Unmarshal(cmd.Args, &args); err != nil {
@@ -251,7 +252,12 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 						}
 						continue
 					}
-					problem := s.prepareRestart(ctx, args.ExpectedSessionID, instance.CWD)
+					var problem *coord.Error
+					if args.Restart {
+						problem = s.prepareRestart(ctx, args.ExpectedSessionID, instance.CWD)
+					} else {
+						_, problem = s.stoppingSession(args.ExpectedSessionID)
+					}
 					if problem == nil {
 						cancel()
 					}
@@ -298,6 +304,16 @@ func (w *Worker) Run(ctx context.Context, path string, instance coord.Instance, 
 					return err
 				}
 			case "interrupt", "abort":
+				// A stale interrupt must not cancel the current session's dialogs or run.
+				var guard sessionGuardArgs
+				if err := unmarshalArgs(cmd.Args, &guard); err == nil {
+					if err := s.guardSession(guard.Session); err != nil {
+						if err := s.sendErrorResult(cmd.ID, err); err != nil {
+							return err
+						}
+						continue
+					}
+				}
 				// SDK prompt admission can also run a slash command inline.
 				// Resolving dialogs before cancelling the handler reports them
 				// as interrupted rather than racing the handler's context.
@@ -390,14 +406,24 @@ func (s *suggestionSlot) done() {
 	}
 }
 
-func (s *Server) prepareRestart(ctx context.Context, expected, project string) *coord.Error {
+// stoppingSession returns the active session while it is expected, for a
+// shutdown that only stops a worker still running it.
+func (s *Server) stoppingSession(expected string) (sdk.Session, *coord.Error) {
 	if !s.sessionMu.TryLock() {
-		return &coord.Error{Code: coord.CodeBusy, Message: "instance is switching sessions; select it again"}
+		return nil, &coord.Error{Code: coord.CodeBusy, Message: "instance is switching sessions; select it again"}
 	}
 	sess := s.session
 	s.sessionMu.Unlock()
 	if sess == nil || sess.ID() != expected {
-		return &coord.Error{Code: coord.CodeConflict, Message: "instance switched sessions; select it again"}
+		return nil, &coord.Error{Code: coord.CodeConflict, Message: "instance switched sessions; select it again"}
+	}
+	return sess, nil
+}
+
+func (s *Server) prepareRestart(ctx context.Context, expected, project string) *coord.Error {
+	sess, problem := s.stoppingSession(expected)
+	if problem != nil {
+		return problem
 	}
 	if sess.State().CWD() != project {
 		return &coord.Error{Code: coord.CodeConflict, Message: "active session belongs to another project; worker was not stopped"}

@@ -802,7 +802,7 @@ func TestWorkerRejectsRestartAfterSessionChanges(t *testing.T) {
 	var closed atomic.Bool
 	rt.sess.closeFn = func(context.Context) error { closed.Store(true); return nil }
 	h := startWorker(t, rt, nil)
-	h.send(t, "restart", `{"type":"shutdown","args":{"expected_session_id":"previous"}}`)
+	h.send(t, "restart", `{"type":"shutdown","args":{"expected_session_id":"previous","restart":true}}`)
 	if r := h.response(t, "restart"); r.OK || r.Error == nil || r.Error.Code != coord.CodeConflict {
 		t.Fatalf("restart of the wrong session: %+v", r)
 	}
@@ -813,6 +813,29 @@ func TestWorkerRejectsRestartAfterSessionChanges(t *testing.T) {
 	h.send(t, "stop", `{"type":"shutdown"}`)
 	if r := h.response(t, "stop"); !r.OK || !closed.Load() {
 		t.Fatalf("worker did not stop: %+v", r)
+	}
+}
+
+func TestWorkerStopInSession(t *testing.T) {
+	rt := newWorkerRuntime()
+	var closed atomic.Bool
+	rt.sess.closeFn = func(context.Context) error { closed.Store(true); return nil }
+	h := startWorker(t, rt, nil)
+	h.send(t, "stale", `{"type":"shutdown","args":{"expected_session_id":"previous"}}`)
+	if r := h.response(t, "stale"); r.OK || r.Error == nil || r.Error.Code != coord.CodeConflict {
+		t.Fatalf("stop in another session: %+v", r)
+	}
+	// The mock session can't save itself, so only a restart is refused.
+	h.send(t, "restart", `{"type":"shutdown","args":{"expected_session_id":"session","restart":true}}`)
+	if r := h.response(t, "restart"); r.OK || r.Error == nil {
+		t.Fatalf("restart of a session that can't be saved: %+v", r)
+	}
+	if closed.Load() {
+		t.Fatal("a refused stop closed the session")
+	}
+	h.send(t, "stop", `{"type":"shutdown","args":{"expected_session_id":"session"}}`)
+	if r := h.response(t, "stop"); !r.OK || !closed.Load() {
+		t.Fatalf("worker did not stop in its session: %+v", r)
 	}
 }
 
@@ -854,7 +877,7 @@ func TestWorkerRestartKeepsReplacedSessionInProject(t *testing.T) {
 				SessionID string `json:"session_id"`
 			}
 			decodeResult(t, r, &switched)
-			h.send(t, "restart", fmt.Sprintf(`{"type":"shutdown","args":{"expected_session_id":%q}}`, switched.SessionID))
+			h.send(t, "restart", fmt.Sprintf(`{"type":"shutdown","args":{"expected_session_id":%q,"restart":true}}`, switched.SessionID))
 			if r := h.response(t, "restart"); !r.OK {
 				t.Fatalf("restart after %s: %+v", kind, r.Error)
 			}
@@ -905,8 +928,8 @@ func TestWorkerKeepsSessionsInItsProject(t *testing.T) {
 		t.Fatal("worker accepted a session in another project")
 	}
 	h.send(t, "other-save", fmt.Sprintf(`{"type":"resume_session","args":{"id":%q}}`, foreign.ID))
-	if r := h.response(t, "other-save"); r.OK {
-		t.Fatal("worker resumed a session from another project")
+	if r := h.response(t, "other-save"); r.OK || r.Error == nil || r.Error.Code != "other_project" {
+		t.Fatalf("resume of a session from another project = %+v, want other_project", r)
 	}
 	h.send(t, "alias", fmt.Sprintf(`{"type":"new_session","args":{"cwd":%q}}`, alias))
 	r := h.response(t, "alias")
@@ -917,7 +940,7 @@ func TestWorkerKeepsSessionsInItsProject(t *testing.T) {
 		SessionID string `json:"session_id"`
 	}
 	decodeResult(t, r, &switched)
-	h.send(t, "restart", fmt.Sprintf(`{"type":"shutdown","args":{"expected_session_id":%q}}`, switched.SessionID))
+	h.send(t, "restart", fmt.Sprintf(`{"type":"shutdown","args":{"expected_session_id":%q,"restart":true}}`, switched.SessionID))
 	if r := h.response(t, "restart"); !r.OK {
 		t.Fatalf("restart after alias: %+v", r.Error)
 	}
@@ -1314,6 +1337,38 @@ func TestWorkerOversizedOutputKeepsLink(t *testing.T) {
 	h.send(t, "state", `{"type":"get_state"}`)
 	if r := h.response(t, "state"); !r.OK {
 		t.Fatalf("worker no longer routes replies: %+v", r)
+	}
+}
+
+func TestWorkerStaleInterruptKeepsDialog(t *testing.T) {
+	rt := newWorkerRuntime()
+	reg := commands.NewInMemoryRegistry()
+	if err := reg.RegisterAt(commands.Info{Name: "ask"}, func(ctx context.Context, _ string, commandUI commands.CommandUI, _ commands.CommandSession) (commands.Result, error) {
+		_, err := commandUI.Input(ctx, "Waiting", "value")
+		return commands.Result{}, err
+	}, "", commands.TierBuiltin); err != nil {
+		t.Fatal(err)
+	}
+	h := startWorker(t, rt, reg)
+	h.send(t, "ask", `{"type":"slash_command","args":{"name":"ask"}}`)
+	if f := h.next(t); f.Type != coord.TypeEvent || !strings.Contains(string(f.Event), `"type":"ui_input"`) {
+		t.Fatalf("no dialog: %+v", f)
+	}
+	h.send(t, "stale", `{"type":"interrupt","args":{"expected_session_id":"previous"}}`)
+	if r := h.response(t, "stale"); r.OK || r.Error == nil || r.Error.Code != "session_changed" {
+		t.Fatalf("stale interrupt = %+v, want session_changed", r)
+	}
+	h.send(t, "requests", `{"type":"get_ui_requests"}`)
+	requests, err := json.Marshal(h.response(t, "requests").Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(requests), `"title":"Waiting"`) {
+		t.Fatalf("stale interrupt cancelled the dialog: %s", requests)
+	}
+	h.send(t, "interrupt", `{"type":"interrupt"}`)
+	if r := h.response(t, "ask"); r.OK {
+		t.Fatalf("interrupt left the slash command running: %+v", r)
 	}
 }
 

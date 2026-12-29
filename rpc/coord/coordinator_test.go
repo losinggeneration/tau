@@ -737,9 +737,9 @@ func TestRestartAnnouncesReplacementToAttachedClients(t *testing.T) {
 		}
 	}
 
-	mustSend(t, restarter, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID, SessionID: inst.SessionID})
+	mustSend(t, restarter, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	shutdown := w.next(t)
-	if want := `{"args":{"expected_session_id":"` + inst.SessionID + `"},"type":"shutdown"}`; string(shutdown.Command) != want {
+	if want := `{"args":{"expected_session_id":"` + inst.SessionID + `","restart":true},"type":"shutdown"}`; string(shutdown.Command) != want {
 		t.Fatalf("restart shutdown = %s, want %s", shutdown.Command, want)
 	}
 	mustSend(t, w.link, Frame{Type: TypeResponse, ID: shutdown.ID, Result: json.RawMessage(`{"ok":true}`)})
@@ -770,6 +770,31 @@ func TestRestartAnnouncesReplacementToAttachedClients(t *testing.T) {
 	}
 	if f := request(t, plain, Frame{Type: TypeListInstances, ID: "list"}); f.ID != "list" {
 		t.Fatalf("plain client received %+v", f)
+	}
+}
+
+func TestStopInstanceInSession(t *testing.T) {
+	h := startCoordinator(t, nil, launchTimeout)
+	c, _ := h.client()
+	inst, w := h.start(c, "start")
+	inst.SessionID = uuid.NewString()
+	mustSend(t, w.link, Frame{Type: TypeRegister, ID: "bind", Instance: &inst})
+	if f := w.next(t); f.ID != "bind" || f.Error != nil {
+		t.Fatalf("bind session: %+v", f)
+	}
+
+	stale := request(t, c, Frame{Type: TypeStopInstance, ID: "stale", InstanceID: inst.ID, SessionID: uuid.NewString()})
+	wantMessage(t, stale, "stale", CodeConflict, "instance switched sessions; select it again")
+	wantNoCommand(t, w, inst)
+
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID, SessionID: inst.SessionID})
+	shutdown := w.next(t)
+	if want := `{"args":{"expected_session_id":"` + inst.SessionID + `"},"type":"shutdown"}`; string(shutdown.Command) != want {
+		t.Fatalf("guarded shutdown = %s, want %s", shutdown.Command, want)
+	}
+	mustSend(t, w.link, Frame{Type: TypeResponse, ID: shutdown.ID, Result: json.RawMessage(`{"ok":true}`)})
+	if f := readFrame(t, c); f.ID != "stop" || f.Error != nil {
+		t.Fatalf("stop reply: %+v", f)
 	}
 }
 
@@ -1922,7 +1947,7 @@ func TestClientWelcomeOperations(t *testing.T) {
 // peerOperations is a peer's welcome: head, then the instance operations.
 func peerOperations(head ...string) []string {
 	return append(head, TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeAttach, TypeDetach, TypeCommand,
-		TypeStopInstance, OperationSavedSessionLaunch)
+		TypeStopInstance, OperationSavedSessionLaunch, OperationStopInSession)
 }
 
 func noSessions(context.Context, string) ([]SessionSummary, error) {
@@ -2028,7 +2053,7 @@ func TestClientWelcomeWithoutOptInKeepsOldOperations(t *testing.T) {
 	if len(plain.Operations) > 16 {
 		t.Fatalf("welcome without the opt-in has %d operations: %q", len(plain.Operations), plain.Operations)
 	}
-	for _, op := range []string{OperationInstanceNodes, TypeListSessions} {
+	for _, op := range []string{OperationInstanceNodes, TypeListSessions, OperationStopInSession} {
 		if slices.Contains(plain.Operations, op) {
 			t.Fatalf("welcome without the opt-in offers %s: %q", op, plain.Operations)
 		}
@@ -2039,7 +2064,7 @@ func TestClientWelcomeWithoutOptInKeepsOldOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = link.Close() })
-	want := append(slices.Clone(plain.Operations), OperationInstanceNodes, OperationNodeStart, TypeListSessions, OperationNodeUnsafe)
+	want := append(slices.Clone(plain.Operations), OperationStopInSession, OperationInstanceNodes, OperationNodeStart, TypeListSessions, OperationNodeUnsafe)
 	if !slices.Equal(optedIn.Operations, want) {
 		t.Fatalf("welcome with the opt-in = %q, want %q", optedIn.Operations, want)
 	}
@@ -2179,7 +2204,7 @@ func TestPeerCannotControlUnsafeInstance(t *testing.T) {
 		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
 		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
 		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
-		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session},
+		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session, Restart: true},
 		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session},
 		// A retry of the unsafe launch would be answered with its worker.
 		{Type: TypeStartInstance, ID: "retry", RequestID: launchID, CWD: h.cwd, SessionID: uuid.NewString()},
@@ -2497,7 +2522,7 @@ func TestRestrictedPeerKeepsUnsafeRefused(t *testing.T) {
 		{Type: TypeAttach, ID: "attach", InstanceID: inst.ID},
 		{Type: TypeCommand, ID: "command", InstanceID: inst.ID, Command: json.RawMessage(`{"type":"prompt"}`)},
 		{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID},
-		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session},
+		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session, Restart: true},
 		{Type: TypeStartInstance, ID: "resume", RequestID: newLaunchID(), CWD: h.cwd, SessionID: session},
 	} {
 		wantMessage(t, p.request(f), f.ID, CodeUnauthorized, unsafeInstanceRefusal().Message)
@@ -2542,7 +2567,7 @@ func TestPeerStartsAndControlsUnsafeInstances(t *testing.T) {
 		t.Fatalf("peer command reply = %+v (error %v)", got, got.Error)
 	}
 
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session, Restart: true})
 	stop := nextCommand(t, w)
 	if target := shutdownTarget(t, stop); target != session {
 		t.Fatalf("restart stopped session %q, want %q", target, session)
@@ -2650,7 +2675,7 @@ func TestPeerSeesInstancesAsUnsafeOnANodeThatCantIsolate(t *testing.T) {
 		}
 	}
 
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: session, Restart: true})
 	stop := nextCommand(t, w)
 	if target := shutdownTarget(t, stop); target != session {
 		t.Fatalf("restart stopped session %q, want %q", target, session)
@@ -3004,7 +3029,7 @@ func TestPeerStopForRestartAsksTheCheck(t *testing.T) {
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
 
-	restart := Frame{Type: TypeStopInstance, ID: "refused", InstanceID: inst.ID, SessionID: inst.SessionID}
+	restart := Frame{Type: TypeStopInstance, ID: "refused", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true}
 	wantMessage(t, p.request(restart), "refused", CodeUnauthorized, "not a project synced here")
 	wantNoCommand(t, w, inst)
 	list := request(t, c, Frame{Type: TypeListInstances, ID: "list"})
@@ -3036,7 +3061,7 @@ func TestPeerStopForRestartWithoutACheck(t *testing.T) {
 	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances())
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
-	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}
+	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true}
 	wantMessage(t, dialPeer(t, h).request(restart), "restart", CodeUnauthorized, "this node doesn't start instances for other machines")
 	wantNoCommand(t, w, inst)
 }
@@ -3046,7 +3071,7 @@ func TestStopsThatNeverAskThePeerStartCheck(t *testing.T) {
 	h := startCoordinator(t, nil, launchTimeout, WithIsolatedInstances(), WithPeerStarts(sc.check))
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
-	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	stop := nextCommand(t, w)
 	if session := shutdownTarget(t, stop); session != inst.SessionID {
 		t.Fatalf("local restart expects session %q, want %q", session, inst.SessionID)
@@ -3087,7 +3112,7 @@ func TestPeerStopForRestartCheckRunsOffTheLock(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	select {
 	case <-entered:
 	case <-time.After(testTimeout):
@@ -3185,7 +3210,7 @@ func TestPeerStopForRestartEndsWhenThePeerLeaves(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	awaitSignal(t, entered, "check was never asked")
 
 	if err := p.link.Close(); err != nil {
@@ -3214,7 +3239,7 @@ func TestPeerStopForRestartAfterTheWorkerSwitchedSessions(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	awaitSignal(t, entered, "check was never asked")
 
 	switched := inst
@@ -3245,7 +3270,7 @@ func TestPeerStopForRestartIsAuthorizedAgainAfterTheCheck(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	awaitSignal(t, entered, "check was never asked")
 
 	// What the request was authorized against stops holding while the check
@@ -3278,7 +3303,7 @@ func TestShutdownDoesNotWaitForAStuckPeerStopCheck(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID})
+	p.send(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true})
 	awaitSignal(t, entered, "check was never asked")
 
 	cancel()
@@ -3321,7 +3346,7 @@ func TestPeerChecksRefusedWhileEveryDirectoryReadIsTaken(t *testing.T) {
 
 	p := dialPeer(t, h)
 	const full = "too many directory checks"
-	wantMessage(t, p.request(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}), "restart", CodeLimitExceeded, full)
+	wantMessage(t, p.request(Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true}), "restart", CodeLimitExceeded, full)
 	wantMessage(t, p.request(Frame{Type: TypeStartInstance, ID: "start", RequestID: newLaunchID(), CWD: h.cwd}), "start", CodeLimitExceeded, full)
 	noneWithin(t, launches, "launch")
 	wantNoCommand(t, w, inst)
@@ -3353,7 +3378,7 @@ func TestPeerStopForRestartRefusesADuplicateWhilePending(t *testing.T) {
 	c, _ := h.client()
 	inst, w := h.start(c, "start")
 	p := dialPeer(t, h)
-	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID}
+	restart := Frame{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true}
 	p.send(restart)
 	awaitSignal(t, entered, "check was never asked")
 

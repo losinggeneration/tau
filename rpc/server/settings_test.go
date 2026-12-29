@@ -166,7 +166,11 @@ func TestSettingsCommandsReportNotSupported(t *testing.T) {
 		{"get_forget_entries", `{}`},
 		{"forget", `{"entry_id":"e1"}`},
 	} {
-		wantErrorCode(t, runCommand(t, s, &out, tc.typ, tc.args), "not_supported")
+		reply := runCommand(t, s, &out, tc.typ, tc.args)
+		wantErrorCode(t, reply, "not_supported")
+		if !strings.HasPrefix(reply.Error.Message, "this session doesn't support ") {
+			t.Errorf("%s refusal = %q, want it to say what the session lacks", tc.typ, reply.Error.Message)
+		}
 	}
 }
 

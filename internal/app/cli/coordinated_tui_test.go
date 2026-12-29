@@ -690,8 +690,8 @@ func startRefusal(f coord.Frame, code string) coord.Frame {
 	return coord.Frame{Type: coord.TypeResponse, ID: f.ID, Error: &coord.Error{Code: code, Message: "refused by fake coordinator"}}
 }
 
-// serveRestartCoordinator answers one client connection with operations in
-// its welcome. It acknowledges stops, lists no instances, answers starts
+// serveRestartCoordinator answers one client connection with operations and
+// stop_in_session in its welcome. It acknowledges stops, lists no instances, answers starts
 // with startReply, reports every command as exiting 0 at once, and reports
 // every request on frames.
 func serveRestartCoordinator(t *testing.T, operations []string, startReply restartStartReply) (path string, frames <-chan coord.Frame) {
@@ -719,7 +719,7 @@ func serveRestartCoordinator(t *testing.T, operations []string, startReply resta
 		if err != nil {
 			return
 		}
-		welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, Generation: "gen", ClientID: hello.ClientID, Operations: operations}
+		welcome := coord.Frame{Type: coord.TypeWelcome, Version: coord.Version, Role: coord.RoleClient, Generation: "gen", ClientID: hello.ClientID, Operations: append(slices.Clone(operations), coord.OperationStopInSession)}
 		if link.Send(welcome) != nil {
 			return
 		}
@@ -769,6 +769,7 @@ func TestRestartTUIInstanceResumesOnTargetNode(t *testing.T) {
 	require.Equal(t, coord.TypeStopInstance, stop.Type)
 	require.Equal(t, "remote-a", stop.InstanceID)
 	require.Equal(t, "s-1", stop.SessionID)
+	require.True(t, stop.Restart)
 	require.Equal(t, coord.TypeListInstances, (<-frames).Type)
 	start := <-frames
 	require.Equal(t, coord.TypeStartInstance, start.Type)
@@ -890,7 +891,7 @@ func TestRestartTUIInstanceRefusesRemoteUnsafeBeforeStopping(t *testing.T) {
 
 	target := coord.Instance{ID: "remote-x", CWD: "/srv/build", SessionID: "s-1", Node: "n64", Unsafe: true}
 	_, stopped, err := restartTUIInstance(ctx, c, target)
-	require.ErrorContains(t, err, "outside the sandbox on n64")
+	require.ErrorContains(t, err, "outside the sandbox on other nodes")
 	require.False(t, stopped)
 
 	// The listing's round trip orders it after anything the refused restart sent.

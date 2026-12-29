@@ -452,6 +452,7 @@ func (m *peerManager) session(ctx context.Context, l *peerLink) (connectedAt tim
 		route.nodeStart = slices.Contains(welcome.Operations, OperationNodeStart)
 		route.nodeSessions = slices.Contains(welcome.Operations, OperationNodeSessions)
 		route.nodeUnsafe = slices.Contains(welcome.Operations, OperationNodeUnsafe)
+		route.stopInSession = slices.Contains(welcome.Operations, OperationStopInSession)
 		defer m.co.closeNodeRoute(route)
 	}
 

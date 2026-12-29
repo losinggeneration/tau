@@ -686,7 +686,7 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		}
 		ops = append(ops,
 			TypeListInstances, TypeWatchInstances, TypeUnwatchInstances, TypeAttach, TypeDetach, TypeCommand,
-			TypeStopInstance, OperationSavedSessionLaunch,
+			TypeStopInstance, OperationSavedSessionLaunch, OperationStopInSession,
 		)
 		if co.sessionList != nil {
 			ops = append(ops, TypeListSessions, OperationNodeSessions)
@@ -719,6 +719,7 @@ func (co *coordinator) welcomeOperations(c *client) []string {
 		ops = append(ops, TypeRunCommand)
 	}
 	if c.instanceNodes {
+		ops = append(ops, OperationStopInSession)
 		if co.peers != nil {
 			ops = append(ops, OperationInstanceNodes, OperationNodeStart)
 		}
@@ -1369,7 +1370,7 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 		}
 		co.forward(c, f, f.Command)
 	case TypeStopInstance:
-		if c.peer && f.SessionID != "" {
+		if c.peer && f.Restart {
 			co.stopForPeerRestart(c, f)
 			return
 		}
@@ -1380,27 +1381,31 @@ func (co *coordinator) handleClient(c *client, f Frame) {
 }
 
 // stopInstance routes c's stop_instance to its worker. A stop that carries
-// the session ID stops the worker for a restart. It requires co.mu.
+// the session ID stops the worker only while it runs that session, and with
+// restart, saves the session for the restart. It requires co.mu.
 func (co *coordinator) stopInstance(c *client, f Frame) {
 	cmd := shutdownCommand
 	w := co.workers[f.InstanceID]
-	var restart bool
 	if f.SessionID != "" && w != nil && w.link != nil {
 		if w.instance.SessionID != f.SessionID {
 			replyError(c, f, CodeConflict, "instance switched sessions; select it again")
 			return
 		}
+		// The worker checks the session again, as it switches sessions itself.
+		args := map[string]any{"expected_session_id": f.SessionID}
+		if f.Restart {
+			args["restart"] = true
+		}
 		var err error
-		cmd, err = json.Marshal(map[string]any{"type": "shutdown", "args": map[string]string{"expected_session_id": f.SessionID}})
+		cmd, err = json.Marshal(map[string]any{"type": "shutdown", "args": args})
 		if err != nil {
 			replyError(c, f, CodeInvalidFrame, "cannot encode shutdown target")
 			return
 		}
-		restart = true
 	}
 	if co.forward(c, f, cmd) {
 		w.restarting, w.restartRoute = false, ""
-		if restart {
+		if f.Restart {
 			w.trackRestart(c, f.ID)
 		} else if co.running != nil {
 			// A plain shutdown ends the worker even when its cleanup fails.
@@ -1568,7 +1573,7 @@ func (co *coordinator) startInstance(c *client, f Frame) {
 		}
 	}
 	if !filepath.IsAbs(f.CWD) {
-		replyError(c, f, CodeInvalidFrame, "absolute cwd required")
+		replyError(c, f, CodeInvalidFrame, "enter an absolute project directory")
 		return
 	}
 	if f.Node == "" && !c.peer && (f.NoSync || f.Trust != "") {

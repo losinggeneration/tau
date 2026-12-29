@@ -138,6 +138,9 @@ type instanceRoute struct {
 	// starts and controls instances and runs commands outside the sandbox
 	// for this coordinator.
 	nodeUnsafe bool
+	// stopInSession reports that the node's welcome listed stop_in_session:
+	// it reads restart on a stop_instance with session_id.
+	stopInSession bool
 	// done is closed when the route closes.
 	done chan struct{}
 	// watchID is the ID of the watch_instances request until it is answered.
@@ -820,6 +823,10 @@ func (co *coordinator) routeToNode(c *client, f Frame, ri *remoteInstance) {
 	case ri.instance.Unsafe && !r.nodeUnsafe:
 		replyError(c, f, CodeUnauthorized, fmt.Sprintf("instance runs outside the sandbox on %s; control it from that machine", ri.node))
 		return
+	case f.Type == TypeStopInstance && f.SessionID != "" && !r.stopInSession:
+		// Such a node would read any stop with a session as a restart.
+		replyError(c, f, CodeUnavailable, fmt.Sprintf("node %s runs an older Tau that can't stop an instance in a session; update it", ri.node))
+		return
 	}
 	switch f.Type {
 	case TypeAttach:
@@ -827,7 +834,7 @@ func (co *coordinator) routeToNode(c *client, f Frame, ri *remoteInstance) {
 	case TypeCommand:
 		co.relayToNode(c, f, r, Frame{Type: TypeCommand, InstanceID: id, RequestID: f.RequestID, Command: f.Command}, "command not delivered")
 	case TypeStopInstance:
-		co.relayToNode(c, f, r, Frame{Type: TypeStopInstance, InstanceID: id, SessionID: f.SessionID, RequestID: f.RequestID}, "command not delivered")
+		co.relayToNode(c, f, r, Frame{Type: TypeStopInstance, InstanceID: id, SessionID: f.SessionID, Restart: f.Restart, RequestID: f.RequestID}, "command not delivered")
 	}
 }
 

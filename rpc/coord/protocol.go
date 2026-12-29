@@ -133,6 +133,14 @@ const OperationNodeSessions = "node_sessions"
 // them. No hello carries it.
 const OperationNodeUnsafe = "unsafe_on_node"
 
+// OperationStopInSession advertises stop_instance with session_id as a
+// stop that only ends the instance while it runs that session, and refuses
+// with CodeConflict otherwise; restart makes it a restart. A coordinator
+// sends it to a client that opted into instance_nodes, and a node sends it
+// to a peer. A coordinator without it reads any stop_instance with
+// session_id as a restart and refuses restart.
+const OperationStopInSession = "stop_in_session"
+
 // LocalNodeName names, wherever a node name is accepted, the machine of the
 // coordinator that reads it. No configured node may use it.
 const LocalNodeName = "local"
@@ -413,6 +421,11 @@ type Frame struct {
 	// Pull reports the copy a start with session_node made, on every reply
 	// once the copy exists, also when the start then failed.
 	Pull *SessionPull `json:"pull,omitempty"`
+	// Restart has a stop_instance with session_id save that session for a
+	// restart, and keeps the instance listed until its replacement
+	// registers. Only on a stop_instance with session_id, to a coordinator
+	// that advertised stop_in_session.
+	Restart bool `json:"restart,omitempty"`
 	// Restricted marks a peer hello that arrived through a key limited to
 	// node links. The link sets it, whatever the origin sent; the node then
 	// keeps everything this link asks for inside the sandbox. Only on a hello
@@ -950,6 +963,9 @@ func (f *Frame) validate() error {
 	if f.AllNodes && (f.Type != TypeListSessions || f.Node != "") {
 		return fmt.Errorf("%w: all_nodes is only for list_sessions without node", ErrInvalidFrame)
 	}
+	if f.Restart && (f.Type != TypeStopInstance || f.SessionID == "") {
+		return fmt.Errorf("%w: restart only on a stop_instance with session_id", ErrInvalidFrame)
+	}
 	if f.SessionNode != "" && (!isStartType(f.Type) || f.SessionID == "") {
 		return fmt.Errorf("%w: session_node is only for start_instance with session_id", ErrInvalidFrame)
 	}
@@ -1072,15 +1088,19 @@ func (i *Instance) validate() error {
 	return nil
 }
 
+// ErrInvalidInstanceName reports an instance name NormalizeInstanceName
+// refuses. Its errors also match ErrInvalidFrame.
+var ErrInvalidInstanceName = fmt.Errorf("instance name must be one line of at most %d bytes", MaxInstanceNameBytes)
+
 // NormalizeInstanceName collapses whitespace and rejects names that can't be
 // displayed on one line or passed through a process environment.
 func NormalizeInstanceName(name string) (string, error) {
 	name = strings.Join(strings.Fields(name), " ")
 	if !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
-		return "", fmt.Errorf("%w: instance name contains invalid characters", ErrInvalidFrame)
+		return "", fmt.Errorf("%w: %w: it contains invalid characters", ErrInvalidFrame, ErrInvalidInstanceName)
 	}
 	if len(name) > MaxInstanceNameBytes {
-		return "", fmt.Errorf("%w: instance name exceeds %d bytes", ErrInvalidFrame, MaxInstanceNameBytes)
+		return "", fmt.Errorf("%w: %w", ErrInvalidFrame, ErrInvalidInstanceName)
 	}
 	return name, nil
 }

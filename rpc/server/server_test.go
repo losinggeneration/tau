@@ -582,6 +582,57 @@ func (s *forgetMockSession) Forget(entryID string) error {
 	return nil
 }
 
+func TestSessionCommandsGuardExpectedSession(t *testing.T) {
+	for _, tc := range []struct{ typ, fields string }{
+		{"interrupt", ""},
+		{"abort", ""},
+		{"compact", `,"custom_instructions":"keep notes"`},
+		{"new_session", ""},
+		{"resume_session", `,"id":"other"`},
+		{"set_session_name", `,"name":"Renamed"`},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			var out bytes.Buffer
+			rt := &mockRuntime{}
+			sess := newMockSession("s", "/")
+			s := &Server{writer: &out, runtime: rt, session: sess}
+			reply := runCommand(t, s, &out, tc.typ, `{"expected_session_id":"previous"`+tc.fields+`}`)
+			wantErrorCode(t, reply, "session_changed")
+			if !strings.Contains(reply.Error.Message, "switched sessions") {
+				t.Errorf("refusal = %q, want it to say the session switched", reply.Error.Message)
+			}
+			if rt.newCount != 0 || rt.resumeCount != 0 || sess.interrupts != 0 || s.session != sdk.Session(sess) {
+				t.Fatalf("stale %s acted: %d new, %d resumed, %d interrupts", tc.typ, rt.newCount, rt.resumeCount, sess.interrupts)
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	rt := &mockRuntime{}
+	sess := newMockSession("s", "/")
+	s := &Server{writer: &out, runtime: rt, session: sess}
+	wantResult(t, runCommand(t, s, &out, "interrupt", `{"expected_session_id":"s"}`), `{"ok":true}`)
+	wantResult(t, runCommand(t, s, &out, "interrupt", ``), `{"ok":true}`)
+	if sess.interrupts != 2 {
+		t.Fatalf("interrupts = %d, want 2", sess.interrupts)
+	}
+	wantResult(t, runCommand(t, s, &out, "new_session", `{"expected_session_id":"s"}`), `{"ok":true,"session_id":"test-session"}`)
+	if rt.newCount != 1 {
+		t.Fatalf("guarded new_session created %d sessions, want 1", rt.newCount)
+	}
+}
+
+func TestResumeSessionNeedsAnID(t *testing.T) {
+	var out bytes.Buffer
+	rt := &mockRuntime{}
+	s := &Server{writer: &out, runtime: rt, session: newMockSession("s", "/")}
+	wantErrorCode(t, runCommand(t, s, &out, "resume_session", `{"id":"  "}`), "invalid_args")
+	if rt.resumeCount != 0 || rt.newCount != 0 {
+		t.Fatalf("resume without an ID replaced the session: %d resumed, %d new", rt.resumeCount, rt.newCount)
+	}
+	wantErrorCode(t, runCommand(t, s, &out, "set_session_name", `{"name":" "}`), "invalid_args")
+}
+
 func TestForkGuardsExpectedSession(t *testing.T) {
 	var out bytes.Buffer
 	rt := &mockRuntime{}
@@ -1035,5 +1086,9 @@ func TestSteerNowSendsRightAwayOrAsAPrompt(t *testing.T) {
 	wantErrorCode(t, runCommand(t, s, &out, "send_queued_now", `{"expected_session_id":"s"}`), "invalid_args")
 
 	plain := &Server{writer: &out, session: newMockSession("s", "/")}
-	wantErrorCode(t, runCommand(t, plain, &out, "send_message", `{"text":"now","streaming_behavior":"steer_now"}`), "invalid_args")
+	reply := runCommand(t, plain, &out, "send_message", `{"text":"now","streaming_behavior":"steer_now"}`)
+	wantErrorCode(t, reply, "not_supported")
+	if reply.Error.Message != "This session can't send a message right away." {
+		t.Fatalf("send now refusal = %q", reply.Error.Message)
+	}
 }

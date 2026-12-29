@@ -965,6 +965,56 @@ func (c *CoordinatedClient) StartNamedSavedSession(ctx context.Context, cwd, ses
 	}
 }
 
+// CheckResume reports why ResumeInstance would refuse target through this
+// connection, without sending anything. Check it before stopping a worker to
+// restart it, so a worker that can't come back isn't stopped.
+func (c *CoordinatedClient) CheckResume(target coord.Instance) error {
+	switch {
+	case target.SessionID == "":
+		return errors.New("the instance has no saved session to resume")
+	case !slices.Contains(c.welcome.Operations, coord.OperationSavedSessionLaunch):
+		return errors.New("this daemon can't resume saved sessions; restart it on the current Tau build")
+	case target.Node != "":
+		_, err := c.nodeStartFrame(nodeResume(target, ""))
+		return err
+	case !filepath.IsAbs(target.CWD):
+		return errors.New("the instance has no absolute project directory to resume in")
+	case target.Unsafe && !slices.Contains(c.welcome.Operations, coord.TypeStartUnsafeInstance):
+		return errors.New("this daemon can't start instances without the sandbox")
+	}
+	return nil
+}
+
+// ResumeInstance starts target's saved session again where target ran: in
+// its directory, on its node, under its name, and outside the sandbox when
+// target ran there. A connected worker already running the session is
+// returned instead. A node's trust_required is answered with coord.TrustNo:
+// the session ran without the project's resources, and a resume never
+// grants trust.
+func (c *CoordinatedClient) ResumeInstance(ctx context.Context, target coord.Instance) (*coord.Instance, error) {
+	if err := c.CheckResume(target); err != nil {
+		return nil, err
+	}
+	if target.Node == "" {
+		var opts []StartOption
+		if target.Unsafe {
+			opts = append(opts, Unsafe())
+		}
+		return c.StartNamedSavedSession(ctx, target.CWD, target.SessionID, target.Name, opts...)
+	}
+	start := nodeResume(target, c.NewStartRequestID())
+	started, err := c.StartOnNode(ctx, start)
+	if e, ok := errors.AsType[*coord.Error](err); ok && e.Code == coord.CodeTrustRequired {
+		start.Trust = coord.TrustNo
+		started, err = c.StartOnNode(ctx, start)
+	}
+	return started.Instance, err
+}
+
+func nodeResume(target coord.Instance, requestID string) NodeStart {
+	return NodeStart{Node: target.Node, Directory: target.CWD, SessionID: target.SessionID, Name: target.Name, RequestID: requestID, Unsafe: target.Unsafe}
+}
+
 // retryAfterBusy waits before a saved session's start is sent again. Busy
 // guarantees that the refused request didn't start a worker. Any other
 // result, including an unknown outcome, reports false: a launch whose
@@ -1289,31 +1339,55 @@ func (c *CoordinatedClient) StopInstance(ctx context.Context, instanceID string)
 // StopInstanceWithRequestID is StopInstance under the caller's request ID,
 // which must be a random UUID; empty generates one.
 func (c *CoordinatedClient) StopInstanceWithRequestID(ctx context.Context, instanceID, requestID string) error {
-	return c.stopInstance(ctx, instanceID, "", requestID)
+	return c.stopInstance(ctx, coord.Frame{InstanceID: instanceID, RequestID: requestID})
+}
+
+// CanStopInSession reports whether the coordinator stops an instance only
+// while it runs a given session (it advertised stop_in_session).
+func (c *CoordinatedClient) CanStopInSession() bool {
+	return slices.Contains(c.welcome.Operations, coord.OperationStopInSession)
+}
+
+// StopInstanceInSession asks instanceID to shut down only while it runs
+// sessionID. Otherwise the coordinator refuses with coord.CodeConflict and
+// nothing stops.
+func (c *CoordinatedClient) StopInstanceInSession(ctx context.Context, instanceID, sessionID string) error {
+	switch {
+	case sessionID == "":
+		return errors.New("a stop in a session requires a session ID")
+	case !c.CanStopInSession():
+		return errors.New("this daemon can't stop an instance only in its session; restart it on the current Tau build")
+	}
+	return c.stopInstance(ctx, coord.Frame{InstanceID: instanceID, SessionID: sessionID})
 }
 
 // StopInstanceForRestart gracefully stops the worker after it saves sessionID,
-// so StartSavedSession can resume it. Restarts need the saved-session launch,
-// which the WebSocket bridge does not relay.
+// so StartSavedSession can resume it. It refuses with coord.CodeConflict and
+// stops nothing when the worker no longer runs sessionID. Restarts need the
+// saved-session launch, which the WebSocket bridge does not relay.
 func (c *CoordinatedClient) StopInstanceForRestart(ctx context.Context, instanceID, sessionID string) error {
-	if sessionID == "" {
+	switch {
+	case sessionID == "":
 		return errors.New("restart requires a session ID")
-	}
-	if !slices.Contains(c.welcome.Operations, coord.OperationSavedSessionLaunch) {
+	case !slices.Contains(c.welcome.Operations, coord.OperationSavedSessionLaunch):
 		return errors.New("this connection does not support session-preserving restart")
+	case !c.CanStopInSession():
+		return errors.New("this daemon can't restart instances; restart it on the current Tau build")
 	}
-	return c.stopInstance(ctx, instanceID, sessionID, "")
+	return c.stopInstance(ctx, coord.Frame{InstanceID: instanceID, SessionID: sessionID, Restart: true})
 }
 
-func (c *CoordinatedClient) stopInstance(ctx context.Context, instanceID, sessionID, requestID string) error {
-	if instanceID == "" {
+// stopInstance sends f as a stop_instance under f's request ID, or a fresh one.
+func (c *CoordinatedClient) stopInstance(ctx context.Context, f coord.Frame) error {
+	if f.InstanceID == "" {
 		return ErrTargetRequired
 	}
-	requestID, err := requestIDOrNew(requestID)
+	requestID, err := requestIDOrNew(f.RequestID)
 	if err != nil {
 		return err
 	}
-	reply, err := c.targeted(ctx, coord.Frame{Type: coord.TypeStopInstance, InstanceID: instanceID, SessionID: sessionID, RequestID: requestID})
+	f.Type, f.RequestID = coord.TypeStopInstance, requestID
+	reply, err := c.targeted(ctx, f)
 	if err != nil {
 		return err
 	}

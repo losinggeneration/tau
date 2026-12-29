@@ -1392,13 +1392,9 @@ func instanceStartOptions(cmd *cli.Command) []client.StartOption {
 }
 
 func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target coord.Instance) (*coord.Instance, bool, error) {
-	if target.Node != "" && target.Unsafe && !c.CanStartUnsafeOnNodes() {
-		return nil, false, fmt.Errorf("instance runs outside the sandbox on %s, and this daemon can't start it there again; restart the daemon on the current build", target.Node)
-	}
-	// Check that the daemon can resume sessions before shutting anything down.
-	if !slices.Contains(c.Welcome().Operations, coord.OperationSavedSessionLaunch) || target.SessionID == "" || !filepath.IsAbs(target.CWD) ||
-		target.Node != "" && !c.ShowsNodeInstances() {
-		return nil, false, errors.New("instance cannot be restarted through this coordinator")
+	// Check that the session can be resumed before shutting anything down.
+	if err := c.CheckResume(target); err != nil {
+		return nil, false, fmt.Errorf("instance cannot be restarted: %w", err)
 	}
 	if err := c.StopInstanceForRestart(ctx, target.ID, target.SessionID); err != nil {
 		return nil, false, fmt.Errorf("stop worker: %w", err)
@@ -1408,26 +1404,7 @@ func restartTUIInstance(ctx context.Context, c *client.CoordinatedClient, target
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	var instance *coord.Instance
-	var err error
-	if target.Node != "" {
-		start := client.NodeStart{Node: target.Node, Directory: target.CWD, SessionID: target.SessionID, Name: target.Name, RequestID: c.NewStartRequestID(), Unsafe: target.Unsafe}
-		var started client.NodeStarted
-		started, err = c.StartOnNode(startCtx, start)
-		if e, ok := errors.AsType[*coord.Error](err); ok && e.Code == coord.CodeTrustRequired {
-			// The instance ran without a trust decision on the node, so it
-			// resumes without the project's resources; a restart never grants trust.
-			start.Trust = coord.TrustNo
-			started, err = c.StartOnNode(startCtx, start)
-		}
-		instance = started.Instance
-	} else {
-		var opts []client.StartOption
-		if target.Unsafe {
-			opts = append(opts, client.Unsafe())
-		}
-		instance, err = c.StartNamedSavedSession(startCtx, target.CWD, target.SessionID, target.Name, opts...)
-	}
+	instance, err := c.ResumeInstance(startCtx, target)
 	if err != nil {
 		return nil, true, fmt.Errorf("worker stopped but could not resume session %s: %w", target.SessionID, err)
 	}

@@ -1327,6 +1327,47 @@ func TestSavedSessionOperationsRequireAdvertisedSupport(t *testing.T) {
 	}
 }
 
+func TestStopInstanceInSession(t *testing.T) {
+	c, srv, _ := fakeCoordinator(t, 16)
+	ctx := testContext(t)
+	c.welcome.Operations = []string{coord.OperationSavedSessionLaunch}
+	if c.CanStopInSession() {
+		t.Fatal("CanStopInSession without stop_in_session")
+	}
+	if err := c.StopInstanceInSession(ctx, "inst", "s"); err == nil || !strings.Contains(err.Error(), "can't stop an instance only in its session") {
+		t.Fatalf("unadvertised stop in session: %v", err)
+	}
+	if err := c.StopInstanceForRestart(ctx, "inst", "s"); err == nil || !strings.Contains(err.Error(), "can't restart instances") {
+		t.Fatalf("unadvertised restart: %v", err)
+	}
+
+	c.welcome.Operations = append(c.welcome.Operations, coord.OperationStopInSession)
+	if err := c.StopInstanceInSession(ctx, "inst", ""); err == nil {
+		t.Fatal("stop in session without a session ID was sent")
+	}
+	for _, tc := range []struct {
+		name    string
+		stop    func() error
+		restart bool
+	}{
+		{"guarded stop", func() error { return c.StopInstanceInSession(ctx, "inst", "s") }, false},
+		{"restart", func() error { return c.StopInstanceForRestart(ctx, "inst", "s") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- tc.stop() }()
+			f := readFrame(t, srv)
+			if f.Type != coord.TypeStopInstance || f.InstanceID != "inst" || f.SessionID != "s" || f.Restart != tc.restart {
+				t.Fatalf("stop frame = %+v, want restart %v", f, tc.restart)
+			}
+			sendFrames(t, srv, coord.Frame{Type: coord.TypeResponse, ID: f.ID, Error: &coord.Error{Code: coord.CodeConflict, Message: "instance switched sessions; select it again"}})
+			if err, ok := errors.AsType[*coord.Error](<-done); !ok || err.Code != coord.CodeConflict {
+				t.Fatalf("stop in another session: got %v, want conflict", err)
+			}
+		})
+	}
+}
+
 func TestListNodes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "coord", "c.sock")
 	receipts := filepath.Join(t.TempDir(), "receipts")
@@ -2728,5 +2769,47 @@ func TestEventCursorResyncsAfterNodeLinkLost(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("node_link_lost event was not delivered")
+	}
+}
+
+func TestCheckResume(t *testing.T) {
+	local := coord.Instance{ID: "w", CWD: "/work/repo", SessionID: "s"}
+	onNode := local
+	onNode.Node = "pi"
+	unsafeLocal := local
+	unsafeLocal.Unsafe = true
+	unsafeNode := onNode
+	unsafeNode.Unsafe = true
+	noSession := local
+	noSession.SessionID = ""
+	relative := local
+	relative.CWD = "repo"
+	launch := []string{coord.OperationSavedSessionLaunch, coord.TypeStartUnsafeInstance}
+	nodes := append(slices.Clone(launch), coord.OperationInstanceNodes)
+	for _, tc := range []struct {
+		name   string
+		ops    []string
+		target coord.Instance
+		want   string
+	}{
+		{"local", launch, local, ""},
+		{"unsafe local", launch, unsafeLocal, ""},
+		{"on a node", nodes, onNode, ""},
+		{"unsafe on a node", append(slices.Clone(nodes), coord.OperationNodeUnsafe), unsafeNode, ""},
+		{"no saved session", launch, noSession, "no saved session"},
+		{"daemon can't launch saved sessions", []string{coord.TypeStartUnsafeInstance}, local, "can't resume saved sessions"},
+		{"relative directory", launch, relative, "absolute project directory"},
+		{"daemon can't start unsafe", []string{coord.OperationSavedSessionLaunch}, unsafeLocal, "without the sandbox"},
+		{"daemon can't show nodes", launch, onNode, "instances on other nodes"},
+		// Starting unsafe here doesn't mean the daemon relays it to a node.
+		{"daemon can't start unsafe on nodes", nodes, unsafeNode, "outside the sandbox on other nodes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &CoordinatedClient{welcome: coord.Frame{Operations: tc.ops}}
+			err := c.CheckResume(tc.target)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("CheckResume = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

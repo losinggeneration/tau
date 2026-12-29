@@ -269,7 +269,27 @@ func (s *Server) handleEditContext(ctx context.Context, cmd *Command) error {
 	return s.sendResult(cmd.ID, map[string]any{"ok": true})
 }
 
-var errSessionChanged = errors.New("session changed; draft kept")
+var errSessionChanged = errors.New("the instance switched sessions; nothing was changed")
+
+// sessionGuardArgs are the arguments of a command whose only target check is
+// the session it expects.
+type sessionGuardArgs struct {
+	Session string `json:"expected_session_id,omitempty"`
+}
+
+// guardSession refuses with errSessionChanged unless expected is the active
+// session. An empty expected skips the check.
+func (s *Server) guardSession(expected string) error {
+	if expected == "" {
+		return nil
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.session == nil || s.session.ID() != expected {
+		return errSessionChanged
+	}
+	return nil
+}
 
 // draftSession checks the target during dispatch, after earlier session
 // switches have run. Only the ordinary dispatcher changes the active session.
@@ -336,7 +356,7 @@ func (s *Server) handleSendMessage(ctx context.Context, cmd *Command) error {
 		behavior = "steer"
 		now, ok := sess.(sdk.SteerNower)
 		if !ok {
-			return s.sendError(cmd.ID, "invalid_args", "This session can't send a message right away.")
+			return s.sendError(cmd.ID, "not_supported", "This session can't send a message right away.")
 		}
 		if !strings.HasPrefix(strings.TrimSpace(text), "/") {
 			delivered, err := now.SteerNow(msg)
@@ -445,6 +465,13 @@ func (s *Server) streamPrompt(id string, sess sdk.Session, events <-chan sdk.Eve
 
 // handleInterrupt cancels the in-flight assistant response.
 func (s *Server) handleInterrupt(ctx context.Context, cmd *Command) error {
+	var args sessionGuardArgs
+	if err := unmarshalArgs(cmd.Args, &args); err != nil {
+		return s.sendError(cmd.ID, "invalid_args", fmt.Sprintf("read interrupt arguments: %v", err))
+	}
+	if err := s.guardSession(args.Session); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
 	s.sessionMu.Lock()
 	current := s.session
 	s.sessionMu.Unlock()
@@ -913,9 +940,16 @@ func (s *Server) handleUnpinSession(ctx context.Context, cmd *Command) error {
 // handleResumeSession switches to an existing session.
 func (s *Server) handleResumeSession(ctx context.Context, cmd *Command) error {
 	var args struct {
-		ID string `json:"id"`
+		ID      string `json:"id"`
+		Session string `json:"expected_session_id,omitempty"`
 	}
 	if err := json.Unmarshal(cmd.Args, &args); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
+	if strings.TrimSpace(args.ID) == "" {
+		return s.sendError(cmd.ID, "invalid_args", "Choose a session to resume.")
+	}
+	if err := s.guardSession(args.Session); err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
 	if s.projectCWD != "" {
@@ -949,9 +983,13 @@ func (s *Server) handleResumeSession(ctx context.Context, cmd *Command) error {
 // handleNewSession starts a fresh session.
 func (s *Server) handleNewSession(ctx context.Context, cmd *Command) error {
 	var args struct {
-		CWD string `json:"cwd,omitempty"`
+		CWD     string `json:"cwd,omitempty"`
+		Session string `json:"expected_session_id,omitempty"`
 	}
 	_ = json.Unmarshal(cmd.Args, &args)
+	if err := s.guardSession(args.Session); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
+	}
 
 	if err := s.replaceSession(ctx, sdk.SessionOptions{
 		CWD:           args.CWD,
@@ -972,11 +1010,15 @@ func (s *Server) handleCompact(ctx context.Context, cmd *Command) error {
 	var args struct {
 		CustomInstructions      string `json:"customInstructions,omitempty"`
 		CustomInstructionsSnake string `json:"custom_instructions,omitempty"`
+		Session                 string `json:"expected_session_id,omitempty"`
 	}
 	if len(cmd.Args) > 0 {
 		if err := json.Unmarshal(cmd.Args, &args); err != nil {
 			return s.sendErrorResult(cmd.ID, err)
 		}
+	}
+	if err := s.guardSession(args.Session); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
 	}
 	instructions := strings.TrimSpace(args.CustomInstructions)
 	if instructions == "" {
@@ -1299,6 +1341,9 @@ func (s *Server) sendErrorResult(id string, err error) error {
 	}
 	if errors.Is(err, errNotSupported) {
 		return s.sendError(id, "not_supported", err.Error())
+	}
+	if errors.Is(err, session.ErrOtherProject) {
+		return s.sendError(id, "other_project", err.Error())
 	}
 	return s.sendError(id, "error", err.Error())
 }
@@ -2353,13 +2398,17 @@ func (s *Server) handleSuggestNextPrompt(ctx context.Context, cmd *Command) erro
 // directly so the name persists across resume.
 func (s *Server) handleSetSessionName(ctx context.Context, cmd *Command) error {
 	var args struct {
-		Name string `json:"name"`
+		Name    string `json:"name"`
+		Session string `json:"expected_session_id,omitempty"`
 	}
 	if err := json.Unmarshal(cmd.Args, &args); err != nil {
 		return s.sendErrorResult(cmd.ID, err)
 	}
-	if args.Name == "" {
-		return s.sendErrorResult(cmd.ID, fmt.Errorf("name must not be empty"))
+	if strings.TrimSpace(args.Name) == "" {
+		return s.sendError(cmd.ID, "invalid_args", "Enter a name for this session.")
+	}
+	if err := s.guardSession(args.Session); err != nil {
+		return s.sendErrorResult(cmd.ID, err)
 	}
 
 	s.sessionMu.Lock()

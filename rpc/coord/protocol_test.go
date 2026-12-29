@@ -226,6 +226,27 @@ func TestUnsafeOnNodeFieldRules(t *testing.T) {
 	}
 }
 
+func TestRestartFieldRules(t *testing.T) {
+	for name, line := range map[string]string{
+		"restart without a session": `{"type":"stop_instance","id":"1","instance_id":"i","restart":true}`,
+		"restart on a start":        `{"type":"start_instance","id":"1","cwd":"/w","session_id":"s","restart":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeFrame([]byte(line)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("decodeFrame(%s) error = %v, want ErrInvalidFrame", line, err)
+			}
+		})
+	}
+	line := `{"type":"stop_instance","id":"1","instance_id":"i","session_id":"s","restart":true}`
+	got, err := decodeFrame([]byte(line))
+	if err != nil {
+		t.Fatalf("decodeFrame(%s): %v", line, err)
+	}
+	if want := (Frame{Type: TypeStopInstance, ID: "1", InstanceID: "i", SessionID: "s", Restart: true}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
 func TestBoundSessionsClipsNodes(t *testing.T) {
 	long := strings.Repeat("n", 2*maxIDBytes)
 	got := BoundSessions([]SessionSummary{{ID: "s", Node: long, ParentNode: long}})
@@ -666,5 +687,17 @@ func TestErrorMatchesWithErrorsAs(t *testing.T) {
 	}
 	if err.Error() != "unauthorized: nope" {
 		t.Fatalf("Error() = %q", err.Error())
+	}
+}
+
+func TestNormalizeInstanceNameRefusals(t *testing.T) {
+	for _, name := range []string{"bad\x1bname", strings.Repeat("x", MaxInstanceNameBytes+1)} {
+		_, err := NormalizeInstanceName(name)
+		if !errors.Is(err, ErrInvalidInstanceName) || !errors.Is(err, ErrInvalidFrame) {
+			t.Errorf("NormalizeInstanceName(%.20q) = %v, want ErrInvalidInstanceName and ErrInvalidFrame", name, err)
+		}
+	}
+	if got, err := NormalizeInstanceName("  API   work "); err != nil || got != "API work" {
+		t.Errorf("NormalizeInstanceName = %q, %v", got, err)
 	}
 }

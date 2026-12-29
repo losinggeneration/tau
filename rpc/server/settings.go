@@ -21,6 +21,14 @@ import (
 // carry the not_supported code.
 var errNotSupported = errors.New("not supported")
 
+// unsupportedError is errNotSupported naming what the session lacks, in
+// words a client can show as they are.
+type unsupportedError string
+
+func (e unsupportedError) Error() string { return "this session doesn't support " + string(e) }
+
+func (unsupportedError) Is(target error) bool { return target == errNotSupported }
+
 // sessionAs returns the target session (see draftSession) as T.
 func sessionAs[T any](ctx context.Context, s *Server, expected, what string) (sdk.Session, T, error) {
 	var zero T
@@ -30,7 +38,7 @@ func sessionAs[T any](ctx context.Context, s *Server, expected, what string) (sd
 	}
 	capable, ok := sess.(T)
 	if !ok {
-		return nil, zero, fmt.Errorf("%w: this session doesn't support %s", errNotSupported, what)
+		return nil, zero, unsupportedError(what)
 	}
 	return sess, capable, nil
 }

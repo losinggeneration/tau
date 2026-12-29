@@ -582,6 +582,11 @@ func TestNodeInstanceCommandsCrossUnchanged(t *testing.T) {
 		t.Fatalf("worker error = %v, want %v", got.Error, refusal)
 	}
 
+	// The node checks the session of a guarded stop, so it must cross.
+	stale := request(t, c, Frame{Type: TypeStopInstance, ID: "stale", InstanceID: remote.ID, SessionID: uuid.NewString()})
+	wantMessage(t, stale, "stale", CodeConflict, "instance switched sessions; select it again")
+	wantNoCommand(t, w, remote)
+
 	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: remote.ID})
 	stop := nextCommand(t, w)
 	if stop.Type != TypeCommand || string(stop.Command) != `{"type":"shutdown"}` {
@@ -590,6 +595,25 @@ func TestNodeInstanceCommandsCrossUnchanged(t *testing.T) {
 	mustSend(t, w.link, Frame{Type: TypeResponse, ID: stop.ID, Result: json.RawMessage(`{"ok":true}`)})
 	if got := readFrame(t, c); got.ID != "stop" || got.Error != nil || string(got.Result) != `{"ok":true}` {
 		t.Fatalf("stop reply = %+v (error %v)", got, got.Error)
+	}
+}
+
+func TestOlderNodeRefusesAStopInSession(t *testing.T) {
+	r, _, s, inst := scriptedInstance(t)
+	c := r.client(OperationInstanceNodes)
+	for _, f := range []Frame{
+		{Type: TypeStopInstance, ID: "guarded", InstanceID: inst.ID, SessionID: inst.SessionID},
+		{Type: TypeStopInstance, ID: "restart", InstanceID: inst.ID, SessionID: inst.SessionID, Restart: true},
+	} {
+		wantMessage(t, request(t, c, f), f.ID, CodeUnavailable, "node n64 runs an older Tau that can't stop an instance in a session; update it")
+	}
+	if n := r.count(TypeStopInstance); n != 0 {
+		t.Fatalf("origin sent the node %d stop frames", n)
+	}
+
+	mustSend(t, c, Frame{Type: TypeStopInstance, ID: "stop", InstanceID: inst.ID})
+	if stop := s.expect(t, TypeStopInstance); stop.SessionID != "" || stop.Restart {
+		t.Fatalf("plain stop relayed as %+v", stop)
 	}
 }
 
