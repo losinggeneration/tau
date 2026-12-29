@@ -843,6 +843,19 @@ func TestListDaemonSessionsKeepsCollidingProjectsApart(t *testing.T) {
 	w, err := session.CreateSessionFile(storage.DirForCWD(project), relative)
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
+	unclean := session.NewHeader(project+string(filepath.Separator), nil, nil, "unclean")
+	w, err = session.CreateSessionFile(storage.DirForCWD(project), unclean)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	// A session recording a symlink to the project would be filed under the
+	// link's own name, so one filed under the project's name belongs to
+	// another project.
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(project, link))
+	linked := session.NewHeader(link, nil, nil, "linked")
+	w, err = session.CreateSessionFile(storage.DirForCWD(project), linked)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
 
 	names := func(cwd string) map[string]string {
 		t.Helper()
@@ -858,7 +871,8 @@ func TestListDaemonSessionsKeepsCollidingProjectsApart(t *testing.T) {
 		local.ID:    "local",
 		copied.ID:   "copied",
 		relative.ID: "relative",
-	}, names(project), "the colliding project's session in the default store is listed")
+		unclean.ID:  "unclean",
+	}, names(project), "the colliding project's or the symlinked directory's session in the default store is listed")
 	require.Equal(t, map[string]string{
 		other.ID:    "colliding",
 		relative.ID: "relative",

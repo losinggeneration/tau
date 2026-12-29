@@ -353,6 +353,45 @@ func TestDaemonSessionCopyFromDefaultStore(t *testing.T) {
 	require.NoError(t, <-served)
 }
 
+func TestDaemonSessionSourceIgnoresLongerIDs(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TAU_SESSION_DIR", "")
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(project, ".tau"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".tau", "settings.json"), []byte(`{"sessionDir":"project-sessions"}`), 0o600))
+	require.NoError(t, ai.ProjectTrustStore{Path: filepath.Join(cfg, "trust.json")}.Set(t.Context(), project, new(true)))
+	projectStore, err := sessionpkg.NewStorageAt(filepath.Join(project, "project-sessions"))
+	require.NoError(t, err)
+	defaultStore, err := sessionpkg.NewStorageAt(filepath.Join(cfg, "sessions"))
+	require.NoError(t, err)
+	create := func(storage *sessionpkg.Storage, id string) {
+		t.Helper()
+		h := sessionpkg.NewHeader(project, nil, nil, "copied")
+		h.ID = id
+		w, err := storage.Create(h)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+	}
+	id := sessionpkg.NewID()
+	create(projectStore, id+"a")
+	create(projectStore, id+"b")
+	create(defaultStore, id)
+
+	got, err := daemonSessionSource(cfg)(t.Context(), project, id)
+	require.NoError(t, err)
+	assert.Equal(t, defaultStore.Dir(), got.Dir(), "sessions whose IDs only start with the ID kept the copy in the project's store")
+
+	got, err = daemonSessionSource(cfg)(t.Context(), project, id+"a")
+	require.NoError(t, err)
+	assert.Equal(t, projectStore.Dir(), got.Dir())
+
+	got, err = daemonSessionSource(cfg)(t.Context(), project, sessionpkg.NewID())
+	require.NoError(t, err)
+	assert.Equal(t, projectStore.Dir(), got.Dir(), "a session neither store holds isn't left for the project's store to refuse")
+}
+
 func TestDaemonSessionCopyPassesOtherFailures(t *testing.T) {
 	nodes := newSessionNodes(t, nil)
 	local := newCopyStorage(t)

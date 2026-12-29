@@ -469,9 +469,9 @@ func defaultStoreSession(ctx context.Context, cfgDir, cwd, id, dir string, notFo
 	if err != nil {
 		return nil, err
 	}
-	header, err := storage.ProjectHeader(id, cwd)
+	err = storage.ProjectSession(ctx, id, cwd)
 	switch {
-	case errors.Is(err, sessionpkg.ErrSessionNotFound), err == nil && header.ID != id:
+	case errors.Is(err, sessionpkg.ErrSessionNotFound):
 		return nil, notFound
 	case errors.Is(err, sessionpkg.ErrOtherProject):
 		return nil, errOtherProjectSession
@@ -647,19 +647,13 @@ func listStoreSessions(dir, cwd string) ([]sessionpkg.SessionSummary, error) {
 
 // savedForProject reports whether a session that records the directory
 // recorded and is filed under the store directory of project belongs to
-// project, as Storage.ProjectHeader decides it: recorded resolves to
-// project, or it is an older relative directory, whose project is the one
-// it is filed under.
+// project, as Storage.ProjectSession decides it: recorded is project as
+// text, or it is an older relative directory, whose project is the one it
+// is filed under. A store directory's name comes from the project path's
+// text, so another absolute path, even a symlink to project, is a
+// different project whose name collided.
 func savedForProject(recorded, project string) bool {
-	if recorded == project || !filepath.IsAbs(recorded) {
-		return true
-	}
-	resolved, err := filepath.EvalSymlinks(recorded)
-	if err != nil {
-		slog.Debug("list sessions: skip a session whose directory can't be resolved", "cwd", recorded, "error", err)
-		return false
-	}
-	return resolved == project
+	return !filepath.IsAbs(recorded) || filepath.Clean(recorded) == project
 }
 
 var errOtherProjectSession = errors.New("saved session does not belong to the requested project")

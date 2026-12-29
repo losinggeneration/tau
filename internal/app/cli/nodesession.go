@@ -72,17 +72,15 @@ func daemonSessionSource(cfgDir string) func(ctx context.Context, cwd, id string
 		}
 		// Another project's session, or one that can't be read, is left for
 		// the export to refuse.
-		header, err := storage.ProjectHeader(id, cwd)
-		missing := errors.Is(err, sessionpkg.ErrSessionNotFound) || (err == nil && header.ID != id)
-		if !missing {
+		if err := storage.ProjectSession(ctx, id, cwd); !errors.Is(err, sessionpkg.ErrSessionNotFound) {
 			return storage, nil
 		}
 		fallback, err := defaultStoreSession(ctx, cfgDir, cwd, id, dir, fmt.Errorf("session %q %w", id, sessionpkg.ErrSessionNotFound))
-		switch {
-		case errors.Is(err, sessionpkg.ErrSessionNotFound), errors.Is(err, errOtherProjectSession):
+		if err != nil {
+			if !errors.Is(err, sessionpkg.ErrSessionNotFound) && !errors.Is(err, errOtherProjectSession) {
+				slog.Debug("copy session: keep the project's store", "session", id, "error", err)
+			}
 			return storage, nil
-		case err != nil:
-			return nil, err
 		}
 		return fallback, nil
 	}
