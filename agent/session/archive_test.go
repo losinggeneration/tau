@@ -460,6 +460,94 @@ func TestImportArchiveRemovesStaleStaging(t *testing.T) {
 	require.NoError(t, err, "a fresh staging directory was removed")
 }
 
+func TestImportArchiveSurvivesStaleStagingItCannotRemove(t *testing.T) {
+	archive := exportArchivedSession(t)
+	storage := newArchiveStorage(t)
+	stale := filepath.Join(storage.Dir(), incomingDirPrefix+"x")
+	locked := filepath.Join(stale, archiveDataDir)
+	require.NoError(t, os.MkdirAll(locked, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(locked, "x"), []byte("x"), 0o600))
+	require.NoError(t, os.Chmod(locked, 0o500))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(locked, 0o700)) })
+	old := time.Now().Add(-staleStagingAge - time.Hour)
+	require.NoError(t, os.Chtimes(stale, old, old))
+
+	for i := range 2 {
+		imported, err := storage.ImportArchive(t.Context(), "/work/app", "build", bytes.NewReader(archive))
+		require.NoError(t, err, "import %d", i)
+		_, err = storage.Open(imported.ID)
+		require.NoError(t, err, "import %d", i)
+	}
+}
+
+func TestAddArchiveFileSkipsASymlink(t *testing.T) {
+	storage := newArchiveStorage(t)
+	header, sessionPath := writeArchivedSession(t, storage, "/work/app")
+	subDir := filepath.Join(filepath.Dir(sessionPath), header.ID+subagentsDirSuffix)
+	link := filepath.Join(subDir, "evil.jsonl")
+	target, err := filepath.Rel(subDir, sessionPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(target, link))
+	name, err := filepath.Rel(storage.Dir(), link)
+	require.NoError(t, err)
+	root, err := os.OpenRoot(storage.Dir())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, root.Close()) })
+
+	// As if the walk had listed a regular file that became a symlink.
+	var archive bytes.Buffer
+	n, err := addArchiveFile(t.Context(), tar.NewWriter(&archive), root, filepath.ToSlash(name), "subagents/evil.jsonl")
+	require.NoError(t, err)
+	assert.Zero(t, n, "a symlink was followed")
+	assert.Zero(t, archive.Len(), "a symlink was archived")
+}
+
+func TestImportArchiveWithoutHardLinks(t *testing.T) {
+	noLinks := func(name string) error {
+		return &os.LinkError{Op: "link", Old: "staged", New: name, Err: syscall.EPERM}
+	}
+	for _, tc := range []struct {
+		name  string
+		taken bool
+	}{
+		{name: "name free"},
+		{name: "name taken after the lookup", taken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := exportArchivedSession(t)
+			dst := newArchiveStorage(t)
+			saved := linkFile
+			t.Cleanup(func() { linkFile = saved })
+			var planted string
+			linkFile = func(_ *os.Root, _, newname string) error {
+				if tc.taken && planted == "" {
+					planted = filepath.Join(dst.Dir(), newname)
+					if err := os.WriteFile(planted, []byte("someone else's\n"), 0o600); err != nil {
+						return err
+					}
+				}
+				return noLinks(newname)
+			}
+
+			imported, err := dst.ImportArchive(t.Context(), "/home/u/app", "build", bytes.NewReader(archive))
+			require.NoError(t, err)
+			r, err := dst.Open(imported.ID)
+			require.NoError(t, err)
+			assert.Equal(t, 2, r.MessageCount())
+			dstPath, err := dst.findExactID(t.Context(), imported.ID)
+			require.NoError(t, err)
+			assert.Equal(t, dst.DirForCWD("/home/u/app"), filepath.Dir(dstPath))
+			assertNoStaging(t, dst)
+			if tc.taken {
+				assert.NotEqual(t, planted, dstPath, "the import took a name another file had")
+				data, err := os.ReadFile(planted)
+				require.NoError(t, err)
+				assert.Equal(t, "someone else's\n", string(data), "the import replaced an existing file")
+			}
+		})
+	}
+}
+
 func TestImportedFilesNeverHideASession(t *testing.T) {
 	storage := newArchiveStorage(t)
 	existing := NewHeader("/elsewhere", nil, nil, "existing")

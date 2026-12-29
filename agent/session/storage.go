@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1106,23 +1108,43 @@ func (s *Storage) writeIndex(path string, summaries []SessionSummary) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// invalidateIndex removes index cache files so the next List() does a full scan.
+// invalidateIndex removes index cache files so the next List() does a full
+// scan. It walks and removes through the storage directory, never through a
+// path that leads out of it. A cache file it can't remove is only logged:
+// a stale index is rescanned when its directory changes anyway.
 func (s *Storage) invalidateIndex() {
-	_ = filepath.WalkDir(s.baseDir, func(path string, d os.DirEntry, err error) error {
+	root, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		slog.Debug("session index: open the session storage", "error", err)
+		return
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			slog.Debug("session index: close the session storage", "error", err)
+		}
+	}()
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			slog.Debug("session index: read the session storage", "path", p, "error", err)
 			return nil
 		}
 		if d.IsDir() {
-			if filepath.Base(path) == trashDirName {
-				return filepath.SkipDir
+			if d.Name() == trashDirName {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if filepath.Base(path) == indexFileName {
-			_ = os.Remove(path)
+		if d.Name() != indexFileName {
+			return nil
+		}
+		if err := root.Remove(filepath.FromSlash(p)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Debug("session index: remove an index", "path", p, "error", err)
 		}
 		return nil
 	})
+	if err != nil {
+		slog.Debug("session index: walk the session storage", "error", err)
+	}
 }
 
 func (s *Storage) isIndexStaleDir(indexFile, dir string, recursive bool) bool {

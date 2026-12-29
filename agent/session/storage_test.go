@@ -14,6 +14,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInvalidateIndexStaysInTheStorage(t *testing.T) {
+	storage, err := NewStorageAt(t.TempDir())
+	require.NoError(t, err)
+	outside := t.TempDir()
+	outsideIndex := filepath.Join(outside, indexFileName)
+	require.NoError(t, os.WriteFile(outsideIndex, []byte("[]"), 0o600))
+	insideIndex := filepath.Join(storage.Dir(), "--work-app--", indexFileName)
+	require.NoError(t, os.MkdirAll(filepath.Dir(insideIndex), 0o700))
+	require.NoError(t, os.WriteFile(insideIndex, []byte("[]"), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(storage.Dir(), "linked")))
+
+	storage.invalidateIndex()
+	_, err = os.Lstat(insideIndex)
+	require.ErrorIs(t, err, os.ErrNotExist, "an index in the storage was kept")
+	_, err = os.Lstat(outsideIndex)
+	require.NoError(t, err, "an index outside the storage was removed through a symlink")
+}
+
 func TestForkAtEntryRetainsLegacyCompaction(t *testing.T) {
 	storage, err := NewStorageAt(t.TempDir())
 	if err != nil {

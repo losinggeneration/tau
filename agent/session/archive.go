@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,6 +52,16 @@ var (
 // afterPlaced runs after each part of an imported session is in place.
 // Tests replace it to make placement fail there.
 var afterPlaced = func(string) error { return nil }
+
+// linkFile hard links oldname to newname in root. Tests replace it to act
+// as a filesystem without hard links.
+var linkFile = func(root *os.Root, oldname, newname string) error {
+	return root.Link(oldname, newname)
+}
+
+// errNotRegular reports a file the archive leaves out because it isn't a
+// regular file once open, or isn't the file the name leads to.
+var errNotRegular = errors.New("not a regular file")
 
 // Imported is a session ImportArchive stored.
 type Imported struct {
@@ -139,6 +150,9 @@ func checkArchiveCWD(cwd string) error {
 // belongs to cwd is read from the same open file that is copied.
 func (s *Storage) addArchiveSession(ctx context.Context, tw *tar.Writer, root *os.Root, name, id, cwd string) (n int64, err error) {
 	f, info, err := openArchiveFile(ctx, root, name)
+	if errors.Is(err, errNotRegular) {
+		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -147,9 +161,6 @@ func (s *Storage) addArchiveSession(ctx context.Context, tw *tar.Writer, root *o
 			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
 		}
 	}()
-	if !info.Mode().IsRegular() {
-		return 0, fmt.Errorf("session %q %w", id, ErrSessionNotFound)
-	}
 	size, err := completeLinesSize(f, info.Size())
 	if err != nil {
 		return 0, fmt.Errorf("read %s: %w", name, err)
@@ -202,11 +213,14 @@ func addArchiveTree(ctx context.Context, tw *tar.Writer, root *os.Root, dir, pre
 }
 
 // addArchiveFile adds the file at name, a slash-separated path under root,
-// as entry. One that isn't a regular file once open is left out. The size
-// is fixed when the file is opened, cut back to the last complete line for
-// a JSONL file.
+// as entry. One openArchiveFile refuses as not regular is left out. The
+// size is fixed when the file is opened, cut back to the last complete line
+// for a JSONL file.
 func addArchiveFile(ctx context.Context, tw *tar.Writer, root *os.Root, name, entry string) (n int64, err error) {
 	f, info, err := openArchiveFile(ctx, root, name)
+	if errors.Is(err, errNotRegular) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -215,9 +229,6 @@ func addArchiveFile(ctx context.Context, tw *tar.Writer, root *os.Root, name, en
 			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
 		}
 	}()
-	if !info.Mode().IsRegular() {
-		return 0, nil
-	}
 	size := info.Size()
 	if strings.HasSuffix(entry, ".jsonl") {
 		if size, err = completeLinesSize(f, size); err != nil {
@@ -227,10 +238,13 @@ func addArchiveFile(ctx context.Context, tw *tar.Writer, root *os.Root, name, en
 	return writeArchiveEntry(tw, f, info, size, name, entry)
 }
 
-// openArchiveFile opens name, a slash-separated path under root, without
-// following a symlink in its last component, and returns it with what it
-// is once open.
-func openArchiveFile(ctx context.Context, root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+// openArchiveFile opens name, a slash-separated path under root, and returns
+// it with what it is once open. The open resolves a symlink in the last
+// component within root, so the name is looked at again without following
+// it: a symlink there, a file that isn't regular once open, or an open file
+// that isn't the one the name leads to is refused with an error wrapping
+// errNotRegular, as is a name that is gone by then.
+func openArchiveFile(ctx context.Context, root *os.Root, name string) (_ *os.File, _ fs.FileInfo, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -239,13 +253,30 @@ func openArchiveFile(ctx context.Context, root *os.Root, name string) (*os.File,
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %s: %w", name, err)
 	}
-	info, err := f.Stat()
-	if err != nil {
-		err = fmt.Errorf("stat %s: %w", name, err)
+	defer func() {
+		if err == nil {
+			return
+		}
 		if closeErr := f.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close %s: %w", name, closeErr))
 		}
-		return nil, nil, err
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s: %w", name, errNotRegular)
+	}
+	linfo, err := root.Lstat(filepath.FromSlash(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, fmt.Errorf("%s: %w", name, errNotRegular)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat %s: %w", name, err)
+	}
+	if linfo.Mode()&fs.ModeSymlink != 0 || !os.SameFile(linfo, info) {
+		return nil, nil, fmt.Errorf("%s: %w", name, errNotRegular)
 	}
 	return f, info, nil
 }
@@ -299,7 +330,7 @@ func completeLinesSize(f *os.File, size int64) (int64, error) {
 // written through the storage directory, never through a path that leads
 // out of it, and a directory the files go into that is a symlink is
 // refused. Staging directories older than a day, left by an import that
-// was killed, are removed first.
+// was killed, are removed first, as far as they can be.
 func (s *Storage) ImportArchive(ctx context.Context, cwd, parentNode string, r io.Reader) (_ Imported, err error) {
 	if err := checkArchiveCWD(cwd); err != nil {
 		return Imported{}, err
@@ -314,7 +345,7 @@ func (s *Storage) ImportArchive(ctx context.Context, cwd, parentNode string, r i
 		}
 	}()
 	if err := removeStaleStaging(root, time.Now()); err != nil {
-		return Imported{}, err
+		slog.Debug("session import: remove stale staging directories", "error", err)
 	}
 	stagingPath, err := os.MkdirTemp(s.baseDir, incomingDirPrefix+"*")
 	if err != nil {
@@ -338,12 +369,14 @@ func (s *Storage) ImportArchive(ctx context.Context, cwd, parentNode string, r i
 }
 
 // removeStaleStaging removes the staging directories in root that are older
-// than staleStagingAge.
+// than staleStagingAge. One it fails to remove doesn't stop it from
+// removing the others.
 func removeStaleStaging(root *os.Root, now time.Time) error {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return fmt.Errorf("read the session storage: %w", err)
 	}
+	var errs []error
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || !strings.HasPrefix(name, incomingDirPrefix) {
@@ -354,16 +387,17 @@ func removeStaleStaging(root *os.Root, now time.Time) error {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("stat staging directory %s: %w", name, err)
+			errs = append(errs, fmt.Errorf("stat staging directory %s: %w", name, err))
+			continue
 		}
 		if !info.IsDir() || now.Sub(info.ModTime()) < staleStagingAge {
 			continue
 		}
 		if err := root.RemoveAll(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove stale staging directory %s: %w", name, err)
+			errs = append(errs, fmt.Errorf("remove stale staging directory %s: %w", name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // stageArchive writes the archive's files into staging, a directory in base,
@@ -656,7 +690,9 @@ func makeTargetDirs(root *os.Root, names []string) error {
 }
 
 // linkStagedSession links the staged session file into dir under the name
-// Create would give it, and returns its path in root.
+// Create would give it, and returns its path in root. On a filesystem
+// without hard links it moves the file there instead, once it sees the
+// name is free.
 func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header Header) (string, error) {
 	// A link, unlike a rename, never replaces a file that took the name
 	// since uniqueFilename looked.
@@ -667,7 +703,10 @@ func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header H
 			return "", fmt.Errorf("session filename: %w", err)
 		}
 		dest := filepath.Join(dir, filename)
-		err = root.Link(src, dest)
+		err = linkFile(root, src, dest)
+		if noHardLinks(err) {
+			err = renameIfFree(root, src, dest)
+		}
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
@@ -677,6 +716,26 @@ func (s *Storage) linkStagedSession(root *os.Root, staging, dir string, header H
 		return dest, nil
 	}
 	return "", fmt.Errorf("no free file name for session %s in %s", header.ID, dir)
+}
+
+// noHardLinks reports whether err is a link failing because the filesystem
+// has no hard links.
+func noHardLinks(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP)
+}
+
+// renameIfFree moves src to dest in root when nothing is at dest, and
+// returns an error wrapping fs.ErrExist when something is. A file that takes
+// dest between the look and the move is replaced.
+func renameIfFree(root *os.Root, src, dest string) error {
+	_, err := root.Lstat(dest)
+	if err == nil {
+		return fmt.Errorf("%s: %w", dest, fs.ErrExist)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", dest, err)
+	}
+	return root.Rename(src, dest)
 }
 
 type countingReader struct {
