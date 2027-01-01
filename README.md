@@ -106,6 +106,14 @@ tau node add build user@build.example.com --command '~/.local/bin/tau'
 The node's shell startup files must not print anything for non-interactive
 shells, because the link carries tau's protocol over the same stream.
 
+`scripts/node-setup/host.sh build user@build.example.com` sets up a Debian
+machine as a node from here, and running it again updates the node. It
+builds tau and your native plugins for the node, copies over your tau
+configuration and logins, installs packages through one sudo prompt, starts
+`tau daemon` as a lingering systemd user service, and adds the node with
+agent commands on. Extra packages, plugins, and setup hooks go in
+`~/.config/tau/node-setup/`; the header of `host.sh` describes each file.
+
 On the node, you can limit the origin's key to node links with a forced
 command in `~/.ssh/authorized_keys`, such as
 `command="~/.local/bin/tau daemon link --peer --restricted",restrict ssh-ed25519 AAAA...`.
